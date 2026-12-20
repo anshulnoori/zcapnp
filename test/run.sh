@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Builds capnpc-zig, regenerates the test code, and runs every test.
+# Needs zig 0.17.1 and capnp, the C++ reference tool, on PATH.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p zig-out/bin
+plugin=$PWD/zig-out/bin/capnpc-zig
+zig build-exe --dep capnp -Mcapnpc-zig=src/capnpc-zig/main.zig -Mcapnp=src/capnp.zig -femit-bin="$plugin"
+inc=$(dirname "$(dirname "$(command -v capnp)")")/include
+
+# The generator's own bindings must regenerate unchanged.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+(cd "$inc/capnp" && capnp compile -o"$plugin:$tmp" schema.capnp)
+cmp "$tmp/schema.capnp.zig" src/capnpc-zig/schema.capnp.zig
+
+rm -rf test/gen && mkdir -p test/gen
+capnp compile -I"$inc" --src-prefix=test/schemas -o"$plugin:test/gen" test/schemas/*.capnp
+capnp compile -I"$inc" --src-prefix=test/conformance -o"$plugin:test/gen" test/conformance/test.capnp
+zig fmt --check src test
+
+zig test --dep capnp -Mroot=test/main.zig -Mcapnp=src/capnp.zig
+zig test --dep capnp -Mroot=test/conformance.zig -Mcapnp=src/capnp.zig
+
+# The C++ implementation must decode what this one wrote, one-word
+# segments included, to the reference text.
+for f in zig-out/conformance/*.bin; do
+  capnp decode --short -I"$inc" test/conformance/test.capnp TestAllTypes <"$f" | cmp - test/conformance/testdata/short.txt
+done
+
+# The library and generated code build into a static musl binary with no C.
+zig build-exe -target x86_64-linux-musl -OReleaseSafe --dep capnp -Mcapnpc-zig=src/capnpc-zig/main.zig -Mcapnp=src/capnp.zig -femit-bin="$tmp/capnpc-zig-musl"
+file "$tmp/capnpc-zig-musl" | grep -q 'statically linked'
+echo "all tests passed"
