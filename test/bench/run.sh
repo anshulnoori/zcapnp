@@ -37,7 +37,7 @@ workloads=(
   "latency|latency 20000|"
   "rate-64|rate 64 100000|"
   "rate-256|rate 256 100000|"
-  "payload-64KiB|payload 65536 4 4000|"
+  "payload-64KiB|payload 65536 4 4000|--large"
   "payload-1MiB|payload 1048576 4 300|--large"
 )
 

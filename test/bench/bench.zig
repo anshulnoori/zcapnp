@@ -55,25 +55,29 @@ const Address = union(enum) { ip: Io.net.IpAddress, unix: Io.net.UnixAddress };
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var at: usize = 1;
-    if (args.len < 3) return usage();
-    const mode = args[at];
-    at += 1;
+    // Flags may come anywhere; the rest is the mode, address, and workload.
     var driver: Driver = .io;
     var options = options_small;
-    while (at < args.len and std.mem.startsWith(u8, args[at], "--")) : (at += 1) {
-        if (std.mem.eql(u8, args[at], "--uring")) {
+    var rest: [8][]const u8 = undefined;
+    var count: usize = 0;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--uring")) {
             driver = .uring;
-        } else if (std.mem.eql(u8, args[at], "--large")) {
+        } else if (std.mem.eql(u8, arg, "--large")) {
             options = options_large;
-        } else return usage();
+        } else if (std.mem.startsWith(u8, arg, "--") or count == rest.len) {
+            return usage();
+        } else {
+            rest[count] = arg;
+            count += 1;
+        }
     }
-    if (at >= args.len) return usage();
-    const address = try parse_address(args[at]);
-    at += 1;
+    if (count < 2) return usage();
+    const mode = rest[0];
+    const address = try parse_address(rest[1]);
     if (std.mem.eql(u8, mode, "server")) return serve(io, address, driver, options);
     if (std.mem.eql(u8, mode, "client")) {
-        return run_client(io, address, driver, options, args[at..]);
+        return run_client(io, address, driver, options, rest[2..count]);
     }
     return usage();
 }
