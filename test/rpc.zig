@@ -1376,6 +1376,40 @@ fn test_return_aborts_its_session_midway(driver: Driver) !void {
     probe.deinit();
 }
 
+/// A peer may send an import again after the vat's last client of it was
+/// released but before the vat freed that client. Found by the fuzzer.
+fn test_import_sent_again_while_released(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    for (0..20) |round| {
+        // Question 0 is the bootstrap.
+        const base: u32 = @intCast(10 * round + 1);
+        // Holding export 4 releases export 3, and the echo sends 3 again
+        // right behind it.
+        for ([_]u32{ 3, 4 }, 0..) |id, i| {
+            try r.call(io, .{
+                .question = base + @as(u32, @intCast(i)),
+                .target = 0,
+                .interface_id = MoreStuff.type_id,
+                .method_id = MoreStuff.Methods.hold.id,
+                .caps = &.{.{ .sender_hosted = id }},
+            });
+        }
+        try r.call(io, .{
+            .question = base + 2,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 3 }},
+        });
+        var echoed = try r.raw.next_return(base + 2);
+        echoed.deinit();
+        for (0..3) |i| try r.raw.send_finish(io, base + @as(u32, @intCast(i)), true);
+    }
+}
+
 /// Review blocker 6: a promise this vat imported and exports to another
 /// peer resolves for that peer only when its own peer resolves it.
 fn test_reexported_promise_resolves_with_its_import(driver: Driver) !void {
@@ -1748,6 +1782,10 @@ test "rejected Return fails its promise" {
 
 test "Return aborts its session midway" {
     for (drivers) |driver| try test_return_aborts_its_session_midway(driver);
+}
+
+test "import sent again while released" {
+    for (drivers) |driver| try test_import_sent_again_while_released(driver);
 }
 
 test "re-exported promise resolves with its import" {

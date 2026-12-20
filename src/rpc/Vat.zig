@@ -898,6 +898,18 @@ fn client_unref_index(vat: *Vat, index: u32) void {
     if (before == 1) vat.client_unref_zero(index);
 }
 
+/// A new reference, unless the last one is gone and the client waits in
+/// `dropped` to be freed. Actor only.
+fn client_try_dup(vat: *Vat, index: u32) ?Client {
+    const refs = &vat.clients[index].refs;
+    var n = refs.load(.monotonic);
+    while (n > 0) {
+        n = refs.cmpxchgWeak(n, n + 1, .monotonic, .monotonic) orelse
+            return vat.client_handle(index);
+    }
+    return null;
+}
+
 fn client_dup_index(vat: *Vat, index: u32) Client {
     const before = vat.clients[index].refs.fetchAdd(1, .monotonic);
     assert(before > 0);
@@ -2097,7 +2109,15 @@ fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Viol
         const imp = &s.imports[i];
         imp.remote_refs = std.math.add(u32, imp.remote_refs, 1) catch
             return vat.violate("import reference count overflow");
-        return vat.client_dup_index(imp.client);
+        if (vat.client_try_dup(imp.client)) |c| return c;
+        // Its client lost its last reference and waits in `dropped`: the
+        // import moves to a new client, and the old one has nothing left
+        // to drop. Without one, the old client's drop releases them all.
+        const c = vat.client_new(.{ .import = .{ .session = session, .import = i } }) orelse
+            return .{};
+        vat.clients[imp.client].kind = .{ .broken = .init(.disconnected, "released") };
+        imp.client = c;
+        return vat.client_handle(c);
     }
     const i = s.import_free.pop() orelse {
         vat.send_control(session, ReleaseControl{ .id = id, .count = 1 }, ReleaseControl.build);
@@ -2496,6 +2516,9 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     const i = s.import_ids.get(id) orelse return vat.client_unref(resolution);
     const imp = s.imports[i];
     const index = imp.client;
+    // So does one whose client was released and waits to be freed.
+    const held = vat.client_try_dup(index) orelse return vat.client_unref(resolution);
+    defer vat.client_unref(held);
     if (!imp.promise) {
         vat.client_unref(resolution);
         return vat.violate("resolve for an import that is not a promise");
