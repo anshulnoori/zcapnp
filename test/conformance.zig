@@ -277,3 +277,7 @@ fn refAll(comptime T: type) void {
         }
     }
 }
+
+test {
+    _ = @import("encoding.zig");
+}
