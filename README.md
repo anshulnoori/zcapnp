@@ -8,7 +8,7 @@ stream framing over `std.Io`, read limits for untrusted input, and
 reads and writes the C++ reference implementation's test message byte for
 byte.
 
-Not yet: RPC, packed encoding, the dynamic (reflection) API, JSON.
+Not yet: RPC, the dynamic (reflection) API, JSON.
 
 ## Using it without build.zig
 
@@ -74,7 +74,8 @@ switch (r.which()) {
 ```
 
 `readMessage` takes any `*std.Io.Reader` and reads one framed message, however
-the stream delivers it. For non-blocking sockets, `frameSize` says how many
+the stream delivers it. `writePackedMessage` and `readPackedMessage` do the
+same in the packed encoding, which drops zero bytes. For non-blocking sockets, `frameSize` says how many
 bytes a message needs, and `parseFrame` reads one in place from a buffer.
 
 ## Untrusted input
