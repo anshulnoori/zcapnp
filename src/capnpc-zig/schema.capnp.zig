@@ -41,6 +41,10 @@ pub const Node = struct {
                 return self._b.get_pointer(0).set_text(_value);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+        };
     };
     pub const NestedNode = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -87,6 +91,10 @@ pub const Node = struct {
                 self._b.write_data(u64, 0, _value, 0);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+        };
     };
     pub const SourceInfo = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -125,6 +133,10 @@ pub const Node = struct {
                 pub fn set_doc_comment(self: @This(), _value: []const u8) capnp.Error!void {
                     return self._b.get_pointer(0).set_text(_value);
                 }
+            };
+
+            pub const Pipeline = struct {
+                raw: capnp.rpc.Pipeline,
             };
         };
 
@@ -215,6 +227,10 @@ pub const Node = struct {
             pub fn set_end_byte(self: @This(), _value: u32) void {
                 self._b.write_data(u32, 12, _value, 0);
             }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
         };
     };
     pub const Struct = struct {
@@ -327,6 +343,10 @@ pub const Node = struct {
                 return self._b.get_pointer(3).set_list(_value.raw);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+        };
     };
     pub const Enum = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -365,6 +385,10 @@ pub const Node = struct {
             pub fn set_enumerants(self: @This(), _value: capnp.List(_root.Enumerant).Reader) capnp.Error!void {
                 return self._b.get_pointer(3).set_list(_value.raw);
             }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
         };
     };
     pub const Interface = struct {
@@ -430,6 +454,10 @@ pub const Node = struct {
                 return self._b.get_pointer(4).set_list(_value.raw);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+        };
     };
     pub const Const = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -492,6 +520,18 @@ pub const Node = struct {
             /// Sets the field to a deep copy of `value`.
             pub fn set_value(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
                 return self._b.get_pointer(4).set_struct(_value._r);
+            }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_type(self: @This()) _root.Type.Pipeline {
+                return .{ .raw = self.raw.field(3) };
+            }
+
+            pub fn get_value(self: @This()) _root.Value.Pipeline {
+                return .{ .raw = self.raw.field(4) };
             }
         };
     };
@@ -675,6 +715,14 @@ pub const Node = struct {
 
             pub fn set_targets_annotation(self: @This(), _value: bool) void {
                 self._b.write_bool(123, _value, false);
+            }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_type(self: @This()) _root.Type.Pipeline {
+                return .{ .raw = self.raw.field(3) };
             }
         };
     };
@@ -966,6 +1014,30 @@ pub const Node = struct {
             self._b.write_data(u32, 44, _value, 0);
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+
+        pub fn get_struct(self: @This()) _root.Node.Struct.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_enum(self: @This()) _root.Node.Enum.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_interface(self: @This()) _root.Node.Interface.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_const(self: @This()) _root.Node.Const.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_annotation(self: @This()) _root.Node.Annotation.Pipeline {
+            return .{ .raw = self.raw };
+        }
+    };
 };
 pub const Field = struct {
     pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1060,6 +1132,18 @@ pub const Field = struct {
                 self._b.write_bool(128, _value, false);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_type(self: @This()) _root.Type.Pipeline {
+                return .{ .raw = self.raw.field(2) };
+            }
+
+            pub fn get_default_value(self: @This()) _root.Value.Pipeline {
+                return .{ .raw = self.raw.field(3) };
+            }
+        };
     };
     pub const Group = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1085,6 +1169,10 @@ pub const Field = struct {
             pub fn set_type_id(self: @This(), _value: u64) void {
                 self._b.write_data(u64, 16, _value, 0);
             }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
         };
     };
     pub const Ordinal = struct {
@@ -1131,6 +1219,10 @@ pub const Field = struct {
                 self._b.write_data(u16, 10, 1, 0);
                 self._b.write_data(u16, 12, _value, 0);
             }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
         };
     };
     pub const Which = enum(u16) {
@@ -1267,6 +1359,22 @@ pub const Field = struct {
             return .{ ._b = self._b };
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+
+        pub fn get_slot(self: @This()) _root.Field.Slot.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_group(self: @This()) _root.Field.Group.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_ordinal(self: @This()) _root.Field.Ordinal.Pipeline {
+            return .{ .raw = self.raw };
+        }
+    };
 };
 pub const Enumerant = struct {
     pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1338,6 +1446,10 @@ pub const Enumerant = struct {
             return self._b.get_pointer(1).set_list(_value.raw);
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+    };
 };
 pub const Superclass = struct {
     pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1387,6 +1499,14 @@ pub const Superclass = struct {
         /// Sets the field to a deep copy of `value`.
         pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_struct(_value._r);
+        }
+    };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+
+        pub fn get_brand(self: @This()) _root.Brand.Pipeline {
+            return .{ .raw = self.raw.field(0) };
         }
     };
 };
@@ -1559,6 +1679,18 @@ pub const Method = struct {
             return self._b.get_pointer(4).set_list(_value.raw);
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+
+        pub fn get_param_brand(self: @This()) _root.Brand.Pipeline {
+            return .{ .raw = self.raw.field(2) };
+        }
+
+        pub fn get_result_brand(self: @This()) _root.Brand.Pipeline {
+            return .{ .raw = self.raw.field(3) };
+        }
+    };
 };
 pub const Type = struct {
     pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1601,6 +1733,14 @@ pub const Type = struct {
             /// Sets the field to a deep copy of `value`.
             pub fn set_element_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
                 return self._b.get_pointer(0).set_struct(_value._r);
+            }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_element_type(self: @This()) _root.Type.Pipeline {
+                return .{ .raw = self.raw.field(0) };
             }
         };
     };
@@ -1654,6 +1794,14 @@ pub const Type = struct {
                 return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_brand(self: @This()) _root.Brand.Pipeline {
+                return .{ .raw = self.raw.field(0) };
+            }
+        };
     };
     pub const Struct = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1705,6 +1853,14 @@ pub const Type = struct {
                 return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_brand(self: @This()) _root.Brand.Pipeline {
+                return .{ .raw = self.raw.field(0) };
+            }
+        };
     };
     pub const Interface = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1754,6 +1910,14 @@ pub const Type = struct {
             /// Sets the field to a deep copy of `value`.
             pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
                 return self._b.get_pointer(0).set_struct(_value._r);
+            }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_brand(self: @This()) _root.Brand.Pipeline {
+                return .{ .raw = self.raw.field(0) };
             }
         };
     };
@@ -1814,6 +1978,10 @@ pub const Type = struct {
                     self._b.write_data(u16, 10, 3, 0);
                 }
             };
+
+            pub const Pipeline = struct {
+                raw: capnp.rpc.Pipeline,
+            };
         };
         pub const Parameter = struct {
             pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1852,6 +2020,10 @@ pub const Type = struct {
                     self._b.write_data(u16, 10, _value, 0);
                 }
             };
+
+            pub const Pipeline = struct {
+                raw: capnp.rpc.Pipeline,
+            };
         };
         pub const ImplicitMethodParameter = struct {
             pub const capnp_kind: capnp.Kind = .@"struct";
@@ -1877,6 +2049,10 @@ pub const Type = struct {
                 pub fn set_parameter_index(self: @This(), _value: u16) void {
                     self._b.write_data(u16, 10, _value, 0);
                 }
+            };
+
+            pub const Pipeline = struct {
+                raw: capnp.rpc.Pipeline,
             };
         };
         pub const Which = enum(u16) {
@@ -1941,6 +2117,22 @@ pub const Type = struct {
                 self._b.write_data(u16, 8, 2, 0);
                 self._b.write_data(u16, 10, 0, 0);
                 return .{ ._b = self._b };
+            }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_unconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Pipeline {
+                return .{ .raw = self.raw };
+            }
+
+            pub fn get_parameter(self: @This()) _root.Type.AnyPointer.Parameter.Pipeline {
+                return .{ .raw = self.raw };
+            }
+
+            pub fn get_implicit_method_parameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Pipeline {
+                return .{ .raw = self.raw };
             }
         };
     };
@@ -2141,6 +2333,30 @@ pub const Type = struct {
             return .{ ._b = self._b };
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+
+        pub fn get_list(self: @This()) _root.Type.List.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_enum(self: @This()) _root.Type.Enum.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_struct(self: @This()) _root.Type.Struct.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_interface(self: @This()) _root.Type.Interface.Pipeline {
+            return .{ .raw = self.raw };
+        }
+
+        pub fn get_any_pointer(self: @This()) _root.Type.AnyPointer.Pipeline {
+            return .{ .raw = self.raw };
+        }
+    };
 };
 pub const Brand = struct {
     pub const capnp_kind: capnp.Kind = .@"struct";
@@ -2218,6 +2434,10 @@ pub const Brand = struct {
                 self._b.write_data(u16, 8, 1, 0);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+        };
     };
     pub const Binding = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
@@ -2278,6 +2498,14 @@ pub const Brand = struct {
                 return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_type(self: @This()) _root.Type.Pipeline {
+                return .{ .raw = self.raw.field(0) };
+            }
+        };
     };
 
     pub const Reader = struct {
@@ -2311,6 +2539,10 @@ pub const Brand = struct {
         pub fn set_scopes(self: @This(), _value: capnp.List(_root.Brand.Scope).Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_list(_value.raw);
         }
+    };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
     };
 };
 pub const Value = struct {
@@ -2622,6 +2854,10 @@ pub const Value = struct {
             return self._b.get_pointer(0);
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+    };
 };
 pub const Annotation = struct {
     pub const capnp_kind: capnp.Kind = .@"struct";
@@ -2698,6 +2934,18 @@ pub const Annotation = struct {
             return self._b.get_pointer(1).set_struct(_value._r);
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+
+        pub fn get_value(self: @This()) _root.Value.Pipeline {
+            return .{ .raw = self.raw.field(0) };
+        }
+
+        pub fn get_brand(self: @This()) _root.Brand.Pipeline {
+            return .{ .raw = self.raw.field(1) };
+        }
+    };
 };
 pub const ElementSize = enum(u16) {
     empty = 0,
@@ -2761,6 +3009,10 @@ pub const CapnpVersion = struct {
             self._b.write_data(u8, 3, _value, 0);
         }
     };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+    };
 };
 pub const CodeGeneratorRequest = struct {
     pub const capnp_kind: capnp.Kind = .@"struct";
@@ -2817,6 +3069,10 @@ pub const CodeGeneratorRequest = struct {
                     return self._b.get_pointer(0).set_text(_value);
                 }
             };
+
+            pub const Pipeline = struct {
+                raw: capnp.rpc.Pipeline,
+            };
         };
         pub const FileSourceInfo = struct {
             pub const capnp_kind: capnp.Kind = .@"struct";
@@ -2864,6 +3120,10 @@ pub const CodeGeneratorRequest = struct {
                         pub fn set_ordinal(self: @This(), _value: u16) void {
                             self._b.write_data(u16, 18, _value, 0);
                         }
+                    };
+
+                    pub const Pipeline = struct {
+                        raw: capnp.rpc.Pipeline,
                     };
                 };
                 pub const Which = enum(u16) {
@@ -2939,6 +3199,14 @@ pub const CodeGeneratorRequest = struct {
                         return .{ ._b = self._b };
                     }
                 };
+
+                pub const Pipeline = struct {
+                    raw: capnp.rpc.Pipeline,
+
+                    pub fn get_member(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Pipeline {
+                        return .{ .raw = self.raw };
+                    }
+                };
             };
 
             pub const Reader = struct {
@@ -2972,6 +3240,10 @@ pub const CodeGeneratorRequest = struct {
                 pub fn set_identifiers(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Reader) capnp.Error!void {
                     return self._b.get_pointer(0).set_list(_value.raw);
                 }
+            };
+
+            pub const Pipeline = struct {
+                raw: capnp.rpc.Pipeline,
             };
         };
 
@@ -3062,6 +3334,14 @@ pub const CodeGeneratorRequest = struct {
             /// Sets the field to a deep copy of `value`.
             pub fn set_file_source_info(self: @This(), _value: _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Reader) capnp.Error!void {
                 return self._b.get_pointer(2).set_struct(_value._r);
+            }
+        };
+
+        pub const Pipeline = struct {
+            raw: capnp.rpc.Pipeline,
+
+            pub fn get_file_source_info(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Pipeline {
+                return .{ .raw = self.raw.field(2) };
             }
         };
     };
@@ -3171,6 +3451,14 @@ pub const CodeGeneratorRequest = struct {
         /// Sets the field to a deep copy of `value`.
         pub fn set_source_info(self: @This(), _value: capnp.List(_root.Node.SourceInfo).Reader) capnp.Error!void {
             return self._b.get_pointer(3).set_list(_value.raw);
+        }
+    };
+
+    pub const Pipeline = struct {
+        raw: capnp.rpc.Pipeline,
+
+        pub fn get_capnp_version(self: @This()) _root.CapnpVersion.Pipeline {
+            return .{ .raw = self.raw.field(2) };
         }
     };
 };

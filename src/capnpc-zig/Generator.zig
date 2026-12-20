@@ -21,6 +21,9 @@ file_name: []const u8 = "",
 imports: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
 out: std.Io.Writer.Allocating,
 indent: usize = 0,
+/// Paths of the param and result structs the schema compiler made for
+/// methods, which have no scope of their own: `Iface.Methods.name.Params`.
+implicit_paths: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
 
 pub fn init(arena: Allocator, req: schema.CodeGeneratorRequest.Reader) Error!Generator {
     var g: Generator = .{ .arena = arena, .out = .init(arena) };
@@ -130,14 +133,21 @@ fn simple_name(g: *Generator, n: Node.Reader) Error![]const u8 {
 fn type_path(g: *Generator, target_id: u64) Error![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var cur = target_id;
+    var base: ?[]const u8 = null;
     while (true) {
+        if (g.implicit_paths.get(cur)) |path| {
+            base = path;
+            break;
+        }
         const n = try g.node(cur);
         if (n.which() == .file) break;
         try parts.append(g.arena, try g.simple_name(n));
         cur = n.get_scope_id();
     }
     var s: std.Io.Writer.Allocating = .init(g.arena);
-    if (cur == g.file_id) {
+    if (base) |path| {
+        try s.writer.writeAll(path);
+    } else if (cur == g.file_id) {
         try s.writer.writeAll("_root");
     } else {
         try g.imports.put(g.arena, cur, {});
@@ -166,13 +176,7 @@ fn emit_node(g: *Generator, node_id: u64) Error!void {
         .@"struct" => try g.emit_struct(n, name),
         .@"enum" => try g.emit_enum(n, name),
         .@"const" => try g.emit_const(n, name),
-        .interface => {
-            try g.open("pub const {f} = struct {{", .{zid(name)});
-            try g.line("// Interfaces need RPC, which capnpc-zig does not generate yet.", .{});
-            try g.line("pub const type_id: u64 = 0x{x:0>16};", .{n.get_id()});
-            try g.emit_nested(n);
-            try g.close("}};", .{});
-        },
+        .interface => try g.emit_interface(n, name),
         else => {},
     }
 }
@@ -251,6 +255,167 @@ fn emit_struct(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
             try g.emit_field(side, fields.get(@intCast(i)), disc_off, self_path);
         }
         try g.close("}};", .{});
+    }
+    try g.emit_pipeline(fields);
+    try g.close("}};", .{});
+}
+
+/// Emits `Pipeline`: the struct's capabilities and structs, reached before
+/// the call that returns it has.
+fn emit_pipeline(g: *Generator, fields: capnp.List(Field).Reader) Error!void {
+    try g.line("", .{});
+    try g.open("pub const Pipeline = struct {{", .{});
+    try g.line("raw: capnp.rpc.Pipeline,", .{});
+    for (0..fields.len()) |i| {
+        const f = fields.get(@intCast(i));
+        const cap = try g.snake_case(try f.get_name());
+        if (f.which() == .group) {
+            const path = try g.type_path(f.get_group().get_type_id());
+            try g.line("", .{});
+            try g.open("pub fn get_{s}(self: @This()) {s}.Pipeline {{", .{ cap, path });
+            try g.line("return .{{ .raw = self.raw }};", .{});
+            try g.close("}}", .{});
+            continue;
+        }
+        const slot = f.get_slot();
+        const t = try slot.get_type();
+        const off = slot.get_offset();
+        switch (t.which()) {
+            .@"struct" => {
+                const path = try g.type_path(t.get_struct().get_type_id());
+                try g.line("", .{});
+                try g.open("pub fn get_{s}(self: @This()) {s}.Pipeline {{", .{ cap, path });
+                try g.line("return .{{ .raw = self.raw.field({d}) }};", .{off});
+                try g.close("}}", .{});
+            },
+            .interface => {
+                const path = try g.type_path(t.get_interface().get_type_id());
+                try g.line("", .{});
+                try g.open(
+                    "pub fn get_{s}(self: @This(), io: capnp.rpc.Io) capnp.rpc.Error!{s}.Client {{",
+                    .{ cap, path },
+                );
+                try g.line("return .{{ .raw = try self.raw.field({d}).client(io) }};", .{off});
+                try g.close("}}", .{});
+            },
+            else => {},
+        }
+    }
+    try g.close("}};", .{});
+}
+
+fn emit_interface(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
+    const iface = n.get_interface();
+    const methods = try iface.get_methods();
+    const self_path = try g.type_path(n.get_id());
+    try g.open("pub const {f} = struct {{", .{zid(name)});
+    try g.line("pub const capnp_kind: capnp.Kind = .interface;", .{});
+    try g.line("pub const type_id: u64 = 0x{x:0>16};", .{n.get_id()});
+    if (n.get_is_generic()) {
+        try g.line("// Generic: type parameters are read and written as capnp.AnyPointer.", .{});
+    }
+    var supers: std.Io.Writer.Allocating = .init(g.arena);
+    const superclasses = try iface.get_superclasses();
+    for (0..superclasses.len()) |i| {
+        const path = try g.type_path(superclasses.get(@intCast(i)).get_id());
+        try supers.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", path });
+    }
+    try g.line("pub const superclasses = {s};", .{try tuple(g.arena, supers.written())});
+    var list: std.Io.Writer.Allocating = .init(g.arena);
+    for (0..methods.len()) |i| {
+        const method = try g.snake_case(try methods.get(@intCast(i)).get_name());
+        const sep = if (i == 0) "" else ", ";
+        try list.writer.print("{s}{s}.Methods.{f}", .{ sep, self_path, std.zig.fmtIdP(method) });
+    }
+    try g.line("pub const methods = {s};", .{try tuple(g.arena, list.written())});
+    try g.emit_nested(n);
+    try g.line("", .{});
+    if (methods.len() == 0) {
+        try g.line("pub const Methods = struct {{}};", .{});
+    } else {
+        try g.open("pub const Methods = struct {{", .{});
+        for (0..methods.len()) |i| {
+            try g.emit_method(n.get_id(), self_path, methods.get(@intCast(i)), @intCast(i));
+        }
+        try g.close("}};", .{});
+    }
+    try g.emit_client(n.get_id());
+    try g.close("}};", .{});
+}
+
+/// A tuple literal of `items`, separated by ", ", formatted as `zig fmt`
+/// would: no spaces inside the braces for a single item.
+fn tuple(arena: Allocator, items: []const u8) Allocator.Error![]const u8 {
+    if (items.len == 0) return ".{}";
+    if (std.mem.indexOf(u8, items, ", ") == null) {
+        return std.fmt.allocPrint(arena, ".{{{s}}}", .{items});
+    }
+    return std.fmt.allocPrint(arena, ".{{ {s} }}", .{items});
+}
+
+fn emit_method(
+    g: *Generator,
+    interface_id: u64,
+    self_path: []const u8,
+    m: schema.Method.Reader,
+    id: u16,
+) Error!void {
+    const name = try g.snake_case(try m.get_name());
+    const ident = std.zig.fmtIdP(name);
+    const path = try std.fmt.allocPrint(g.arena, "{s}.Methods.{f}", .{ self_path, ident });
+    try g.open("pub const {f} = struct {{", .{zid(name)});
+    try g.line("pub const interface_id: u64 = 0x{x:0>16};", .{interface_id});
+    try g.line("pub const id: u16 = {d};", .{id});
+    try g.line("pub const name = \"{s}\";", .{name});
+    const types = [_]struct { u64, []const u8 }{
+        .{ m.get_param_struct_type(), "Params" },
+        .{ m.get_result_struct_type(), "Results" },
+    };
+    for (types) |t| {
+        const sn = try g.node(t[0]);
+        if (sn.get_scope_id() != 0) {
+            try g.line("pub const {s} = {s};", .{ t[1], try g.type_path(t[0]) });
+            continue;
+        }
+        const struct_path = try std.fmt.allocPrint(g.arena, "{s}.{s}", .{ path, t[1] });
+        try g.implicit_paths.put(g.arena, t[0], struct_path);
+        try g.emit_struct(sn, t[1]);
+    }
+    try g.close("}};", .{});
+}
+
+/// Emits `Client`, with a request function for every method of the
+/// interface and of the interfaces it extends.
+fn emit_client(g: *Generator, interface_id: u64) Error!void {
+    try g.line("", .{});
+    try g.open("pub const Client = struct {{", .{});
+    try g.line("raw: capnp.rpc.Client = .{{}},", .{});
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var todo: std.ArrayList(u64) = .empty;
+    var done: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    try todo.append(g.arena, interface_id);
+    while (todo.pop()) |id| {
+        if ((try done.getOrPut(g.arena, id)).found_existing) continue;
+        const n = try g.node(id);
+        const iface = n.get_interface();
+        const path = try g.type_path(id);
+        const methods = try iface.get_methods();
+        for (0..methods.len()) |i| {
+            const name = try g.snake_case(try methods.get(@intCast(i)).get_name());
+            if ((try seen.getOrPut(g.arena, name)).found_existing) continue;
+            const ident = std.zig.fmtIdP(name);
+            const m = try std.fmt.allocPrint(g.arena, "{s}.Methods.{f}", .{ path, ident });
+            try g.line("", .{});
+            try g.open(
+                "pub fn {f}(self: @This(), io: capnp.rpc.Io) " ++
+                    "capnp.rpc.Error!capnp.rpc.Request({s}) {{",
+                .{ zid(name), m },
+            );
+            try g.line("return self.raw.request(io, {s});", .{m});
+            try g.close("}}", .{});
+        }
+        const supers = try iface.get_superclasses();
+        for (0..supers.len()) |i| try todo.append(g.arena, supers.get(@intCast(i)).get_id());
     }
     try g.close("}};", .{});
 }
@@ -348,6 +513,7 @@ fn elem_type(g: *Generator, t: Type.Reader) Error![]const u8 {
         },
         .@"enum" => g.type_path(t.get_enum().get_type_id()),
         .@"struct" => g.type_path(t.get_struct().get_type_id()),
+        .interface => g.type_path(t.get_interface().get_type_id()),
         else => "capnp.AnyPointer",
     };
 }
@@ -595,8 +761,26 @@ fn emit_field(
             try g.line("return self._b.get_pointer({d}).set_list(_value.raw);", .{off});
             try g.close("}}", .{});
         },
+        .interface => {
+            const path = try g.type_path(t.get_interface().get_type_id());
+            try g.emit_has(side, cap, off);
+            try g.open("pub fn get_{s}(self: @This()) capnp.Error!{s}.Client {{", .{ cap, path });
+            const get = "return .{{ .raw = try self.{s}.get_pointer({d}).get_capability() }};";
+            try g.line(get, .{ sf, off });
+            try g.close("}}", .{});
+            if (side == .builder) {
+                try g.line("", .{});
+                try g.open(
+                    "pub fn set_{s}(self: @This(), _value: {s}.Client) capnp.Error!void {{",
+                    .{ cap, path },
+                );
+                try g.emit_set_discriminant(set_disc);
+                try g.line("return self._b.get_pointer({d}).set_capability(_value.raw);", .{off});
+                try g.close("}}", .{});
+            }
+        },
         else => {
-            // AnyPointer, interfaces, and generic parameters.
+            // AnyPointer and generic parameters.
             const pointer_type = if (side == .reader) "PointerReader" else "PointerBuilder";
             try g.emit_has(side, cap, off);
             try g.open("pub fn get_{s}(self: @This()) capnp.{s} {{", .{ cap, pointer_type });
