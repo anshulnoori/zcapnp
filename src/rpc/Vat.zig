@@ -344,6 +344,18 @@ pub const Command = union(enum) {
     closed: u16,
     /// Stop: closes every outbox, so writers end, and then the inbox.
     shutdown,
+    /// Fill in the usage and set its event.
+    usage: *Usage,
+};
+
+/// What a vat's tables hold at one moment, for tests and monitoring.
+pub const Usage = struct {
+    sessions: u32 = 0,
+    clients: u32 = 0,
+    promises: u32 = 0,
+    big_slots: u32 = 0,
+    control_slots: u32 = 0,
+    event: Io.Event = .unset,
 };
 
 allocator: Allocator,
@@ -589,7 +601,36 @@ pub fn apply(vat: *Vat, command: Command) void {
             for (vat.sessions) |*s| s.outbox.close(vat.io);
             vat.inbox.close(vat.io);
         },
+        .usage => |u| vat.count_usage(u),
     }
+}
+
+/// The vat's usage, from its actor. Any task but the actor's.
+pub fn usage(vat: *Vat, io: Io) Error!Usage {
+    var u: Usage = .{};
+    try vat.post(io, .{ .usage = &u });
+    try u.event.wait(io);
+    return u;
+}
+
+fn count_usage(vat: *Vat, u: *Usage) void {
+    // Clients released by tasks count as free.
+    vat.drain_dropped();
+    for (vat.sessions) |*s| {
+        if (s.state != .free) u.sessions += 1;
+        u.control_slots += control_slots_per_session(vat.options) -
+            @as(u32, @intCast(s.control_free.items.len));
+    }
+    for (vat.clients) |*e| {
+        if (e.kind != .free) u.clients += 1;
+    }
+    for (vat.promises) |*p| {
+        if (p.state != .free) u.promises += 1;
+    }
+    for (vat.slots[0..vat.big_count]) |*slot| {
+        if (slot.state != .free) u.big_slots += 1;
+    }
+    u.event.set(vat.io);
 }
 
 // ---------------------------------------------------------------------------
