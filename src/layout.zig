@@ -133,6 +133,15 @@ pub const MessageReader = struct {
         return .{ .msg = self, .seg = self.segments[0], .word = 0, .nesting = self.nesting_limit };
     }
 
+    /// Whether the message is in canonical form: one segment holding exactly
+    /// what `canonicalize` makes of its root. Malformed messages are not.
+    pub fn isCanonical(self: *MessageReader, allocator: Allocator) Allocator.Error!bool {
+        if (self.segments.len != 1) return false;
+        const c = canonicalize(allocator, self.root()) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
+        defer allocator.free(c);
+        return std.mem.eql(u8, c, self.segments[0]);
+    }
+
     /// Reads the root as struct type `T`, a generated struct.
     pub fn getRoot(self: *MessageReader, comptime T: type) Error!T.Reader {
         return .{ ._r = try self.root().getStruct(null) };
@@ -703,10 +712,15 @@ pub const PointerBuilder = struct {
 
     /// Sets the pointer to a deep copy of `src`.
     pub fn setStruct(self: PointerBuilder, src: StructReader) Error!void {
-        const dw: u16 = @intCast((src.data.len + 7) / 8);
-        const sb = try self.initStruct(dw, src.ptr_count);
-        @memcpy(sb.data()[0..src.data.len], src.data);
-        for (0..src.ptr_count) |i| try sb.getPointer(@intCast(i)).copyFrom(src.getPointer(@intCast(i)));
+        return self.copyStruct(src, false);
+    }
+
+    /// Copies a struct. A canonical copy drops trailing zero data words and
+    /// trailing null pointers.
+    fn copyStruct(self: PointerBuilder, src: StructReader, canonical: bool) Error!void {
+        const size = if (canonical) canonicalSize(src) else Size{ .data = src.data.len, .ptrs = src.ptr_count };
+        const sb = try self.initStruct(@intCast((size.data + 7) / 8), size.ptrs);
+        try copyElement(sb, src, size, canonical);
     }
 
     pub fn initList(self: PointerBuilder, es: ElementSize, n: u32) Error!ListBuilder {
@@ -841,31 +855,48 @@ pub const PointerBuilder = struct {
     /// Sets the pointer to a deep copy of what `src` points to. `src` may be
     /// untrusted: the copy reads it with all of its reader's checks.
     pub fn copyFrom(self: PointerBuilder, src: PointerReader) Error!void {
+        return self.copy(src, false);
+    }
+
+    fn copy(self: PointerBuilder, src: PointerReader, canonical: bool) Error!void {
         const t = (try src.resolve()) orelse return self.clear();
-        if (kindOf(t.tag) == 0) return self.setStruct(try src.getStruct(null));
-        return self.setList(try src.getList(null, null));
+        if (kindOf(t.tag) == 0) return self.copyStruct(try src.getStruct(null), canonical);
+        return self.copyList(try src.getList(null, null), canonical);
     }
 
     /// Sets the pointer to a deep copy of a list, keeping its wire encoding.
     pub fn setList(self: PointerBuilder, src: ListReader) Error!void {
+        return self.copyList(src, false);
+    }
+
+    /// Copies a list. Padding bits after the last element are not copied. A
+    /// canonical copy of a struct list sizes every element to the largest
+    /// canonical element.
+    fn copyList(self: PointerBuilder, src: ListReader, canonical: bool) Error!void {
         switch (src.elem) {
             .inline_composite => {
-                const lb = try self.initStructList(src.len, @intCast(src.data_bits / 64), src.ptr_count);
-                for (0..src.len) |i| {
-                    const s = src.getStruct(@intCast(i));
-                    const d = lb.getStruct(@intCast(i));
-                    @memcpy(d.data()[0..s.data.len], s.data);
-                    for (0..s.ptr_count) |p| try d.getPointer(@intCast(p)).copyFrom(s.getPointer(@intCast(p)));
+                var size: Size = .{ .data = src.data_bits / 8, .ptrs = src.ptr_count };
+                if (canonical) {
+                    size = .{ .data = 0, .ptrs = 0 };
+                    for (0..src.len) |i| {
+                        const c = canonicalSize(src.getStruct(@intCast(i)));
+                        size = .{ .data = @max(size.data, c.data), .ptrs = @max(size.ptrs, c.ptrs) };
+                    }
                 }
+                const lb = try self.initStructList(src.len, @intCast((size.data + 7) / 8), size.ptrs);
+                for (0..src.len) |i| try copyElement(lb.getStruct(@intCast(i)), src.getStruct(@intCast(i)), size, canonical);
             },
             .pointer => {
                 const lb = try self.initList(.pointer, src.len);
-                for (0..src.len) |i| try lb.getPointer(@intCast(i)).copyFrom(src.getPointer(@intCast(i)));
+                for (0..src.len) |i| try lb.getPointer(@intCast(i)).copy(src.getPointer(@intCast(i)), canonical);
             },
             else => {
                 const lb = try self.initList(src.elem, src.len);
-                const n = (@as(usize, src.len) * src.step_bits + 7) / 8;
-                @memcpy(lb.bytes()[0..n], src.seg[@as(usize, src.start) * 8 ..][0..n]);
+                const bits = @as(usize, src.len) * src.step_bits;
+                const dst = lb.bytes();
+                const from = src.seg[@as(usize, src.start) * 8 ..];
+                @memcpy(dst[0 .. bits / 8], from[0 .. bits / 8]);
+                if (bits % 8 != 0) dst[bits / 8] = from[bits / 8] & ((@as(u8, 1) << @intCast(bits % 8)) - 1);
             },
         }
     }
@@ -892,6 +923,61 @@ pub const PointerBuilder = struct {
         self.set(6 | (@as(u64, pad.word) << 3) | (@as(u64, pad.seg) << 32));
     }
 };
+
+const Size = struct { data: usize, ptrs: u16 };
+
+/// The size of a struct without trailing zero data words and null pointers.
+fn canonicalSize(s: StructReader) Size {
+    var data = s.data.len / 8 * 8;
+    while (data > 0 and std.mem.allEqual(u8, s.data[data - 8 .. data], 0)) data -= 8;
+    var ptrs = s.ptr_count;
+    while (ptrs > 0 and s.getPointer(ptrs - 1).isNull()) ptrs -= 1;
+    return .{ .data = data, .ptrs = ptrs };
+}
+
+/// Copies the first `size` of struct `src` into `dst`.
+fn copyElement(dst: StructBuilder, src: StructReader, size: Size, canonical: bool) Error!void {
+    const n = @min(size.data, src.data.len);
+    @memcpy(dst.data()[0..n], src.data[0..n]);
+    for (0..@min(size.ptrs, src.ptr_count)) |i| try dst.getPointer(@intCast(i)).copy(src.getPointer(@intCast(i)), canonical);
+}
+
+/// The words `p` and everything it points to take, not counting `p`.
+pub fn totalSize(p: PointerReader) Error!u64 {
+    const t = (try p.resolve()) orelse return 0;
+    if (kindOf(t.tag) == 0) {
+        const s = try p.getStruct(null);
+        var n: u64 = s.data.len / 8 + s.ptr_count;
+        for (0..s.ptr_count) |i| n += try totalSize(s.getPointer(@intCast(i)));
+        return n;
+    }
+    const l = try p.getList(null, null);
+    var n: u64 = (@as(u64, l.len) * l.step_bits + 63) / 64;
+    if (l.elem == .inline_composite) n += 1;
+    if (l.ptr_count > 0) for (0..l.len) |i| {
+        const e = l.getStruct(@intCast(i));
+        for (0..e.ptr_count) |j| n += try totalSize(e.getPointer(@intCast(j)));
+    };
+    return n;
+}
+
+/// Encodes what `src` points to in canonical form: one segment, objects in
+/// preorder, trailing zero data words and null pointers dropped. Equal
+/// values always have equal canonical forms, so they can be hashed or
+/// signed. Returns the segment, root pointer included; free it with
+/// `allocator`.
+pub fn canonicalize(allocator: Allocator, src: PointerReader) Error![]align(8) u8 {
+    const words = try totalSize(src) + 1;
+    if (words > max_segment_words) return error.MessageTooLarge;
+    var mb = MessageBuilder.init(allocator);
+    defer mb.deinit();
+    mb.next_size = @intCast(words);
+    try (try mb.rootPointer()).copy(src, true);
+    std.debug.assert(mb.segmentCount() == 1);
+    const out = try allocator.alignedAlloc(u8, .@"8", mb.segment(0).len);
+    @memcpy(out, mb.segment(0));
+    return out;
+}
 
 /// Copies an element's data and moves its pointers into a larger element.
 fn upgradeElement(new: StructBuilder, old: ElementView) Error!void {

@@ -78,6 +78,10 @@ the stream delivers it. `writePackedMessage` and `readPackedMessage` do the
 same in the packed encoding, which drops zero bytes. For non-blocking sockets, `frameSize` says how many
 bytes a message needs, and `parseFrame` reads one in place from a buffer.
 
+`canonicalize` encodes a value in canonical form, the one encoding equal
+values share, for hashing or signing; `MessageReader.isCanonical` checks
+that a message is already in it. `totalSize` gives the words a value takes.
+
 ## Untrusted input
 
 Readers check every pointer against its segment and fail with an error

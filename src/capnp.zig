@@ -18,6 +18,8 @@ pub const StructReader = layout.StructReader;
 pub const StructBuilder = layout.StructBuilder;
 pub const RawListReader = layout.ListReader;
 pub const RawListBuilder = layout.ListBuilder;
+pub const canonicalize = layout.canonicalize;
+pub const totalSize = layout.totalSize;
 
 pub const Message = framing.Message;
 pub const ReadError = framing.ReadError;
