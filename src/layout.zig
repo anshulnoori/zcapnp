@@ -680,6 +680,9 @@ pub const MessageBuilder = struct {
     first_buffer: ?[]align(word_bytes) u8 = null,
     /// Where capability pointers written into the message are recorded.
     cap_table: ?*CapTable = null,
+    /// The allocator hands out a fixed buffer, so running out of it means
+    /// the message is too large, not that memory is short.
+    bounded: bool = false,
 
     const Segment = struct { bytes: []align(word_bytes) u8, used_words: u32, owned: bool };
 
@@ -719,7 +722,7 @@ pub const MessageBuilder = struct {
 
     fn new_segment(self: *MessageBuilder, min_words: u32) Error!u32 {
         assert(min_words <= max_segment_words);
-        try self.segments.ensureUnusedCapacity(self.allocator, 1);
+        self.segments.ensureUnusedCapacity(self.allocator, 1) catch return self.out_of_room();
         const first = if (self.segments.items.len == 0) self.first_buffer else null;
         var seg: Segment = undefined;
         if (first != null and seg_words(first.?) >= min_words) {
@@ -728,7 +731,9 @@ pub const MessageBuilder = struct {
         } else {
             const size_words = @min(@max(min_words, self.next_size), max_segment_words);
             const size_bytes = @as(usize, size_words) * word_bytes;
-            const b = try self.allocator.alignedAlloc(u8, .@"8", size_bytes);
+            const b = self.allocator.alignedAlloc(u8, .@"8", size_bytes) catch {
+                return self.out_of_room();
+            };
             seg = .{ .bytes = b, .used_words = 0, .owned = true };
             if (self.grow) self.next_size = @min(self.next_size *| 2, max_grown_words);
         }
@@ -736,6 +741,10 @@ pub const MessageBuilder = struct {
         @memset(seg.bytes, 0);
         self.segments.appendAssumeCapacity(seg);
         return @intCast(self.segments.items.len - 1);
+    }
+
+    fn out_of_room(self: *const MessageBuilder) Error {
+        return if (self.bounded) error.MessageTooLarge else error.OutOfMemory;
     }
 
     fn has_room(self: *MessageBuilder, seg: u32, size_words: u64) bool {

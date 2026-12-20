@@ -638,6 +638,7 @@ fn slot_build(vat: *Vat, index: u32) void {
     const allocator = slot.segment_fba_allocator.allocator();
     slot.builder = .init_buffer(allocator, @alignCast(first[0..first_len]));
     slot.builder.cap_table = &slot.caps;
+    slot.builder.bounded = true;
     slot.caps.count = 0;
     slot.state = .building;
     slot.reader_ready = false;
@@ -2446,7 +2447,7 @@ const DisembargoControl = struct {
     fn build(self: DisembargoControl, m: wire.Message.Builder) layout.Error!void {
         const d = try m.init_disembargo();
         write_target(try d.init_target(), self.target) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
+            error.OutOfMemory, error.MessageTooLarge => |e| e,
             else => unreachable,
         };
         const ctx = d.init_context();

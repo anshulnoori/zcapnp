@@ -485,6 +485,15 @@ fn test_large_messages(driver: Driver) !void {
         var response = try g.wait(io);
         try testing.expect(LargeImpl.check(try (try response.results()).get_data_field(), 11));
     }
+    // A message larger than `message_bytes_max` fails as too large, not as
+    // out of memory.
+    const request = try client.corge(io);
+    defer request.deinit(io);
+    const params = try request.params();
+    try testing.expectError(
+        error.MessageTooLarge,
+        params.init_data_field(Pair.options.message_bytes_max),
+    );
 }
 
 test "large messages" {
