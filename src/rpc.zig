@@ -1,0 +1,305 @@
+//! Cap'n Proto RPC, Level 1: two-party calls, promise pipelining, and
+//! capabilities passed in both directions.
+//!
+//! A `Vat` owns every table, message slot, and client of the capabilities it
+//! hosts or holds. One actor runs it: `Vat.run` on a `std.Io`, or the
+//! io_uring driver on Linux. Any task may hold clients, send requests, and
+//! wait for results; those operations hand work to the actor through a
+//! bounded inbox and never touch its tables.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const layout = @import("layout.zig");
+const capnp = @import("capnp.zig");
+
+pub const Vat = @import("rpc/Vat.zig");
+pub const wire = @import("rpc/rpc.capnp.zig");
+pub const IoDriver = @import("rpc/IoDriver.zig");
+pub const UringDriver = if (@import("builtin").os.tag == .linux)
+    @import("rpc/UringDriver.zig")
+else
+    void;
+
+pub const Options = Vat.Options;
+/// `std.Io`, for generated code, which imports only `capnp`.
+pub const Io = std.Io;
+pub const Failure = Vat.Failure;
+
+pub const Error = layout.Error || Io.Cancelable || error{
+    /// The call failed on the side that ran it.
+    Failed,
+    /// The callee was out of resources, or a table of this vat was full.
+    Overloaded,
+    /// The connection the call depended on is gone.
+    Disconnected,
+    /// The callee does not implement the method.
+    Unimplemented,
+    /// The client is null, which every call fails on.
+    NullCapability,
+    /// The vat is shutting down.
+    Closed,
+};
+
+/// A reference to a capability. Each copy that is kept must be balanced:
+/// `dup` adds a reference and `release` drops one. Clients read from a
+/// message belong to that message and stay valid while it does.
+pub const Client = struct {
+    vat: ?*Vat = null,
+    index: u32 = 0,
+    generation: u32 = 0,
+
+    pub fn is_null(self: Client) bool {
+        return self.vat == null;
+    }
+
+    pub fn dup(self: Client) Client {
+        const vat = self.vat orelse return self;
+        vat.client_dup(self);
+        return self;
+    }
+
+    pub fn release(self: Client, io: Io) void {
+        const vat = self.vat orelse return;
+        vat.client_release(io, self);
+    }
+
+    /// Starts a call of method `M` on this client.
+    pub fn request(self: Client, io: Io, comptime M: type) Error!Request(M) {
+        const vat = self.vat orelse return error.NullCapability;
+        return .{ .raw = try vat.request_start(io, self, M.interface_id, M.id) };
+    }
+};
+
+/// What generated server code implements: one function that dispatches a
+/// call, and an optional hook run when the last reference goes away.
+pub const Server = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        dispatch: *const fn (ptr: *anyopaque, ctx: *CallContext) Error!void,
+        release: ?*const fn (ptr: *anyopaque) void = null,
+    };
+
+    /// The server for `impl`, a pointer to a struct with a method for each
+    /// method of `Interface` and its superclasses, named as the generated
+    /// client names them. A struct that declares `pub const partial = true;`
+    /// may leave methods out; calls to them fail as unimplemented.
+    pub fn of(comptime Interface: type, impl: anytype) Server {
+        const Impl = @typeInfo(@TypeOf(impl)).pointer.child;
+        const S = struct {
+            fn dispatch(ptr: *anyopaque, ctx: *CallContext) Error!void {
+                const self: *Impl = @ptrCast(@alignCast(ptr));
+                inline for (comptime interfaces_of(Interface)) |I| {
+                    if (ctx.interface_id == I.type_id) return dispatch_method(I, Impl, self, ctx);
+                }
+                return error.Unimplemented;
+            }
+            fn release(ptr: *anyopaque) void {
+                const self: *Impl = @ptrCast(@alignCast(ptr));
+                self.release();
+            }
+        };
+        comptime check_impl(Interface, Impl);
+        const vtable = comptime &VTable{
+            .dispatch = S.dispatch,
+            .release = if (@hasDecl(Impl, "release")) S.release else null,
+        };
+        return .{ .ptr = impl, .vtable = vtable };
+    }
+};
+
+/// `Interface` and every interface it extends, each once.
+fn interfaces_of(comptime Interface: type) []const type {
+    comptime {
+        var list: []const type = &.{Interface};
+        for (Interface.superclasses) |S| {
+            for (interfaces_of(S)) |I| {
+                if (std.mem.indexOfScalar(type, list, I) == null) list = list ++ .{I};
+            }
+        }
+        return list;
+    }
+}
+
+fn check_impl(comptime Interface: type, comptime Impl: type) void {
+    const partial = @hasDecl(Impl, "partial") and Impl.partial;
+    for (interfaces_of(Interface)) |I| for (I.methods) |M| {
+        if (!@hasDecl(Impl, M.name)) {
+            if (partial) continue;
+            @compileError(@typeName(Impl) ++ " lacks method `" ++ M.name ++ "` of " ++
+                @typeName(I) ++ "; add it, or declare `pub const partial = true;`");
+        }
+        const Expected = fn (*Impl, Call(M)) Error!void;
+        if (@TypeOf(@field(Impl, M.name)) != Expected) {
+            @compileError(@typeName(Impl) ++ "." ++ M.name ++ " must be " ++ @typeName(Expected));
+        }
+    };
+}
+
+fn dispatch_method(
+    comptime I: type,
+    comptime Impl: type,
+    self: *Impl,
+    ctx: *CallContext,
+) Error!void {
+    const count = I.methods.len;
+    if (count == 0) return error.Unimplemented;
+    switch (ctx.method_id) {
+        inline 0...count - 1 => |id| {
+            const M = I.methods[id];
+            comptime assert(M.id == id);
+            if (!@hasDecl(Impl, M.name)) return error.Unimplemented;
+            return @field(Impl, M.name)(self, .{ .ctx = ctx });
+        },
+        else => return error.Unimplemented,
+    }
+}
+
+/// A call being built. `params` writes the parameters; `send` starts the
+/// call, and `deinit` discards it unsent.
+pub fn Request(comptime M: type) type {
+    return struct {
+        raw: Vat.RawRequest,
+
+        const Self = @This();
+
+        pub fn params(self: Self) Error!M.Params.Builder {
+            return capnp.get_as(M.Params, try self.raw.content());
+        }
+
+        pub fn send(self: Self, io: Io) Error!Promise(M) {
+            return .{ .raw = try self.raw.send(io) };
+        }
+
+        pub fn deinit(self: Self, io: Io) void {
+            self.raw.discard(io);
+        }
+    };
+}
+
+/// The eventual result of a call. Drop it with `deinit`, which cancels the
+/// call when it has not returned yet.
+pub fn Promise(comptime M: type) type {
+    return struct {
+        raw: Vat.RawPromise,
+
+        const Self = @This();
+
+        /// Waits for the call to return. The response stays valid until
+        /// `deinit`.
+        pub fn wait(self: *Self, io: Io) Error!Response(M) {
+            return .{ .raw = try self.raw.wait(io) };
+        }
+
+        /// Pipelined access to the results: calls on capabilities reached
+        /// through it go to the callee without waiting for the return.
+        pub fn pipeline(self: *Self) M.Results.Pipeline {
+            return .{ .raw = .{ .vat = self.raw.vat, .promise = self.raw.handle } };
+        }
+
+        /// The exception's reason when the call failed.
+        pub fn failure(self: *const Self) ?*const Failure {
+            return self.raw.failure();
+        }
+
+        pub fn deinit(self: *Self, io: Io) void {
+            self.raw.deinit(io);
+        }
+    };
+}
+
+pub fn Response(comptime M: type) type {
+    return struct {
+        raw: Vat.RawResponse,
+
+        pub fn results(self: *@This()) Error!M.Results.Reader {
+            return capnp.read_as(M.Results, try self.raw.content());
+        }
+    };
+}
+
+/// A path into a promised struct, for pipelined calls.
+pub const Pipeline = struct {
+    vat: *Vat,
+    promise: Vat.Handle,
+    ops: Vat.Ops = .{},
+
+    /// The struct or capability in pointer field `index`.
+    pub fn field(self: Pipeline, index: u16) Pipeline {
+        var p = self;
+        p.ops.push(index);
+        return p;
+    }
+
+    /// A client for the capability at the end of the path. Release it.
+    pub fn client(self: Pipeline, io: Io) Error!Client {
+        return self.vat.pipeline_client(io, self.promise, self.ops);
+    }
+};
+
+/// What a server method sees of the call it handles.
+pub const CallContext = Vat.CallContext;
+
+pub fn Call(comptime M: type) type {
+    return struct {
+        ctx: *CallContext,
+
+        const Self = @This();
+        pub const Method = M;
+
+        pub fn params(self: Self) Error!M.Params.Reader {
+            return capnp.read_as(M.Params, try self.ctx.params_content());
+        }
+
+        /// The results, started empty on first use.
+        pub fn results(self: Self) Error!M.Results.Builder {
+            return capnp.get_as(M.Results, try self.ctx.results_content(null));
+        }
+
+        /// Keeps the call open after the method returns, to finish it from
+        /// another task with the returned handle.
+        pub fn defer_return(self: Self) Deferred(M) {
+            return .{ .raw = self.ctx.defer_return() };
+        }
+
+        /// Whether the caller canceled the call.
+        pub fn is_canceled(self: Self) bool {
+            return self.ctx.is_canceled();
+        }
+    };
+}
+
+/// A call whose method returned without finishing it.
+pub fn Deferred(comptime M: type) type {
+    return struct {
+        raw: Vat.RawDeferred,
+
+        const Self = @This();
+
+        pub fn params(self: *Self) Error!M.Params.Reader {
+            return capnp.read_as(M.Params, try self.raw.params_content());
+        }
+
+        pub fn results(self: *Self, io: Io) Error!M.Results.Builder {
+            return capnp.get_as(M.Results, try self.raw.results_content(io));
+        }
+
+        pub fn finish(self: *Self, io: Io) void {
+            self.raw.finish(io, null);
+        }
+
+        pub fn fail(self: *Self, io: Io, failure: Failure) void {
+            self.raw.finish(io, failure);
+        }
+
+        pub fn is_canceled(self: *Self) bool {
+            return self.raw.is_canceled();
+        }
+    };
+}
+
+/// Generated code reads a capability field through this.
+pub fn read_client(p: layout.PointerReader) Error!Client {
+    return p.get_capability();
+}

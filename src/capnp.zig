@@ -7,6 +7,9 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const framing = @import("serialize.zig");
 
+/// Cap'n Proto RPC.
+pub const rpc = @import("rpc.zig");
+
 pub const Error = layout.Error;
 pub const ElementSize = layout.ElementSize;
 pub const ReaderOptions = layout.ReaderOptions;
@@ -19,6 +22,7 @@ pub const StructBuilder = layout.StructBuilder;
 pub const RawListReader = layout.ListReader;
 pub const RawListBuilder = layout.ListBuilder;
 pub const canonicalize = layout.canonicalize;
+pub const CapTable = layout.CapTable;
 pub const total_size = layout.total_size;
 
 pub const Message = framing.Message;
@@ -35,7 +39,7 @@ pub const parse_frame = framing.parse_frame;
 pub const max_segments = framing.max_segments;
 
 /// What a schema type is, for types that are not plain Zig scalars or enums.
-pub const Kind = enum { @"struct", text, data, list, any_pointer };
+pub const Kind = enum { @"struct", text, data, list, any_pointer, interface };
 
 pub const Text = struct {
     pub const capnp_kind: Kind = .text;
@@ -131,6 +135,7 @@ pub fn ListReader(comptime E: type) type {
             .@"struct", .any_pointer => E.Reader,
             .text, .data => Error![]const u8,
             .list => Error!E.Reader,
+            .interface => Error!E.Client,
         } else E;
 
         /// Element `i`, which must be less than `len()`.
@@ -141,6 +146,7 @@ pub fn ListReader(comptime E: type) type {
                 .text => return self.raw.get_pointer(i).get_text(""),
                 .data => return self.raw.get_pointer(i).get_data(""),
                 .list => return read_list(E.Elem, self.raw.get_pointer(i), null),
+                .interface => return .{ .raw = try self.raw.get_pointer(i).get_capability() },
             };
             return switch (@typeInfo(E)) {
                 .void => {},
@@ -167,6 +173,7 @@ pub fn ListBuilder(comptime E: type) type {
             .@"struct", .any_pointer => E.Builder,
             .text, .data => Error![]const u8,
             .list => Error!E.Builder,
+            .interface => Error!E.Client,
         } else E;
 
         /// Element `i`. For structs and pointers this is a builder for it.
@@ -177,6 +184,7 @@ pub fn ListBuilder(comptime E: type) type {
                 .text => return self.raw.get_pointer(i).get_text(""),
                 .data => return self.raw.get_pointer(i).get_data(""),
                 .list => return get_list(E.Elem, self.raw.get_pointer(i), null),
+                .interface => return .{ .raw = try self.raw.get_pointer(i).get_capability() },
             };
             return switch (@typeInfo(E)) {
                 .void => {},
@@ -190,6 +198,7 @@ pub fn ListBuilder(comptime E: type) type {
             .@"struct", .any_pointer => @compileError("use get(i) to build struct elements"),
             .text, .data => []const u8,
             .list => E.Reader,
+            .interface => E.Client,
         } else E;
 
         const SetResult = if (kind_of(E) != null) Error!void else void;
@@ -200,6 +209,7 @@ pub fn ListBuilder(comptime E: type) type {
                 .text => return self.raw.get_pointer(i).set_text(value),
                 .data => return self.raw.get_pointer(i).set_data(value),
                 .list => return self.raw.get_pointer(i).set_list(value.raw),
+                .interface => return self.raw.get_pointer(i).set_capability(value.raw),
                 else => unreachable,
             };
             switch (@typeInfo(E)) {
@@ -227,6 +237,7 @@ pub fn read_as(comptime T: type, p: PointerReader) Error!ReaderOf(T) {
         .data => p.get_data(""),
         .list => read_list(T.Elem, p, null),
         .any_pointer => p,
+        .interface => .{ .raw = try p.get_capability() },
     };
 }
 
@@ -238,6 +249,7 @@ pub fn get_as(comptime T: type, p: PointerBuilder) Error!BuilderOf(T) {
         .data => p.get_data(""),
         .list => get_list(T.Elem, p, null),
         .any_pointer => p,
+        .interface => .{ .raw = try p.get_capability() },
     };
 }
 
@@ -249,6 +261,7 @@ pub fn init_as(comptime T: type, p: PointerBuilder) Error!T.Builder {
 fn ReaderOf(comptime T: type) type {
     return switch (kind_of(T).?) {
         .text, .data => []const u8,
+        .interface => T.Client,
         else => T.Reader,
     };
 }
@@ -256,6 +269,7 @@ fn ReaderOf(comptime T: type) type {
 fn BuilderOf(comptime T: type) type {
     return switch (kind_of(T).?) {
         .text, .data => []const u8,
+        .interface => T.Client,
         else => T.Builder,
     };
 }

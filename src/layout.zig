@@ -9,6 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const Client = @import("rpc.zig").Client;
 
 pub const Error = error{
     OutOfMemory,
@@ -29,8 +30,13 @@ pub const Error = error{
     InvalidText,
     /// A segment's length is not a whole number of words.
     InvalidSegment,
-    /// Capability pointers need RPC, which this library does not implement yet.
+    /// A capability pointer where none may be: in a message without a cap
+    /// table, or in canonical form.
     UnsupportedCapability,
+    /// A capability pointer is malformed or names no entry of the cap table.
+    InvalidCapability,
+    /// The message's cap table is full.
+    CapTableFull,
     /// An object or list is larger than a segment can hold.
     MessageTooLarge,
 };
@@ -102,6 +108,14 @@ const FarPointer = packed struct(u64) {
     segment_id: u32,
 };
 
+/// A capability: an index into the cap table of the message that holds it.
+const CapabilityPointer = packed struct(u64) {
+    kind: PointerKind = .other,
+    /// Other kinds of `.other` pointer may be defined later; all must be zero.
+    reserved: u30 = 0,
+    index: u32,
+};
+
 /// The word before the elements of an `.inline_composite` list.
 const CompositeTag = packed struct(u64) {
     kind: PointerKind = .@"struct",
@@ -116,6 +130,7 @@ comptime {
     const offset_bit = @bitOffsetOf(StructPointer, "offset_words");
     assert(offset_bit == @bitOffsetOf(ListPointer, "offset_words"));
     assert(@bitOffsetOf(StructPointer, "data_words") == @bitOffsetOf(CompositeTag, "data_words"));
+    assert(@bitOffsetOf(CapabilityPointer, "index") == 32);
     assert(max_segment_words <= std.math.maxInt(i30));
     assert(max_list_elements <= std.math.maxInt(@FieldType(CompositeTag, "element_count")));
     for (std.enums.values(ElementSize)) |es| {
@@ -243,6 +258,9 @@ pub const MessageReader = struct {
     segments: []const []const u8,
     traversal_remaining_words: u64,
     nesting_limit: u32,
+    /// The capabilities that capability pointers index. Only RPC messages
+    /// have one; without it, capability pointers fail to read.
+    cap_table: ?*const CapTable = null,
 
     pub fn init(segments: []const []const u8, options: ReaderOptions) Error!MessageReader {
         for (segments) |s| if (s.len % word_bytes != 0) return error.InvalidSegment;
@@ -337,7 +355,7 @@ pub const PointerReader = struct {
                 .start_words = try target_index(self.seg, self.word, w),
             },
             .far => {},
-            .other => return error.UnsupportedCapability,
+            .other => return error.UnexpectedPointerType,
         }
         const far: FarPointer = @bitCast(w);
         const msg = self.msg orelse return error.InvalidPointer;
@@ -456,6 +474,50 @@ pub const PointerReader = struct {
 
     pub fn get_data(self: PointerReader, default: []const u8) Error![]const u8 {
         return (try self.get_bytes()) orelse default;
+    }
+
+    /// Whether the pointer is a capability pointer.
+    pub fn is_capability(self: PointerReader) bool {
+        return !self.is_null() and kind_of(word_at(self.seg, self.word)) == .other;
+    }
+
+    /// Reads a capability. The client is the cap table's: it stays valid
+    /// while the message does, and `dup` keeps it longer. A null pointer
+    /// reads as the null client.
+    pub fn get_capability(self: PointerReader) Error!Client {
+        if (self.is_null()) return .{};
+        const cp: CapabilityPointer = @bitCast(word_at(self.seg, self.word));
+        if (cp.kind != .other) return error.UnexpectedPointerType;
+        if (cp.reserved != 0) return error.InvalidCapability;
+        const msg = self.msg orelse return error.UnsupportedCapability;
+        const table = msg.cap_table orelse return error.UnsupportedCapability;
+        return table.get(cp.index) orelse error.InvalidCapability;
+    }
+};
+
+/// The capabilities a message refers to by index. Entries are owned
+/// references: whoever frees the table releases them.
+pub const CapTable = struct {
+    clients: []Client,
+    count: u32 = 0,
+
+    pub fn get(self: *const CapTable, index: u32) ?Client {
+        assert(self.count <= self.clients.len);
+        if (index >= self.count) return null;
+        return self.clients[index];
+    }
+
+    /// Adds `client`, taking over its reference, and returns its index.
+    pub fn add(self: *CapTable, client: Client) Error!u32 {
+        assert(self.count <= self.clients.len);
+        if (self.count == self.clients.len) return error.CapTableFull;
+        self.clients[self.count] = client;
+        self.count += 1;
+        return self.count - 1;
+    }
+
+    pub fn items(self: *const CapTable) []Client {
+        return self.clients[0..self.count];
     }
 };
 
@@ -616,6 +678,8 @@ pub const MessageBuilder = struct {
     /// Whether each new segment is twice the size of the last.
     grow: bool = true,
     first_buffer: ?[]align(word_bytes) u8 = null,
+    /// Where capability pointers written into the message are recorded.
+    cap_table: ?*CapTable = null,
 
     const Segment = struct { bytes: []align(word_bytes) u8, used_words: u32, owned: bool };
 
@@ -1082,6 +1146,10 @@ pub const PointerBuilder = struct {
     /// Copies what `src` points to. It recurses once per level of nesting,
     /// which the reader's nesting limit bounds.
     fn copy(self: PointerBuilder, src: PointerReader, canonical: bool) Error!void {
+        if (src.is_capability()) {
+            if (canonical) return error.UnsupportedCapability;
+            return self.set_capability(try src.get_capability());
+        }
         const t = (try src.resolve()) orelse return self.clear();
         return switch (kind_of(t.tag)) {
             .@"struct" => self.copy_struct(try src.get_struct(null), canonical),
@@ -1136,6 +1204,28 @@ pub const PointerBuilder = struct {
                 }
             },
         }
+    }
+
+    /// Sets the pointer to `client`, which the message's cap table keeps a
+    /// reference to. The null client writes a null pointer.
+    pub fn set_capability(self: PointerBuilder, client: Client) Error!void {
+        if (client.is_null()) return self.clear();
+        const table = self.msg.cap_table orelse return error.UnsupportedCapability;
+        const index = try table.add(client.dup());
+        self.zero_target();
+        self.set(@bitCast(CapabilityPointer{ .index = index }));
+        assert(kind_of(self.get()) == .other);
+    }
+
+    /// The client a capability pointer written into this message refers to.
+    pub fn get_capability(self: PointerBuilder) Error!Client {
+        const w = self.get();
+        if (w == 0) return .{};
+        const cp: CapabilityPointer = @bitCast(w);
+        if (cp.kind != .other) return error.UnexpectedPointerType;
+        assert(cp.reserved == 0);
+        const table = self.msg.cap_table orelse return error.UnsupportedCapability;
+        return table.get(cp.index) orelse error.InvalidCapability;
     }
 
     /// Points `self` at what `src` points to, then nulls `src`. Both are in
@@ -1195,6 +1285,7 @@ fn copy_element(dst: StructBuilder, src: StructReader, size: Size, canonical: bo
 /// recurses once per level of nesting, which the reader's nesting limit
 /// bounds.
 pub fn total_size(p: PointerReader) Error!u64 {
+    if (p.is_capability()) return 0;
     const t = (try p.resolve()) orelse return 0;
     if (kind_of(t.tag) == .@"struct") {
         const s = try p.get_struct(null);

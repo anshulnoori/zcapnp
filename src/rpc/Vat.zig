@@ -1,0 +1,2432 @@
+//! The RPC protocol core: every table of a vat, and how each message and
+//! command changes them.
+//!
+//! One actor runs a vat. Only the actor calls `apply` and `receive`, and those
+//! run to completion without suspending: they use `io` only to wake tasks
+//! that wait on an `Io.Event` and to put into queues that always have room.
+//! Other tasks reach the actor through `post`, and touch only atomics and the
+//! free lists, which are thread-safe `Io.Queue`s.
+//!
+//! The protocol follows the C++ reference implementation, `rpc.c++` at
+//! capnproto v1.1.0, and the comments in `rpc.capnp`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const layout = @import("../layout.zig");
+const framing = @import("../serialize.zig");
+const capnp = @import("../capnp.zig");
+const rpc = @import("../rpc.zig");
+const wire = @import("rpc.capnp.zig");
+
+const Client = rpc.Client;
+const Server = rpc.Server;
+const Error = rpc.Error;
+
+const Vat = @This();
+
+pub const Options = struct {
+    /// Limits for reading every message a peer sends.
+    reader: layout.ReaderOptions = .{},
+    /// The largest message, framing included, sent or received. A peer that
+    /// sends a larger one is aborted; a larger outgoing message fails with
+    /// `error.MessageTooLarge`.
+    message_bytes_max: u32 = 256 * 1024,
+    /// Connections open at once.
+    sessions_max: u16 = 4,
+    /// Calls this vat has in flight on one connection. More wait their turn.
+    questions_max: u16 = 16,
+    /// Calls a peer may have in flight. More fail as overloaded.
+    answers_max: u16 = 16,
+    /// Capabilities a peer may have given this vat on one connection.
+    imports_max: u16 = 256,
+    /// Capabilities this vat may have given a peer on one connection.
+    exports_max: u16 = 256,
+    /// Promise resolutions waiting for a loopback on one connection.
+    embargoes_max: u16 = 16,
+    /// Clients of the whole vat: local servers, imports, and pipelines.
+    clients_max: u32 = 1024,
+    /// Results of the whole vat being computed or held.
+    promises_max: u32 = 256,
+    /// Capabilities in one message.
+    caps_per_message_max: u16 = 64,
+    /// Segments in one received message.
+    segments_per_frame_max: u16 = 32,
+    /// Message slots beyond what the connections need, for local calls.
+    local_slots: u32 = 16,
+    /// Commands waiting for the actor.
+    inbox_count: u32 = 256,
+    /// The capability a peer's `Bootstrap` gets.
+    bootstrap: ?Server = null,
+};
+
+/// The longest transform path of a pipelined call.
+pub const pipeline_ops_max = 8;
+/// Bytes of an exception's reason that a vat keeps.
+pub const reason_bytes_max = 120;
+/// Bytes of a slot for control messages: finish, release, resolve,
+/// disembargo, and exceptions.
+const control_bytes = 1024;
+/// Words of the first segment of a built message. Later segments double.
+const first_segment_words = 1024;
+const word_bytes = 8;
+const none: u32 = std.math.maxInt(u32);
+
+comptime {
+    assert(reason_bytes_max + 128 < control_bytes);
+    assert(pipeline_ops_max <= std.math.maxInt(u8));
+}
+
+pub const Handle = struct { index: u32 = none, generation: u32 = 0 };
+
+pub const Ops = struct {
+    count: u8 = 0,
+    items: [pipeline_ops_max]u16 = undefined,
+
+    pub fn push(self: *Ops, index: u16) void {
+        // A path longer than the limit is a schema the generator rejects.
+        assert(self.count < pipeline_ops_max);
+        self.items[self.count] = index;
+        self.count += 1;
+    }
+
+    pub fn slice(self: *const Ops) []const u16 {
+        return self.items[0..self.count];
+    }
+};
+
+/// An exception: its type and the start of its reason.
+pub const Failure = struct {
+    kind: wire.Exception.Type = .failed,
+    reason_len: u8 = 0,
+    reason_bytes: [reason_bytes_max]u8 = undefined,
+
+    pub fn init(kind: wire.Exception.Type, text: []const u8) Failure {
+        var f: Failure = .{ .kind = kind };
+        f.reason_len = @intCast(@min(text.len, reason_bytes_max));
+        @memcpy(f.reason_bytes[0..f.reason_len], text[0..f.reason_len]);
+        return f;
+    }
+
+    pub fn reason(self: *const Failure) []const u8 {
+        return self.reason_bytes[0..self.reason_len];
+    }
+
+    pub fn to_error(self: *const Failure) Error {
+        return switch (self.kind) {
+            .overloaded => error.Overloaded,
+            .disconnected => error.Disconnected,
+            .unimplemented => error.Unimplemented,
+            else => error.Failed,
+        };
+    }
+
+    fn from_error(err: anyerror) Failure {
+        return switch (err) {
+            error.Overloaded => .init(.overloaded, "overloaded"),
+            error.Disconnected => .init(.disconnected, "disconnected"),
+            error.Unimplemented => .init(.unimplemented, "method not implemented"),
+            error.NullCapability => .init(.failed, "called a null capability"),
+            else => .init(.failed, @errorName(err)),
+        };
+    }
+};
+
+/// An intrusive FIFO of slots, linked through `Slot.next`.
+const List = struct {
+    head: u32 = none,
+    tail: u32 = none,
+
+    fn is_empty(self: List) bool {
+        return self.head == none;
+    }
+};
+
+/// A message buffer: a frame read from a peer, or a message being built.
+pub const Slot = struct {
+    /// The whole buffer. A frame read from a peer starts at 0. A built
+    /// message's first segment starts at `header_room`, so that its segment
+    /// table ends exactly where the segment begins.
+    bytes: []align(word_bytes) u8,
+    header_room: u32,
+    state: enum { free, frame, building } = .free,
+    caps: layout.CapTable,
+    segments: [][]const u8,
+    reader: layout.MessageReader = undefined,
+    builder: layout.MessageBuilder = undefined,
+    list_bytes: [1024]u8 align(word_bytes) = undefined,
+    list_fba: std.heap.FixedBufferAllocator = undefined,
+    rest_fba: std.heap.FixedBufferAllocator = undefined,
+    segment_fba_allocator: SegmentAllocator = undefined,
+    /// References held by the actor: promises, answers, and queued calls.
+    refs: u32 = 0,
+    /// Whether a driver is writing the slot's frame.
+    writing: bool = false,
+    next: u32 = none,
+    /// For a call: its target and the promise that gets its result.
+    target: Client = .{},
+    promise: Handle = .{},
+    /// For a call waiting for a question: where it goes on the wire.
+    wire_target: WireTarget = .{ .imported = 0 },
+    /// For a frame: the connection it came from.
+    session: u16 = 0,
+    /// For a built message ready to write: where its segment table starts.
+    frame_start: u32 = 0,
+    /// Whether `reader` is set. Once it is, only copies of it are read, so
+    /// tasks reading results never race the actor.
+    reader_ready: bool = false,
+};
+
+const WireTarget = union(enum) {
+    imported: u32,
+    promised: struct { question: u32, ops: Ops },
+};
+
+/// Gives a builder's segment list and later segments separate buffers, so a
+/// segment never lands between the list's allocations.
+const SegmentAllocator = struct {
+    list: Allocator,
+    rest: Allocator,
+
+    fn allocator(self: *SegmentAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = Allocator.noFree,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *SegmentAllocator = @ptrCast(@alignCast(ctx));
+        const from = if (len >= first_segment_words * word_bytes) self.rest else self.list;
+        return from.rawAlloc(len, alignment, ra);
+    }
+};
+
+const ClientEntry = struct {
+    generation: u32 = 0,
+    refs: std.atomic.Value(u32) = .init(0),
+    kind: Kind = .free,
+    /// Whether a call went out through this client while it was a promise,
+    /// which makes its resolution wait for an embargo.
+    received_call: bool = false,
+    embargo: ?struct { session: u16, index: u16 } = null,
+    /// Calls held until the embargo lifts.
+    queued: List = .{},
+
+    const Kind = union(enum) {
+        free,
+        broken: Failure,
+        local: Server,
+        import: struct { session: u16, import: u16 },
+        pipeline: struct { promise: u32, ops: Ops },
+        /// A resolved promise. Holds a reference to its resolution.
+        forward: u32,
+    };
+};
+
+const PromiseEntry = struct {
+    generation: u32 = 0,
+    refs: std.atomic.Value(u32) = .init(0),
+    state: enum { free, pending, done } = .free,
+    event: Io.Event = .unset,
+    /// A slot holding a `Return` with the results. Null for empty results.
+    result: u32 = none,
+    failed: bool = false,
+    failure: Failure = .{},
+    route: union(enum) {
+        none,
+        local,
+        question: struct { session: u16, question: u16 },
+    } = .none,
+    /// A peer waiting for this result: an answer.
+    answer: ?struct { session: u16, id: u32, sent_elsewhere: bool } = null,
+    /// Another promise that takes this result, for a peer's tail call.
+    follower: u32 = none,
+    /// The params of a call a local server is running.
+    params: u32 = none,
+    /// Whether the result slot went to the peer as a `Return`, so its cap
+    /// table names exports that a `Finish` may release.
+    returned: bool = false,
+    canceled: bool = false,
+    /// Calls on this promise's pipeline waiting for a local result.
+    queued: List = .{},
+};
+
+const Question = struct {
+    state: enum { free, waiting, returned } = .free,
+    promise: u32 = none,
+    finish_sent: bool = false,
+    no_finish_needed: bool = false,
+};
+
+const Import = struct {
+    export_id: u32 = 0,
+    client: u32 = none,
+    /// Times the peer sent this capability, which a `Release` returns.
+    remote_refs: u32 = 0,
+    /// Whether the peer sent it as a promise, which resolves later.
+    promise: bool = false,
+};
+
+const Export = struct {
+    client: u32 = none,
+    refs: u32 = 0,
+    promise: bool = false,
+    resolved: bool = false,
+};
+
+const Embargo = struct {
+    client: u32 = none,
+    /// The promise kept open so the disembargo can name its question.
+    promise: u32 = none,
+};
+
+const Session = struct {
+    state: enum { free, open, closed } = .free,
+    questions: []Question,
+    question_free: std.ArrayList(u16),
+    /// Calls waiting for a free question, in order.
+    calls_waiting: List = .{},
+    answers: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    imports: []Import,
+    import_free: std.ArrayList(u16),
+    import_ids: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+    exports: []Export,
+    export_free: std.ArrayList(u16),
+    embargoes: []Embargo,
+    embargo_free: std.ArrayList(u16),
+    control_free: std.ArrayList(u32),
+    /// Slots for the driver to write, in order.
+    outbox: Io.Queue(u32),
+    outbox_buffer: []u32,
+};
+
+pub const Command = union(enum) {
+    /// A call built in a slot, with its target and promise set.
+    call: u32,
+    bootstrap: struct { session: u16, promise: Handle },
+    drop_promise: Handle,
+    /// Clients lost their last reference: see `dropped`.
+    dropped,
+    /// An unsent request.
+    discard: u32,
+    /// A deferred call finished. Its failure, if any, is in its promise.
+    deferred_return: struct { promise: Handle, failed: bool },
+    frame: struct { session: u16, slot: u32 },
+    written: u32,
+    /// A driver took the session from the free list.
+    open: u16,
+    /// The connection failed or ended. The driver stops writing.
+    disconnected: u16,
+    /// The driver is done with the session: every slot it wrote is back.
+    closed: u16,
+};
+
+allocator: Allocator,
+io: Io,
+options: Options,
+slots: []Slot,
+/// Slots `0..big_count` hold whole messages; the rest are control slots,
+/// a fixed share for each session.
+big_count: u32,
+big_free: Io.Queue(u32),
+segments_buffer: [][]const u8,
+caps_buffer: []Client,
+bytes_buffer: []align(word_bytes) u8,
+clients: []ClientEntry,
+client_free: Io.Queue(u32),
+promises: []PromiseEntry,
+promise_free: Io.Queue(u32),
+sessions: []Session,
+session_free: Io.Queue(u16),
+inbox: Io.Queue(Command),
+/// Clients whose last reference is gone. Each client is in it at most once,
+/// so it holds them all and putting never waits: releasing a client is safe
+/// on the actor, which could deadlock waiting for room in its own inbox.
+dropped: Io.Queue(u32),
+/// Called after `post`, for drivers that must wake their loop.
+wake: ?struct { ctx: *anyopaque, function: *const fn (ctx: *anyopaque) void } = null,
+/// Why the peer being handled broke the protocol.
+violation: []const u8 = "",
+arena: std.heap.ArenaAllocator,
+
+/// Slots for whole messages: for each session, two per question and answer
+/// (the call or params, and the results) and two spares, plus the local ones.
+pub fn big_slots_count(o: Options) u32 {
+    const per_session = 2 * (@as(u32, o.questions_max) + o.answers_max) + 2;
+    return @as(u32, o.sessions_max) * per_session + o.local_slots;
+}
+
+/// Control messages a session can have unwritten at once: one finish per
+/// question, one return per answer, one release per import, one resolve per
+/// export, one disembargo per embargo, and room for an abort.
+fn control_slots_per_session(o: Options) u32 {
+    return @as(u32, o.questions_max) + o.answers_max + o.imports_max + o.exports_max +
+        o.embargoes_max + 4;
+}
+
+/// Bytes of segment table room before a big slot's first segment.
+fn big_header_room(o: Options) u32 {
+    return @intCast(std.mem.alignForward(usize, 4 + 4 * @as(usize, o.segments_per_frame_max), 8));
+}
+
+/// Initializes the vat in place. Everything it will use is allocated here,
+/// from `gpa`, and freed by `deinit`; nothing is allocated later.
+pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
+    assert(options.message_bytes_max >= 2 * first_segment_words * word_bytes);
+    assert(options.message_bytes_max % word_bytes == 0);
+    assert(options.sessions_max > 0);
+    assert(options.questions_max > 0 and options.answers_max > 0);
+    vat.* = .{
+        .allocator = gpa,
+        .io = io,
+        .options = options,
+        .arena = .init(gpa),
+        .slots = &.{},
+        .big_count = big_slots_count(options),
+        .big_free = undefined,
+        .segments_buffer = &.{},
+        .caps_buffer = &.{},
+        .bytes_buffer = &.{},
+        .clients = &.{},
+        .client_free = undefined,
+        .promises = &.{},
+        .promise_free = undefined,
+        .sessions = &.{},
+        .session_free = undefined,
+        .inbox = undefined,
+        .dropped = undefined,
+    };
+    errdefer vat.arena.deinit();
+    const a = vat.arena.allocator();
+    try vat.init_slots(a);
+    vat.clients = try a.alloc(ClientEntry, options.clients_max);
+    @memset(vat.clients, .{});
+    vat.client_free = try free_list(u32, a, io, 0, options.clients_max);
+    vat.promises = try a.alloc(PromiseEntry, options.promises_max);
+    @memset(vat.promises, .{});
+    vat.promise_free = try free_list(u32, a, io, 0, options.promises_max);
+    vat.inbox = .init(try a.alloc(Command, options.inbox_count));
+    vat.dropped = .init(try a.alloc(u32, options.clients_max));
+    vat.sessions = try a.alloc(Session, options.sessions_max);
+    for (vat.sessions, 0..) |*s, i| try vat.init_session(a, s, @intCast(i));
+    vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
+}
+
+pub fn deinit(vat: *Vat) void {
+    vat.arena.deinit();
+    vat.* = undefined;
+}
+
+/// A queue holding `first..first + count`, for a free list.
+fn free_list(comptime T: type, a: Allocator, io: Io, first: u32, count: u32) !Io.Queue(T) {
+    var q: Io.Queue(T) = .init(try a.alloc(T, count));
+    for (0..count) |i| q.putOneUncancelable(io, @intCast(first + i)) catch unreachable;
+    return q;
+}
+
+fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
+    const o = vat.options;
+    const controls = @as(u32, o.sessions_max) * control_slots_per_session(o);
+    const count = vat.big_count + controls;
+    const bytes = @as(usize, vat.big_count) * o.message_bytes_max +
+        @as(usize, controls) * control_bytes;
+    vat.bytes_buffer = try a.alignedAlloc(u8, .@"8", bytes);
+    vat.slots = try a.alloc(Slot, count);
+    vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * o.segments_per_frame_max);
+    vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
+    var offset: usize = 0;
+    for (vat.slots, 0..) |*slot, i| {
+        const big = i < vat.big_count;
+        const size: usize = if (big) o.message_bytes_max else control_bytes;
+        const segs_max = o.segments_per_frame_max;
+        const segs = vat.segments_buffer[i * segs_max ..][0..segs_max];
+        const caps = vat.caps_buffer[i * o.caps_per_message_max ..][0..o.caps_per_message_max];
+        slot.* = .{
+            .bytes = @alignCast(vat.bytes_buffer[offset..][0..size]),
+            .header_room = if (big) big_header_room(o) else word_bytes,
+            .caps = .{ .clients = caps },
+            .segments = segs,
+        };
+        offset += size;
+    }
+    assert(offset == bytes);
+    vat.big_free = try free_list(u32, a, vat.io, 0, vat.big_count);
+}
+
+fn init_session(vat: *Vat, a: Allocator, s: *Session, index: u16) Allocator.Error!void {
+    const o = vat.options;
+    const per = control_slots_per_session(o);
+    s.* = .{
+        .questions = try a.alloc(Question, o.questions_max),
+        .question_free = try .initCapacity(a, o.questions_max),
+        .imports = try a.alloc(Import, o.imports_max),
+        .import_free = try .initCapacity(a, o.imports_max),
+        .exports = try a.alloc(Export, o.exports_max),
+        .export_free = try .initCapacity(a, o.exports_max),
+        .embargoes = try a.alloc(Embargo, o.embargoes_max),
+        .embargo_free = try .initCapacity(a, o.embargoes_max),
+        .control_free = try .initCapacity(a, per),
+        .outbox = undefined,
+        .outbox_buffer = try a.alloc(u32, vat.big_count + per),
+    };
+    try s.answers.ensureTotalCapacity(a, o.answers_max);
+    try s.import_ids.ensureTotalCapacity(a, o.imports_max);
+    const first_control = vat.big_count + @as(u32, index) * per;
+    for (0..per) |i| s.control_free.appendAssumeCapacity(first_control + @as(u32, @intCast(i)));
+    vat.reset_session(s);
+}
+
+/// Empties a session's tables. Its control slots must all be free.
+fn reset_session(vat: *Vat, s: *Session) void {
+    const o = vat.options;
+    assert(s.control_free.items.len == control_slots_per_session(o));
+    @memset(s.questions, .{});
+    @memset(s.imports, .{});
+    @memset(s.exports, .{});
+    @memset(s.embargoes, .{});
+    fill_stack(u16, &s.question_free, o.questions_max);
+    fill_stack(u16, &s.import_free, o.imports_max);
+    fill_stack(u16, &s.export_free, o.exports_max);
+    fill_stack(u16, &s.embargo_free, o.embargoes_max);
+    s.answers.clearRetainingCapacity();
+    s.import_ids.clearRetainingCapacity();
+    s.calls_waiting = .{};
+    s.outbox = .init(s.outbox_buffer);
+    s.state = .free;
+}
+
+/// Fills `stack` so that it pops `0, 1, 2, ...`.
+fn fill_stack(comptime T: type, stack: *std.ArrayList(T), count: u32) void {
+    stack.clearRetainingCapacity();
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        stack.appendAssumeCapacity(@intCast(i));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/// Hands `command` to the actor. Waits while the inbox is full.
+pub fn post(vat: *Vat, io: Io, command: Command) Error!void {
+    vat.inbox.putOne(io, command) catch |err| switch (err) {
+        error.Closed => return error.Closed,
+        error.Canceled => return error.Canceled,
+    };
+    if (vat.wake) |w| w.function(w.ctx);
+}
+
+/// Like `post`, for cleanup that must not be skipped.
+pub fn post_uncancelable(vat: *Vat, io: Io, command: Command) void {
+    vat.inbox.putOneUncancelable(io, command) catch return;
+    if (vat.wake) |w| w.function(w.ctx);
+}
+
+/// Applies one command. Actor only.
+pub fn apply(vat: *Vat, command: Command) void {
+    switch (command) {
+        .call => |slot| vat.start_call(slot),
+        .bootstrap => |b| vat.start_bootstrap(b.session, b.promise.index),
+        .drop_promise => |h| {
+            vat.check_promise(h);
+            vat.promise_unref(h.index);
+        },
+        .dropped => vat.drain_dropped(),
+        .discard => |slot| vat.slot_unref(slot),
+        .deferred_return => |d| vat.finish_deferred(d.promise.index, d.failed),
+        .frame => |f| vat.receive(f.session, f.slot),
+        .written => |slot| vat.slot_written(slot),
+        .open => |session| vat.open_session(session),
+        .disconnected => |session| {
+            const s = &vat.sessions[session];
+            if (s.state == .open) vat.abort_session(session, .init(.disconnected, "disconnected"));
+            vat.sessions[session].outbox.close(vat.io);
+        },
+        .closed => |session| vat.free_session(session),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slots
+
+fn take_big(vat: *Vat, io: Io) Error!u32 {
+    return vat.big_free.getOne(io) catch |err| switch (err) {
+        error.Closed => error.Closed,
+        error.Canceled => error.Canceled,
+    };
+}
+
+/// A free big slot if one is free now. Actor only.
+fn try_take_big(vat: *Vat) ?u32 {
+    var buffer: [1]u32 = undefined;
+    const n = vat.big_free.getUncancelable(vat.io, &buffer, 0) catch return null;
+    return if (n == 1) buffer[0] else null;
+}
+
+/// A free control slot of `session`, keeping the last one for an abort.
+fn take_control(vat: *Vat, session: u16, for_abort: bool) ?u32 {
+    const free = &vat.sessions[session].control_free;
+    if (free.items.len == 0) return null;
+    if (free.items.len == 1 and !for_abort) return null;
+    return free.pop().?;
+}
+
+fn session_of_control(vat: *Vat, index: u32) u16 {
+    assert(index >= vat.big_count);
+    return @intCast((index - vat.big_count) / control_slots_per_session(vat.options));
+}
+
+/// Starts building a message in a free slot, with one reference.
+fn slot_build(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    assert(slot.state == .free);
+    assert(slot.refs == 0 and !slot.writing);
+    const first = slot.bytes[slot.header_room..];
+    const first_len = @min(first.len, first_segment_words * word_bytes);
+    slot.list_fba = .init(&slot.list_bytes);
+    slot.rest_fba = .init(first[first_len..]);
+    slot.segment_fba_allocator = .{
+        .list = slot.list_fba.allocator(),
+        .rest = slot.rest_fba.allocator(),
+    };
+    const allocator = slot.segment_fba_allocator.allocator();
+    slot.builder = .init_buffer(allocator, @alignCast(first[0..first_len]));
+    slot.builder.cap_table = &slot.caps;
+    slot.caps.count = 0;
+    slot.state = .building;
+    slot.reader_ready = false;
+    slot.refs = 1;
+    slot.next = none;
+    slot.target = .{};
+    slot.promise = .{};
+}
+
+/// The message in a slot, to read through a copy: the copy gets its own
+/// traversal budget, and the slot's reader is never changed once set.
+fn slot_reader(vat: *Vat, index: u32) *layout.MessageReader {
+    const slot = &vat.slots[index];
+    if (slot.reader_ready) return &slot.reader;
+    slot.reader_ready = true;
+    switch (slot.state) {
+        .frame => {},
+        .building => {
+            const count = slot.builder.segment_count();
+            assert(count <= slot.segments.len);
+            for (0..count) |i| slot.segments[i] = slot.builder.segment(i);
+            const segments = slot.segments[0..count];
+            slot.reader = layout.MessageReader.init(segments, vat.options.reader) catch
+                unreachable; // Built segments are whole words.
+        },
+        .free => unreachable,
+    }
+    slot.reader.cap_table = &slot.caps;
+    return &slot.reader;
+}
+
+/// Makes a result slot readable by the tasks a promise wakes.
+fn slot_publish(vat: *Vat, index: u32) void {
+    _ = vat.slot_reader(index);
+}
+
+fn slot_unref(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    assert(slot.refs > 0);
+    slot.refs -= 1;
+    if (slot.refs == 0) {
+        vat.release_caps(index);
+        if (!slot.writing) vat.slot_free(index);
+    }
+}
+
+/// Drops the slot's capabilities, which no reader of it may use afterwards.
+fn release_caps(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    for (slot.caps.items()) |c| vat.client_unref(c);
+    slot.caps.count = 0;
+    if (!slot.target.is_null()) vat.client_unref(slot.target);
+    slot.target = .{};
+}
+
+fn slot_written(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    assert(slot.writing);
+    slot.writing = false;
+    if (slot.refs == 0) vat.slot_free(index);
+}
+
+fn slot_free(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    assert(slot.refs == 0 and !slot.writing);
+    assert(slot.caps.count == 0);
+    slot.state = .free;
+    if (index < vat.big_count) {
+        vat.big_free.putOneUncancelable(vat.io, index) catch unreachable;
+    } else {
+        const s = &vat.sessions[vat.session_of_control(index)];
+        s.control_free.appendAssumeCapacity(index);
+    }
+}
+
+/// Writes the segment table of a built message before its first segment.
+fn slot_seal(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    assert(slot.state == .building);
+    const count: u32 = @intCast(slot.builder.segment_count());
+    assert(count > 0);
+    const header_bytes: u32 = @intCast(std.mem.alignForward(usize, 4 + 4 * @as(usize, count), 8));
+    assert(header_bytes <= slot.header_room);
+    slot.frame_start = slot.header_room - header_bytes;
+    const header = slot.bytes[slot.frame_start..slot.header_room];
+    @memset(header, 0);
+    std.mem.writeInt(u32, header[0..4], count - 1, .little);
+    for (0..count) |i| {
+        const size_words: u32 = @intCast(slot.builder.segment(i).len / word_bytes);
+        std.mem.writeInt(u32, header[4 + 4 * i ..][0..4], size_words, .little);
+    }
+    const first = @intFromPtr(slot.builder.segment(0).ptr);
+    assert(first == @intFromPtr(slot.bytes.ptr) + slot.header_room);
+}
+
+/// The pieces of a sealed slot's frame, in order: the segment table with
+/// the first segment, then the other segments. Drivers write these.
+pub fn frame_parts(vat: *Vat, index: u32, parts: [][]const u8) [][]const u8 {
+    const slot = &vat.slots[index];
+    assert(slot.writing);
+    const count = slot.builder.segment_count();
+    assert(parts.len >= count);
+    const first = slot.builder.segment(0);
+    parts[0] = slot.bytes[slot.frame_start .. slot.header_room + first.len];
+    for (1..count) |i| parts[i] = slot.builder.segment(i);
+    return parts[0..count];
+}
+
+/// The size of the frame at the start of `prefix`, or null while `prefix`
+/// lacks its segment table. Fails for a frame this vat refuses to read: one
+/// with too many segments, or larger than a slot.
+pub fn frame_bytes(vat: *Vat, prefix: []const u8) error{Refused}!?u32 {
+    if (prefix.len < 4) return null;
+    const count = std.mem.readInt(u32, prefix[0..4], .little) +% 1;
+    if (count == 0 or count > vat.options.segments_per_frame_max) return error.Refused;
+    const size = (framing.frame_size(prefix, vat.options.reader) catch
+        return error.Refused) orelse return null;
+    if (size > vat.options.message_bytes_max) return error.Refused;
+    return @intCast(size);
+}
+
+/// The buffer of a slot, for a driver reading a frame into it.
+pub fn slot_bytes(vat: *Vat, index: u32) []align(word_bytes) u8 {
+    assert(vat.slots[index].state == .free);
+    return vat.slots[index].bytes;
+}
+
+/// Seals a built message and queues it for the session's driver. The
+/// caller's reference stays the caller's.
+fn send_slot(vat: *Vat, session: u16, index: u32) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return;
+    vat.slot_seal(index);
+    const slot = &vat.slots[index];
+    assert(!slot.writing);
+    slot.writing = true;
+    s.outbox.putOneUncancelable(vat.io, index) catch {
+        // The driver closed the outbox: the connection is gone.
+        slot.writing = false;
+    };
+}
+
+/// Builds a control message for `session` with `build`, then sends it.
+fn send_control(
+    vat: *Vat,
+    session: u16,
+    context: anytype,
+    comptime build: fn (@TypeOf(context), wire.Message.Builder) layout.Error!void,
+) void {
+    const index = vat.take_control(session, false) orelse
+        return vat.abort_session(session, .init(.overloaded, "too many unwritten messages"));
+    vat.slot_build(index);
+    const ok = blk: {
+        const root = vat.slots[index].builder.init_root(wire.Message) catch break :blk false;
+        build(context, root) catch break :blk false;
+        break :blk true;
+    };
+    // Control messages are small and fixed in shape; one always fits.
+    assert(ok);
+    vat.send_slot(session, index);
+    vat.slot_unref(index);
+}
+
+// ---------------------------------------------------------------------------
+// Clients
+
+fn client_handle(vat: *Vat, index: u32) Client {
+    assert(vat.clients[index].kind != .free);
+    return .{ .vat = vat, .index = index, .generation = vat.clients[index].generation };
+}
+
+fn check_client(vat: *Vat, c: Client) void {
+    assert(c.vat == vat);
+    assert(vat.clients[c.index].generation == c.generation);
+    assert(vat.clients[c.index].kind != .free);
+}
+
+/// Adds a reference. Any task, for a client it holds a reference to.
+pub fn client_dup(vat: *Vat, c: Client) void {
+    vat.check_client(c);
+    const before = vat.clients[c.index].refs.fetchAdd(1, .monotonic);
+    assert(before > 0);
+}
+
+/// Drops a reference. Any task, the actor included.
+pub fn client_release(vat: *Vat, io: Io, c: Client) void {
+    vat.check_client(c);
+    const before = vat.clients[c.index].refs.fetchSub(1, .acq_rel);
+    assert(before > 0);
+    if (before > 1) return;
+    vat.dropped.putOneUncancelable(io, c.index) catch unreachable; // Never closed.
+    // A full inbox needs no nudge: the actor drains `dropped` after every
+    // batch of commands.
+    _ = vat.inbox.putUncancelable(io, &.{.dropped}, 0) catch return;
+    if (vat.wake) |w| w.function(w.ctx);
+}
+
+/// Frees every client released since the last call. Actor only; drivers
+/// call it after each batch of commands.
+pub fn drain_dropped(vat: *Vat) void {
+    var batch: [64]u32 = undefined;
+    while (true) {
+        const n = vat.dropped.getUncancelable(vat.io, &batch, 0) catch unreachable;
+        if (n == 0) return;
+        for (batch[0..n]) |index| vat.client_unref_zero(index);
+    }
+}
+
+/// Drops a reference. Actor only.
+fn client_unref(vat: *Vat, c: Client) void {
+    if (c.is_null()) return;
+    vat.check_client(c);
+    vat.client_unref_index(c.index);
+}
+
+fn client_unref_index(vat: *Vat, index: u32) void {
+    const before = vat.clients[index].refs.fetchSub(1, .acq_rel);
+    assert(before > 0);
+    if (before == 1) vat.client_unref_zero(index);
+}
+
+fn client_dup_index(vat: *Vat, index: u32) Client {
+    const before = vat.clients[index].refs.fetchAdd(1, .monotonic);
+    assert(before > 0);
+    return vat.client_handle(index);
+}
+
+/// A new client with one reference, if an entry is free now. Actor only.
+fn client_new(vat: *Vat, kind: ClientEntry.Kind) ?u32 {
+    var buffer: [1]u32 = undefined;
+    const n = vat.client_free.getUncancelable(vat.io, &buffer, 0) catch return null;
+    if (n == 0) return null;
+    vat.client_init(buffer[0], kind);
+    return buffer[0];
+}
+
+fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
+    const e = &vat.clients[index];
+    assert(e.kind == .free);
+    assert(e.refs.load(.monotonic) == 0);
+    e.kind = kind;
+    e.refs.store(1, .monotonic);
+    e.received_call = false;
+    e.embargo = null;
+    e.queued = .{};
+}
+
+/// The last reference is gone: frees the entry and what it held.
+fn client_unref_zero(vat: *Vat, index: u32) void {
+    const e = &vat.clients[index];
+    assert(e.refs.load(.acquire) == 0);
+    assert(e.queued.is_empty());
+    assert(e.embargo == null);
+    switch (e.kind) {
+        .free => unreachable,
+        .broken => {},
+        .local => |server| if (server.vtable.release) |release| release(server.ptr),
+        .import => |imp| vat.import_drop(imp.session, imp.import),
+        .pipeline => |pl| vat.promise_unref(pl.promise),
+        .forward => |next| vat.client_unref_index(next),
+    }
+    e.kind = .free;
+    e.generation +%= 1;
+    vat.client_free.putOneUncancelable(vat.io, index) catch unreachable;
+}
+
+/// A client for a server in this vat. Any task.
+pub fn local_client(vat: *Vat, io: Io, server: Server) Error!Client {
+    const index = vat.client_free.getOne(io) catch |err| return map_queue_error(err);
+    vat.client_init(index, .{ .local = server });
+    return vat.client_handle(index);
+}
+
+/// A client for the bootstrap capability of the peer on `session`. Any task.
+pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
+    const p = try vat.promise_new_user(io);
+    const index = vat.client_free.getOne(io) catch |err| {
+        vat.post_uncancelable(io, .{ .drop_promise = vat.promise_handle(p) });
+        return map_queue_error(err);
+    };
+    vat.client_init(index, .{ .pipeline = .{ .promise = p, .ops = .{} } });
+    vat.post_uncancelable(io, .{ .bootstrap = .{
+        .session = session,
+        .promise = vat.promise_handle(p),
+    } });
+    return vat.client_handle(index);
+}
+
+/// A client for the capability at `ops` in a promise's results. Any task.
+pub fn pipeline_client(vat: *Vat, io: Io, promise: Handle, ops: Ops) Error!Client {
+    vat.check_promise(promise);
+    const index = vat.client_free.getOne(io) catch |err| return map_queue_error(err);
+    vat.promise_ref(promise.index);
+    vat.client_init(index, .{ .pipeline = .{ .promise = promise.index, .ops = ops } });
+    return vat.client_handle(index);
+}
+
+fn map_queue_error(err: (Io.QueueClosedError || Io.Cancelable)) Error {
+    return switch (err) {
+        error.Closed => error.Closed,
+        error.Canceled => error.Canceled,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Promises
+
+fn promise_handle(vat: *Vat, index: u32) Handle {
+    return .{ .index = index, .generation = vat.promises[index].generation };
+}
+
+fn check_promise(vat: *Vat, h: Handle) void {
+    assert(vat.promises[h.index].generation == h.generation);
+    assert(vat.promises[h.index].state != .free);
+}
+
+fn promise_init(vat: *Vat, index: u32, refs: u32) void {
+    const p = &vat.promises[index];
+    assert(p.state == .free);
+    const generation = p.generation;
+    p.* = .{ .generation = generation, .state = .pending };
+    p.refs.store(refs, .monotonic);
+}
+
+/// A new pending promise with one reference. Any task.
+fn promise_new_user(vat: *Vat, io: Io) Error!u32 {
+    const index = vat.promise_free.getOne(io) catch |err| return map_queue_error(err);
+    vat.promise_init(index, 1);
+    return index;
+}
+
+/// A new pending promise with one reference, if one is free now. Actor only.
+fn promise_new(vat: *Vat) ?u32 {
+    var buffer: [1]u32 = undefined;
+    const n = vat.promise_free.getUncancelable(vat.io, &buffer, 0) catch return null;
+    if (n == 0) return null;
+    vat.promise_init(buffer[0], 1);
+    return buffer[0];
+}
+
+fn promise_ref(vat: *Vat, index: u32) void {
+    const before = vat.promises[index].refs.fetchAdd(1, .monotonic);
+    assert(before > 0);
+}
+
+fn promise_unref(vat: *Vat, index: u32) void {
+    const before = vat.promises[index].refs.fetchSub(1, .acq_rel);
+    assert(before > 0);
+    if (before == 1) vat.promise_free_entry(index);
+}
+
+/// Nobody wants the result any more: cancels the call it waits for, if it
+/// is remote, and frees the entry.
+fn promise_free_entry(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    assert(p.refs.load(.acquire) == 0);
+    assert(p.answer == null);
+    assert(p.queued.is_empty());
+    // A local call still running holds a reference through its context.
+    assert(p.state == .done or p.route != .local);
+    switch (p.route) {
+        .question => |q| vat.question_release(q.session, q.question),
+        .none, .local => {},
+    }
+    if (p.result != none) vat.slot_unref(p.result);
+    if (p.params != none) vat.slot_unref(p.params);
+    p.state = .free;
+    p.generation +%= 1;
+    vat.promise_free.putOneUncancelable(vat.io, index) catch unreachable;
+}
+
+/// The promise of a call now has a route, so calls queued on its pipeline
+/// can follow it.
+fn promise_routed(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    assert(p.route != .none);
+    if (p.route == .local) return;
+    vat.redeliver(&p.queued);
+}
+
+/// Delivers again every call in `list`, which is emptied first.
+fn redeliver(vat: *Vat, list: *List) void {
+    var at = list.head;
+    list.* = .{};
+    var count: u32 = 0;
+    while (at != none) : (count += 1) {
+        assert(count < vat.slots.len);
+        const next = vat.slots[at].next;
+        vat.slots[at].next = none;
+        vat.deliver(at);
+        at = next;
+    }
+}
+
+fn list_push(vat: *Vat, list: *List, index: u32) void {
+    assert(vat.slots[index].next == none);
+    if (list.tail == none) {
+        list.head = index;
+    } else {
+        vat.slots[list.tail].next = index;
+    }
+    list.tail = index;
+}
+
+// ---------------------------------------------------------------------------
+// The API that generated code wraps. Any task may use these.
+
+pub const RawRequest = struct {
+    vat: *Vat,
+    slot: u32,
+
+    /// The parameters' pointer in the message being built.
+    pub fn content(self: RawRequest) Error!layout.PointerBuilder {
+        const root = try self.vat.slots[self.slot].builder.get_root(wire.Message);
+        return (try (try root.get_call()).get_params()).get_content();
+    }
+
+    pub fn send(self: RawRequest, io: Io) Error!RawPromise {
+        const vat = self.vat;
+        // One reference for the caller, one for the call until it is routed.
+        const p = vat.promise_new_user(io) catch |err| {
+            self.discard(io);
+            return err;
+        };
+        vat.promise_ref(p);
+        vat.slots[self.slot].promise = vat.promise_handle(p);
+        vat.post_uncancelable(io, .{ .call = self.slot });
+        return .{ .vat = vat, .handle = vat.promise_handle(p) };
+    }
+
+    pub fn discard(self: RawRequest, io: Io) void {
+        self.vat.post_uncancelable(io, .{ .discard = self.slot });
+    }
+};
+
+/// Starts a request: a `Message.call` in a fresh slot. Any task.
+pub fn request_start(
+    vat: *Vat,
+    io: Io,
+    target: Client,
+    interface_id: u64,
+    method_id: u16,
+) Error!RawRequest {
+    const index = try vat.take_big(io);
+    vat.slot_build(index);
+    const call = (try vat.slots[index].builder.init_root(wire.Message)).init_call() catch |err| {
+        vat.post_uncancelable(io, .{ .discard = index });
+        return err;
+    };
+    call.set_interface_id(interface_id);
+    call.set_method_id(method_id);
+    _ = call.init_params() catch |err| {
+        vat.post_uncancelable(io, .{ .discard = index });
+        return err;
+    };
+    vat.slots[index].target = target.dup();
+    return .{ .vat = vat, .slot = index };
+}
+
+pub const RawPromise = struct {
+    vat: *Vat,
+    handle: Handle,
+
+    pub fn wait(self: RawPromise, io: Io) Error!RawResponse {
+        const vat = self.vat;
+        vat.check_promise(self.handle);
+        const p = &vat.promises[self.handle.index];
+        try p.event.wait(io);
+        assert(p.state == .done);
+        if (p.failed) return p.failure.to_error();
+        if (p.result == none) return .{ .reader = null };
+        return .{ .reader = vat.slots[p.result].reader };
+    }
+
+    pub fn failure(self: RawPromise) ?*const Failure {
+        const p = &self.vat.promises[self.handle.index];
+        if (!p.event.isSet() or !p.failed) return null;
+        return &p.failure;
+    }
+
+    pub fn deinit(self: RawPromise, io: Io) void {
+        self.vat.post_uncancelable(io, .{ .drop_promise = self.handle });
+    }
+};
+
+/// Results to read. Keep it in place while reading: readers point into it.
+pub const RawResponse = struct {
+    /// A copy of the result slot's reader, with its own traversal budget.
+    reader: ?layout.MessageReader,
+
+    pub fn content(self: *RawResponse) Error!layout.PointerReader {
+        const r = if (self.reader) |*r| r else return .{};
+        const ret = try (try r.get_root(wire.Message)).get_return();
+        return (try ret.get_results()).get_content();
+    }
+};
+
+pub const CallContext = struct {
+    vat: *Vat,
+    promise: Handle,
+    params_reader: layout.MessageReader,
+    results_slot: u32 = none,
+    interface_id: u64,
+    method_id: u16,
+    deferred: bool = false,
+
+    pub fn params_content(self: *CallContext) Error!layout.PointerReader {
+        const call = try (try self.params_reader.get_root(wire.Message)).get_call();
+        return (try call.get_params()).get_content();
+    }
+
+    /// The results' pointer, in a slot taken on first use: from the actor
+    /// without waiting (`io` null), or from another task, waiting.
+    pub fn results_content(self: *CallContext, io: ?Io) Error!layout.PointerBuilder {
+        const vat = self.vat;
+        if (self.results_slot == none) {
+            const index = if (io) |i| try vat.take_big(i) else vat.try_take_big() orelse
+                return error.Overloaded;
+            vat.slot_build(index);
+            self.results_slot = index;
+            const ret = try (try vat.slots[index].builder.init_root(wire.Message)).init_return();
+            _ = try ret.init_results();
+        }
+        const root = try vat.slots[self.results_slot].builder.get_root(wire.Message);
+        return (try (try root.get_return()).get_results()).get_content();
+    }
+
+    pub fn defer_return(self: *CallContext) RawDeferred {
+        assert(!self.deferred);
+        self.deferred = true;
+        self.vat.promise_ref(self.promise.index);
+        return .{ .ctx = self.* };
+    }
+
+    pub fn is_canceled(self: *CallContext) bool {
+        return @atomicLoad(bool, &self.vat.promises[self.promise.index].canceled, .monotonic);
+    }
+};
+
+pub const RawDeferred = struct {
+    ctx: CallContext,
+
+    pub fn params_content(self: *RawDeferred) Error!layout.PointerReader {
+        return self.ctx.params_content();
+    }
+
+    pub fn results_content(self: *RawDeferred, io: Io) Error!layout.PointerBuilder {
+        return self.ctx.results_content(io);
+    }
+
+    pub fn is_canceled(self: *RawDeferred) bool {
+        return self.ctx.is_canceled();
+    }
+
+    /// Hands the results, or `failure`, to the actor. The promise is the
+    /// deferred call's until the command arrives, so writing it here is safe.
+    pub fn finish(self: *RawDeferred, io: Io, failure: ?Failure) void {
+        const vat = self.ctx.vat;
+        const p = &vat.promises[self.ctx.promise.index];
+        assert(p.state == .pending and p.route == .local);
+        p.result = self.ctx.results_slot;
+        if (failure) |f| p.failure = f;
+        vat.post_uncancelable(io, .{ .deferred_return = .{
+            .promise = self.ctx.promise,
+            .failed = failure != null,
+        } });
+    }
+};
+
+fn finish_deferred(vat: *Vat, index: u32, failed: bool) void {
+    const p = &vat.promises[index];
+    assert(p.state == .pending);
+    const result = p.result;
+    p.result = none;
+    if (failed) {
+        vat.complete(index, result, p.failure);
+    } else {
+        vat.complete(index, result, null);
+    }
+    vat.promise_unref(index);
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+fn start_call(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    assert(slot.state == .building);
+    vat.check_promise(slot.promise);
+    vat.deliver(index);
+}
+
+/// Routes the call in `index` toward its target: to a local server, to a
+/// peer, or onto a queue until a promise resolves or an embargo lifts. The
+/// call's slot holds a reference to its target and to its promise.
+fn deliver(vat: *Vat, index: u32) void {
+    const slot = &vat.slots[index];
+    var at = slot.target.index;
+    var hops: u32 = 0;
+    while (true) : (hops += 1) {
+        assert(hops <= vat.clients.len);
+        const e = &vat.clients[at];
+        if (e.embargo != null) return vat.list_push(&e.queued, index);
+        switch (e.kind) {
+            .free => unreachable,
+            .forward => |next| at = next,
+            .broken => |f| return vat.fail_call(index, f),
+            .local => |server| return vat.dispatch(server, index),
+            .import => |imp| {
+                e.received_call = true;
+                const id = vat.sessions[imp.session].imports[imp.import].export_id;
+                return vat.send_call(imp.session, index, .{ .imported = id });
+            },
+            .pipeline => |pl| {
+                const p = &vat.promises[pl.promise];
+                if (p.state == .done) {
+                    vat.resolve_pipeline(at);
+                    continue;
+                }
+                switch (p.route) {
+                    .question => |q| {
+                        e.received_call = true;
+                        const target: WireTarget = .{ .promised = .{
+                            .question = q.question,
+                            .ops = pl.ops,
+                        } };
+                        return vat.send_call(q.session, index, target);
+                    },
+                    .none, .local => return vat.list_push(&p.queued, index),
+                }
+            },
+        }
+    }
+}
+
+/// Fails a call before it ran, and frees its slot.
+fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
+    const p = vat.slots[index].promise.index;
+    vat.promises[p].route = .local;
+    vat.complete(p, none, failure);
+    vat.promise_unref(p);
+    vat.slot_unref(index);
+}
+
+fn dispatch(vat: *Vat, server: Server, index: u32) void {
+    const slot = &vat.slots[index];
+    const p_index = slot.promise.index;
+    const p = &vat.promises[p_index];
+    var ctx: CallContext = .{
+        .vat = vat,
+        .promise = slot.promise,
+        .params_reader = vat.slot_reader(index).*,
+        .interface_id = 0,
+        .method_id = 0,
+    };
+    const call = (ctx.params_reader.get_root(wire.Message) catch |err| {
+        return vat.fail_call(index, .from_error(err));
+    }).get_call() catch |err| return vat.fail_call(index, .from_error(err));
+    ctx.interface_id = call.get_interface_id();
+    ctx.method_id = call.get_method_id();
+    vat.client_unref(slot.target);
+    slot.target = .{};
+    p.route = .local;
+    // The call's slot reference becomes the params reference.
+    p.params = index;
+    server.vtable.dispatch(server.ptr, &ctx) catch |err| {
+        if (ctx.deferred) {
+            // The method kept the call and failed anyway: it may not finish it.
+            vat.promise_unref(p_index);
+        }
+        if (ctx.results_slot != none) vat.slot_unref(ctx.results_slot);
+        vat.complete(p_index, none, .from_error(err));
+        return vat.promise_unref(p_index);
+    };
+    if (!ctx.deferred) vat.complete(p_index, ctx.results_slot, null);
+    vat.promise_unref(p_index);
+}
+
+/// Sends a call to a peer once a question is free, in the order calls came.
+fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return vat.fail_call(index, .init(.disconnected, "connection closed"));
+    const slot = &vat.slots[index];
+    slot.wire_target = target;
+    slot.session = session;
+    if (!s.calls_waiting.is_empty() or s.question_free.items.len == 0) {
+        return vat.list_push(&s.calls_waiting, index);
+    }
+    vat.send_call_now(session, index);
+}
+
+/// Sends the calls that waited for questions, while questions are free.
+fn send_calls_waiting(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    while (s.state == .open and !s.calls_waiting.is_empty() and s.question_free.items.len > 0) {
+        const index = s.calls_waiting.head;
+        s.calls_waiting.head = vat.slots[index].next;
+        if (s.calls_waiting.head == none) s.calls_waiting.tail = none;
+        vat.slots[index].next = none;
+        vat.send_call_now(session, index);
+    }
+}
+
+fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
+    const s = &vat.sessions[session];
+    const index = if (vat.slots[call_index].state == .frame)
+        vat.reencode_call(call_index) orelse return
+    else
+        call_index;
+    const slot = &vat.slots[index];
+    const p_index = slot.promise.index;
+    const q = s.question_free.pop().?;
+    vat.write_call(session, index, q) catch |err| {
+        s.question_free.appendAssumeCapacity(q);
+        return vat.fail_call(index, .from_error(err));
+    };
+    s.questions[q] = .{ .state = .waiting, .promise = p_index };
+    vat.promises[p_index].route = .{ .question = .{ .session = session, .question = q } };
+    vat.send_slot(session, index);
+    vat.client_unref(slot.target);
+    slot.target = .{};
+    vat.promise_routed(p_index);
+    vat.promise_unref(p_index);
+    vat.slot_unref(index);
+}
+
+/// Fills in a built call's question, target, and cap table.
+fn write_call(vat: *Vat, session: u16, index: u32, question: u16) Error!void {
+    const slot = &vat.slots[index];
+    const call = try (try slot.builder.get_root(wire.Message)).get_call();
+    call.set_question_id(question);
+    const target = try call.init_target();
+    try write_target(target, slot.wire_target);
+    try vat.write_cap_table(session, try call.get_params(), index, false);
+}
+
+fn write_target(b: wire.MessageTarget.Builder, target: WireTarget) Error!void {
+    switch (target) {
+        .imported => |id| b.set_imported_cap(id),
+        .promised => |pa| {
+            const builder = try b.init_promised_answer();
+            builder.set_question_id(pa.question);
+            const transform = try builder.init_transform(pa.ops.count);
+            for (pa.ops.slice(), 0..) |field, i| {
+                transform.get(@intCast(i)).set_get_pointer_field(field);
+            }
+        },
+    }
+}
+
+/// Copies a call read from one peer into a new message for another.
+fn reencode_call(vat: *Vat, index: u32) ?u32 {
+    const fresh = vat.try_take_big() orelse {
+        vat.fail_call(index, .init(.overloaded, "no message slot to forward a call"));
+        return null;
+    };
+    vat.slot_build(fresh);
+    vat.copy_call(index, fresh) catch |err| {
+        vat.slot_unref(fresh);
+        vat.fail_call(index, .from_error(err));
+        return null;
+    };
+    const old = &vat.slots[index];
+    const new = &vat.slots[fresh];
+    new.target = old.target;
+    new.promise = old.promise;
+    new.wire_target = old.wire_target;
+    old.target = .{};
+    vat.slot_unref(index);
+    return fresh;
+}
+
+fn copy_call(vat: *Vat, from: u32, to: u32) Error!void {
+    var reader = vat.slot_reader(from).*;
+    const src = try (try reader.get_root(wire.Message)).get_call();
+    const dst = try (try vat.slots[to].builder.init_root(wire.Message)).init_call();
+    dst.set_interface_id(src.get_interface_id());
+    dst.set_method_id(src.get_method_id());
+    const params = try dst.init_params();
+    try params.get_content().copy_from((try src.get_params()).get_content());
+}
+
+/// The call or bootstrap behind promise `p` finished.
+fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
+    const p = &vat.promises[index];
+    assert(p.state == .pending);
+    p.state = .done;
+    if (failure) |f| {
+        p.failed = true;
+        p.failure = f;
+        if (result != none) vat.slot_unref(result);
+    } else {
+        p.result = result;
+        if (result != none) vat.slot_publish(result);
+    }
+    if (p.params != none) {
+        vat.slot_unref(p.params);
+        p.params = none;
+    }
+    if (p.answer != null) vat.send_return(index);
+    if (p.follower != none) {
+        const follower = p.follower;
+        p.follower = none;
+        vat.take_result(follower, index);
+    }
+    p.event.set(vat.io);
+    vat.redeliver(&p.queued);
+    vat.resolve_exports(index);
+}
+
+/// Completes `to` with the result of `from`, which is done.
+fn take_result(vat: *Vat, to: u32, from: u32) void {
+    const p = &vat.promises[from];
+    assert(p.state == .done);
+    if (p.failed) return vat.complete(to, none, p.failure);
+    if (p.result != none) vat.slots[p.result].refs += 1;
+    vat.complete(to, p.result, null);
+}
+
+// ---------------------------------------------------------------------------
+// Answers and questions
+
+/// Sends the `Return` for a promise a peer is waiting on.
+fn send_return(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    const a = p.answer.?;
+    if (vat.sessions[a.session].state != .open) return;
+    if (p.failed) {
+        return vat.send_control(a.session, ReturnControl{
+            .id = a.id,
+            .failure = &p.failure,
+        }, ReturnControl.build);
+    }
+    if (a.sent_elsewhere or p.result == none) {
+        return vat.send_control(a.session, ReturnControl{
+            .id = a.id,
+            .sent_elsewhere = a.sent_elsewhere,
+        }, ReturnControl.build);
+    }
+    if (vat.slots[p.result].state == .frame or vat.slots[p.result].writing) {
+        if (!vat.reencode_result(index)) return;
+    }
+    const result = p.result;
+    vat.write_return(a.session, result, a.id) catch |err| {
+        const f: Failure = .from_error(err);
+        return vat.send_control(a.session, ReturnControl{
+            .id = a.id,
+            .failure = &f,
+        }, ReturnControl.build);
+    };
+    p.returned = true;
+    vat.send_slot(a.session, result);
+}
+
+fn write_return(vat: *Vat, session: u16, index: u32, id: u32) Error!void {
+    const ret = try (try vat.slots[index].builder.get_root(wire.Message)).get_return();
+    ret.set_answer_id(id);
+    ret.set_release_param_caps(false);
+    // The results stay for pipelined calls, so the slot keeps its caps.
+    try vat.write_cap_table(session, try ret.get_results(), index, true);
+}
+
+/// Replaces a promise's result with a copy that can be sent: results read
+/// from one peer go to another in a message built here.
+fn reencode_result(vat: *Vat, index: u32) bool {
+    const p = &vat.promises[index];
+    const fresh = vat.try_take_big() orelse return false;
+    vat.slot_build(fresh);
+    vat.copy_results(p.result, fresh) catch {
+        vat.slot_unref(fresh);
+        return false;
+    };
+    vat.slot_publish(fresh);
+    vat.slot_unref(p.result);
+    p.result = fresh;
+    return true;
+}
+
+fn copy_results(vat: *Vat, from: u32, to: u32) Error!void {
+    var reader = vat.slots[from].reader;
+    const src = try (try reader.get_root(wire.Message)).get_return();
+    const dst = try (try vat.slots[to].builder.init_root(wire.Message)).init_return();
+    const results = try dst.init_results();
+    try results.get_content().copy_from((try src.get_results()).get_content());
+}
+
+const ReturnControl = struct {
+    id: u32,
+    failure: ?*const Failure = null,
+    sent_elsewhere: bool = false,
+    no_finish_needed: bool = false,
+
+    fn build(self: ReturnControl, m: wire.Message.Builder) layout.Error!void {
+        const ret = try m.init_return();
+        ret.set_answer_id(self.id);
+        ret.set_release_param_caps(false);
+        ret.set_no_finish_needed(self.no_finish_needed);
+        if (self.failure) |f| {
+            try write_exception(try ret.init_exception(), f);
+        } else if (self.sent_elsewhere) {
+            ret.set_results_sent_elsewhere();
+        } else {
+            _ = try ret.init_results();
+        }
+    }
+};
+
+fn write_exception(e: wire.Exception.Builder, f: *const Failure) layout.Error!void {
+    e.set_type(f.kind);
+    try e.set_reason(f.reason());
+}
+
+fn failure_of(e: wire.Exception.Reader) Failure {
+    const reason = e.get_reason() catch "(unreadable reason)";
+    return .init(e.get_type(), reason);
+}
+
+/// The promise of question `q` is gone: tells the peer, unless it said not
+/// to, and frees the question once both sides are done with it.
+fn question_release(vat: *Vat, session: u16, q: u16) void {
+    const s = &vat.sessions[session];
+    const question = &s.questions[q];
+    if (s.state != .open) return;
+    assert(question.state != .free);
+    question.promise = none;
+    if (!question.finish_sent and !question.no_finish_needed) {
+        question.finish_sent = true;
+        // Before the return, its caps are unwanted: the peer releases them.
+        // After it, this vat imported them and releases each one itself.
+        const control: FinishControl = .{ .q = q, .release = question.state == .waiting };
+        vat.send_control(session, control, FinishControl.build);
+    }
+    if (question.state == .returned) vat.question_free(session, q);
+}
+
+const FinishControl = struct {
+    q: u16,
+    release: bool,
+
+    fn build(self: FinishControl, m: wire.Message.Builder) layout.Error!void {
+        const finish = try m.init_finish();
+        finish.set_question_id(self.q);
+        finish.set_release_result_caps(self.release);
+        finish.set_require_early_cancellation_workaround(false);
+    }
+};
+
+fn question_free(vat: *Vat, session: u16, q: u16) void {
+    const s = &vat.sessions[session];
+    assert(s.questions[q].state == .returned);
+    assert(s.questions[q].promise == none);
+    s.questions[q] = .{};
+    s.question_free.appendAssumeCapacity(q);
+    vat.send_calls_waiting(session);
+}
+
+fn start_bootstrap(vat: *Vat, session: u16, p_index: u32) void {
+    const s = &vat.sessions[session];
+    const p = &vat.promises[p_index];
+    if (s.state != .open or s.question_free.items.len == 0) {
+        p.route = .local;
+        const f: Failure = if (s.state != .open)
+            .init(.disconnected, "connection closed")
+        else
+            .init(.overloaded, "no free question for bootstrap");
+        return vat.complete(p_index, none, f);
+    }
+    const q = s.question_free.pop().?;
+    s.questions[q] = .{ .state = .waiting, .promise = p_index };
+    p.route = .{ .question = .{ .session = session, .question = q } };
+    vat.send_control(session, q, build_bootstrap);
+    vat.promise_routed(p_index);
+}
+
+fn build_bootstrap(q: u16, m: wire.Message.Builder) layout.Error!void {
+    (try m.init_bootstrap()).set_question_id(q);
+}
+
+// ---------------------------------------------------------------------------
+// Receiving
+
+/// A peer broke the protocol. The session aborts with this reason.
+const Violation = error{Violation};
+
+/// Handles one frame a driver read into a slot. Actor only.
+pub fn receive(vat: *Vat, session: u16, index: u32) void {
+    const s = &vat.sessions[session];
+    const slot = &vat.slots[index];
+    assert(slot.state == .free);
+    slot.state = .frame;
+    slot.refs = 1;
+    slot.next = none;
+    slot.session = session;
+    slot.caps.count = 0;
+    slot.target = .{};
+    slot.promise = .{};
+    slot.reader_ready = true;
+    defer vat.slot_unref(index);
+    if (s.state != .open) return;
+    const frame = framing.parse_frame(slot.bytes, slot.segments, vat.options.reader) catch {
+        return vat.abort_session(session, .init(.failed, "malformed message frame"));
+    };
+    slot.reader = frame.reader;
+    slot.reader.cap_table = &slot.caps;
+    vat.violation = "";
+    vat.handle(session, index) catch |err| {
+        const reason = if (err == error.Violation) vat.violation else @errorName(err);
+        vat.abort_session(session, .init(.failed, reason));
+    };
+}
+
+fn violate(vat: *Vat, reason: []const u8) Violation {
+    vat.violation = reason;
+    return error.Violation;
+}
+
+fn handle(vat: *Vat, session: u16, index: u32) (Error || Violation)!void {
+    var reader = vat.slots[index].reader;
+    const m = try reader.get_root(wire.Message);
+    switch (m.which()) {
+        .call => try vat.handle_call(session, index, try m.get_call()),
+        .@"return" => try vat.handle_return(session, index, try m.get_return()),
+        .finish => try vat.handle_finish(session, try m.get_finish()),
+        .resolve => try vat.handle_resolve(session, try m.get_resolve()),
+        .release => try vat.handle_release(session, try m.get_release()),
+        .disembargo => try vat.handle_disembargo(session, try m.get_disembargo()),
+        .bootstrap => try vat.handle_bootstrap(session, try m.get_bootstrap()),
+        .abort => {
+            const f = failure_of(try m.get_abort());
+            vat.teardown(session, .init(.disconnected, f.reason()));
+        },
+        .unimplemented => try vat.handle_unimplemented(session, try m.get_unimplemented()),
+        else => vat.send_unimplemented(session, m),
+    }
+}
+
+/// Sends a message back as `unimplemented`, as the protocol asks for any
+/// message a vat does not handle.
+fn send_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) void {
+    const fresh = vat.try_take_big() orelse
+        return vat.abort_session(session, .init(.overloaded, "no slot to answer unimplemented"));
+    vat.slot_build(fresh);
+    const ok = blk: {
+        const root = vat.slots[fresh].builder.init_root(wire.Message) catch break :blk false;
+        root.set_unimplemented(m) catch break :blk false;
+        break :blk true;
+    };
+    if (ok) vat.send_slot(session, fresh);
+    vat.slot_unref(fresh);
+    if (!ok) vat.abort_session(session, .init(.failed, "cannot echo an unimplemented message"));
+}
+
+/// Starts an answer: a promise a peer waits on under question `id`.
+fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
+    const s = &vat.sessions[session];
+    if (s.answers.contains(id)) return vat.violate("question id already in use");
+    if (s.answers.count() >= vat.options.answers_max) return null;
+    const p = vat.promise_new() orelse return null;
+    vat.promises[p].answer = .{ .session = session, .id = id, .sent_elsewhere = elsewhere };
+    s.answers.putAssumeCapacity(id, p);
+    return p;
+}
+
+fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
+    const f: Failure = .init(.overloaded, "too many calls in flight");
+    vat.send_control(session, ReturnControl{
+        .id = id,
+        .failure = &f,
+        .no_finish_needed = true,
+    }, ReturnControl.build);
+}
+
+fn handle_call(
+    vat: *Vat,
+    session: u16,
+    index: u32,
+    call: wire.Call.Reader,
+) (Error || Violation)!void {
+    const id = call.get_question_id();
+    const results_to = call.get_send_results_to();
+    const elsewhere = switch (results_to.which()) {
+        .caller => false,
+        .yourself => true,
+        else => return vat.violate("third-party calls are not supported"),
+    };
+    const p = (try vat.answer_start(session, id, elsewhere)) orelse
+        return vat.reject_overloaded(session, id);
+    const slot = &vat.slots[index];
+    // The answer holds one reference and the call another, until routed.
+    vat.promise_ref(p);
+    slot.promise = vat.promise_handle(p);
+    slot.refs += 1;
+    vat.read_cap_table(session, try call.get_params(), index) catch |err| {
+        return vat.reject_call(session, index, err);
+    };
+    slot.target = vat.read_target(session, try call.get_target()) catch |err| {
+        return vat.reject_call(session, index, err);
+    };
+    vat.deliver(index);
+}
+
+/// Fails a call that could not be delivered. A protocol violation aborts the
+/// session first, so the peer gets `Abort` and no `Return`, as in C++.
+fn reject_call(vat: *Vat, session: u16, index: u32, err: (Error || Violation)) Violation!void {
+    if (err == error.Violation) vat.abort_session(session, .init(.failed, vat.violation));
+    vat.fail_call(index, .from_error(err));
+}
+
+fn handle_return(
+    vat: *Vat,
+    session: u16,
+    index: u32,
+    ret: wire.Return.Reader,
+) (Error || Violation)!void {
+    const s = &vat.sessions[session];
+    const id = ret.get_answer_id();
+    if (id >= s.questions.len or s.questions[id].state != .waiting) {
+        return vat.violate("return for a question not in flight");
+    }
+    const q: u16 = @intCast(id);
+    const question = &s.questions[q];
+    question.state = .returned;
+    question.no_finish_needed = ret.get_no_finish_needed();
+    const p = question.promise;
+    if (p == none) {
+        // The promise was dropped and `Finish` already sent.
+        return vat.question_free(session, q);
+    }
+    switch (ret.which()) {
+        .results => {
+            try vat.read_cap_table(session, try ret.get_results(), index);
+            vat.slots[index].refs += 1;
+            vat.complete(p, index, null);
+        },
+        .exception => vat.complete(p, none, failure_of(try ret.get_exception())),
+        .canceled => vat.complete(p, none, .init(.failed, "canceled")),
+        .take_from_other_question => {
+            const other = s.answers.get(ret.get_take_from_other_question()) orelse
+                return vat.violate("takeFromOtherQuestion names no answer");
+            const o = &vat.promises[other];
+            if (o.state == .done) return vat.take_result(p, other);
+            if (o.follower != none) return vat.violate("answer already taken");
+            o.follower = p;
+        },
+        else => return vat.violate("unsupported return"),
+    }
+}
+
+fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!void {
+    const s = &vat.sessions[session];
+    const kv = s.answers.fetchRemove(finish.get_question_id()) orelse
+        return vat.violate("finish for an unknown question");
+    const p = &vat.promises[kv.value];
+    p.answer = null;
+    if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
+    if (finish.get_release_result_caps() and p.returned) {
+        try vat.release_result_exports(session, p.result);
+    }
+    vat.promise_unref(kv.value);
+}
+
+/// The peer will not import the caps of a `Return` it got: drops the export
+/// reference each of them added, as `rpc.c++` does for `releaseResultCaps`.
+fn release_result_exports(vat: *Vat, session: u16, index: u32) Violation!void {
+    const s = &vat.sessions[session];
+    // The builder, not a reader: a reader made before the cap table was
+    // written would not see its segment.
+    const caps = blk: {
+        const root = vat.slots[index].builder.get_root(wire.Message) catch return;
+        const ret = root.get_return() catch return;
+        break :blk (ret.get_results() catch return).get_cap_table() catch return;
+    };
+    for (0..caps.len()) |i| {
+        const d = caps.get(@intCast(i));
+        const id = switch (d.which()) {
+            .sender_hosted => d.get_sender_hosted(),
+            .sender_promise => d.get_sender_promise(),
+            else => continue,
+        };
+        if (id >= s.exports.len or s.exports[id].refs == 0) {
+            return vat.violate("finish released caps the peer had already released");
+        }
+        vat.export_unref(session, @intCast(id), 1);
+    }
+}
+
+fn handle_release(vat: *Vat, session: u16, release: wire.Release.Reader) Violation!void {
+    const s = &vat.sessions[session];
+    const id = release.get_id();
+    const count = release.get_reference_count();
+    if (id >= s.exports.len or s.exports[id].refs < count) {
+        return vat.violate("release of more references than were exported");
+    }
+    vat.export_unref(session, @intCast(id), count);
+}
+
+fn export_unref(vat: *Vat, session: u16, id: u16, count: u32) void {
+    const s = &vat.sessions[session];
+    const e = &s.exports[id];
+    assert(e.refs >= count);
+    e.refs -= count;
+    if (e.refs > 0) return;
+    vat.client_unref_index(e.client);
+    e.* = .{};
+    s.export_free.appendAssumeCapacity(id);
+}
+
+fn handle_bootstrap(vat: *Vat, session: u16, b: wire.Bootstrap.Reader) (Error || Violation)!void {
+    const id = b.get_question_id();
+    const p = (try vat.answer_start(session, id, false)) orelse
+        return vat.reject_overloaded(session, id);
+    vat.promises[p].route = .local;
+    const server = vat.options.bootstrap orelse
+        return vat.complete(p, none, .init(.failed, "this vat has no bootstrap capability"));
+    const index = vat.try_take_big() orelse
+        return vat.complete(p, none, .init(.overloaded, "no slot for bootstrap"));
+    vat.slot_build(index);
+    vat.write_bootstrap(index, server) catch |err| {
+        vat.slot_unref(index);
+        return vat.complete(p, none, .from_error(err));
+    };
+    vat.complete(p, index, null);
+}
+
+fn write_bootstrap(vat: *Vat, index: u32, server: Server) Error!void {
+    const c = vat.client_new(.{ .local = server }) orelse return error.Overloaded;
+    defer vat.client_unref_index(c);
+    const ret = try (try vat.slots[index].builder.init_root(wire.Message)).init_return();
+    const results = try ret.init_results();
+    try results.get_content().set_capability(vat.client_handle(c));
+}
+
+fn handle_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) (Error || Violation)!void {
+    // A call the peer does not understand fails; other echoes need nothing.
+    if (m.which() != .call) return;
+    const s = &vat.sessions[session];
+    const id = (try m.get_call()).get_question_id();
+    if (id >= s.questions.len or s.questions[id].state != .waiting) return;
+    const q: u16 = @intCast(id);
+    s.questions[q].state = .returned;
+    s.questions[q].no_finish_needed = true;
+    const p = s.questions[q].promise;
+    if (p == none) return vat.question_free(session, q);
+    vat.complete(p, none, .init(.unimplemented, "the peer does not implement calls"));
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities on the wire
+
+/// Reads a payload's cap table into the slot's, taking a reference for each.
+fn read_cap_table(
+    vat: *Vat,
+    session: u16,
+    payload: wire.Payload.Reader,
+    index: u32,
+) (Error || Violation)!void {
+    const list = try payload.get_cap_table();
+    const table = &vat.slots[index].caps;
+    assert(table.count == 0);
+    if (list.len() > table.clients.len) return vat.violate("too many capabilities in a message");
+    for (0..list.len()) |i| {
+        const c = try vat.read_descriptor(session, list.get(@intCast(i)));
+        _ = table.add(c) catch unreachable;
+    }
+}
+
+fn read_descriptor(
+    vat: *Vat,
+    session: u16,
+    d: wire.CapDescriptor.Reader,
+) (Error || Violation)!Client {
+    return switch (d.which()) {
+        .none => .{},
+        .sender_hosted => vat.import_client(session, d.get_sender_hosted(), false),
+        .sender_promise => vat.import_client(session, d.get_sender_promise(), true),
+        .receiver_hosted => vat.export_client(session, d.get_receiver_hosted()),
+        .receiver_answer => vat.answer_client(session, try d.get_receiver_answer()),
+        // A vat without third-party handoff uses the vine, as `rpc.capnp` says.
+        .third_party_hosted => vat.import_client(
+            session,
+            (try d.get_third_party_hosted()).get_vine_id(),
+            false,
+        ),
+        _ => vat.violate("unknown capability descriptor"),
+    };
+}
+
+fn read_target(vat: *Vat, session: u16, t: wire.MessageTarget.Reader) (Error || Violation)!Client {
+    return switch (t.which()) {
+        .imported_cap => vat.export_client(session, t.get_imported_cap()),
+        .promised_answer => vat.answer_client(session, try t.get_promised_answer()),
+        _ => vat.violate("unknown message target"),
+    };
+}
+
+fn export_client(vat: *Vat, session: u16, id: u32) Violation!Client {
+    const s = &vat.sessions[session];
+    if (id >= s.exports.len or s.exports[id].refs == 0) return vat.violate("unknown export id");
+    return vat.client_dup_index(s.exports[id].client);
+}
+
+fn answer_client(
+    vat: *Vat,
+    session: u16,
+    pa: wire.PromisedAnswer.Reader,
+) (Error || Violation)!Client {
+    const s = &vat.sessions[session];
+    const p = s.answers.get(pa.get_question_id()) orelse
+        return vat.violate("promised answer names no question");
+    var ops: Ops = .{};
+    const transform = try pa.get_transform();
+    for (0..transform.len()) |i| {
+        const op = transform.get(@intCast(i));
+        switch (op.which()) {
+            .noop => {},
+            .get_pointer_field => {
+                if (ops.count == pipeline_ops_max) return vat.violate("pipeline path too long");
+                ops.push(op.get_get_pointer_field());
+            },
+            _ => return vat.violate("unknown pipeline op"),
+        }
+    }
+    vat.promise_ref(p);
+    const c = vat.client_new(.{ .pipeline = .{ .promise = p, .ops = ops } }) orelse {
+        vat.promise_unref(p);
+        return error.Overloaded;
+    };
+    return vat.client_handle(c);
+}
+
+/// A client for a capability the peer hosts, sharing one import per id.
+fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) Violation!Client {
+    const s = &vat.sessions[session];
+    if (s.import_ids.get(id)) |i| {
+        const imp = &s.imports[i];
+        imp.remote_refs = std.math.add(u32, imp.remote_refs, 1) catch
+            return vat.violate("import reference count overflow");
+        return vat.client_dup_index(imp.client);
+    }
+    const i = s.import_free.pop() orelse {
+        vat.send_control(session, ReleaseControl{ .id = id, .count = 1 }, ReleaseControl.build);
+        return .{};
+    };
+    const c = vat.client_new(.{ .import = .{ .session = session, .import = i } }) orelse {
+        s.import_free.appendAssumeCapacity(i);
+        vat.send_control(session, ReleaseControl{ .id = id, .count = 1 }, ReleaseControl.build);
+        return .{};
+    };
+    s.imports[i] = .{ .export_id = id, .client = c, .remote_refs = 1, .promise = promise };
+    s.import_ids.putAssumeCapacity(id, i);
+    return vat.client_handle(c);
+}
+
+/// The import's client is gone: returns its references to the peer.
+fn import_drop(vat: *Vat, session: u16, i: u16) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return;
+    const imp = s.imports[i];
+    assert(imp.remote_refs > 0);
+    vat.send_control(session, ReleaseControl{
+        .id = imp.export_id,
+        .count = imp.remote_refs,
+    }, ReleaseControl.build);
+    _ = s.import_ids.remove(imp.export_id);
+    s.imports[i] = .{};
+    s.import_free.appendAssumeCapacity(i);
+}
+
+const ReleaseControl = struct {
+    id: u32,
+    count: u32,
+
+    fn build(self: ReleaseControl, m: wire.Message.Builder) layout.Error!void {
+        const release = try m.init_release();
+        release.set_id(self.id);
+        release.set_reference_count(self.count);
+    }
+};
+
+/// Writes the slot's cap table into `payload`. Unless `keep`, the slot's
+/// references go: the exports now hold what the peer needs.
+fn write_cap_table(
+    vat: *Vat,
+    session: u16,
+    payload: wire.Payload.Builder,
+    index: u32,
+    keep: bool,
+) Error!void {
+    const caps = vat.slots[index].caps.items();
+    const list = try payload.init_cap_table(@intCast(caps.len));
+    for (caps, 0..) |c, i| try vat.write_descriptor(session, c, list.get(@intCast(i)));
+    if (keep) return;
+    for (caps) |c| vat.client_unref(c);
+    vat.slots[index].caps.count = 0;
+}
+
+/// The client `index` resolves to, following forwards but stopping at an
+/// embargo, which keeps a resolved promise a promise until it lifts.
+fn final_client(vat: *Vat, index: u32) u32 {
+    var at = index;
+    var hops: u32 = 0;
+    while (hops <= vat.clients.len) : (hops += 1) {
+        const e = &vat.clients[at];
+        if (e.embargo != null) return at;
+        switch (e.kind) {
+            .forward => |next| at = next,
+            .pipeline => |pl| {
+                if (vat.promises[pl.promise].state != .done) return at;
+                vat.resolve_pipeline(at);
+            },
+            else => return at,
+        }
+    }
+    unreachable;
+}
+
+fn write_descriptor(vat: *Vat, session: u16, c: Client, d: wire.CapDescriptor.Builder) Error!void {
+    if (c.is_null()) return d.set_none();
+    const at = vat.final_client(c.index);
+    const e = &vat.clients[at];
+    if (e.embargo != null) return vat.write_export(session, at, true, d);
+    switch (e.kind) {
+        .import => |imp| {
+            const promise = vat.sessions[imp.session].imports[imp.import].promise;
+            if (imp.session != session) return vat.write_export(session, at, promise, d);
+            d.set_receiver_hosted(vat.sessions[session].imports[imp.import].export_id);
+        },
+        .pipeline => |pl| {
+            const p = &vat.promises[pl.promise];
+            switch (p.route) {
+                .question => |q| if (q.session == session) {
+                    const ra = try d.init_receiver_answer();
+                    return write_promised(ra, q.question, pl.ops);
+                },
+                else => {},
+            }
+            return vat.write_export(session, at, true, d);
+        },
+        .local, .broken => return vat.write_export(session, at, false, d),
+        .free, .forward => unreachable,
+    }
+}
+
+fn write_promised(b: wire.PromisedAnswer.Builder, question: u32, ops: Ops) Error!void {
+    b.set_question_id(question);
+    const transform = try b.init_transform(ops.count);
+    for (ops.slice(), 0..) |field, i| transform.get(@intCast(i)).set_get_pointer_field(field);
+}
+
+fn write_export(
+    vat: *Vat,
+    session: u16,
+    index: u32,
+    promise: bool,
+    d: wire.CapDescriptor.Builder,
+) Error!void {
+    const id = try vat.export_cap(session, index, promise);
+    if (promise) d.set_sender_promise(id) else d.set_sender_hosted(id);
+}
+
+/// Exports a client to the peer, once per client: later exports add a
+/// reference to the same id, as the peer expects.
+fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u16 {
+    const s = &vat.sessions[session];
+    for (s.exports, 0..) |*e, id| {
+        if (e.refs > 0 and e.client == index) {
+            e.refs += 1;
+            return @intCast(id);
+        }
+    }
+    const id = s.export_free.pop() orelse return error.Overloaded;
+    _ = vat.client_dup_index(index);
+    s.exports[id] = .{ .client = index, .refs = 1, .promise = promise };
+    return id;
+}
+
+// ---------------------------------------------------------------------------
+// Promise resolution and embargoes
+
+/// The client a promise's results hold at `ops`, with a new reference.
+fn follow_ops(vat: *Vat, p_index: u32, ops: Ops) Error!Client {
+    const p = &vat.promises[p_index];
+    assert(p.state == .done and !p.failed);
+    if (p.result == none) return .{};
+    var reader = vat.slots[p.result].reader;
+    const ret = try (try reader.get_root(wire.Message)).get_return();
+    var ptr = (try ret.get_results()).get_content();
+    for (ops.slice()) |field| {
+        const s = try ptr.get_struct(null);
+        if (field >= s.ptr_count) return .{};
+        ptr = s.get_pointer(field);
+    }
+    const c = try ptr.get_capability();
+    return c.dup();
+}
+
+/// Turns a pipeline client whose promise is done into what it resolved to.
+/// When calls already went to the peer through it and the resolution is not
+/// on that peer, new calls wait behind an embargo until the peer has
+/// delivered the earlier ones.
+fn resolve_pipeline(vat: *Vat, index: u32) void {
+    const e = &vat.clients[index];
+    const pl = e.kind.pipeline;
+    const p = &vat.promises[pl.promise];
+    assert(p.state == .done);
+    if (p.failed) {
+        e.kind = .{ .broken = p.failure };
+        return vat.promise_unref(pl.promise);
+    }
+    const c = vat.follow_ops(pl.promise, pl.ops) catch |err| {
+        e.kind = .{ .broken = .from_error(err) };
+        return vat.promise_unref(pl.promise);
+    };
+    if (c.is_null()) {
+        e.kind = .{ .broken = .init(.failed, "pipelined capability is null") };
+        return vat.promise_unref(pl.promise);
+    }
+    e.kind = .{ .forward = c.index };
+    const route = p.route;
+    if (e.received_call) switch (route) {
+        .question => |q| if (!vat.reaches_session(c.index, q.session)) {
+            const target: WireTarget = .{ .promised = .{ .question = q.question, .ops = pl.ops } };
+            // The embargo keeps the promise, and so its question, open.
+            if (vat.start_embargo(q.session, index, pl.promise, target)) return;
+        },
+        .none, .local => {},
+    };
+    vat.promise_unref(pl.promise);
+}
+
+/// Whether calls to client `index` travel over `session`, the same path as
+/// calls made before it resolved.
+fn reaches_session(vat: *Vat, index: u32, session: u16) bool {
+    const at = vat.final_client(index);
+    return switch (vat.clients[at].kind) {
+        .import => |imp| imp.session == session,
+        .pipeline => |pl| switch (vat.promises[pl.promise].route) {
+            .question => |q| q.session == session,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Holds calls to `client` until the peer reflects a disembargo sent along
+/// `target`. Returns false when there is no room for one, after aborting.
+fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: WireTarget) bool {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return false;
+    const id = s.embargo_free.pop() orelse {
+        vat.abort_session(session, .init(.overloaded, "too many embargoes"));
+        return false;
+    };
+    _ = vat.client_dup_index(client);
+    s.embargoes[id] = .{ .client = client, .promise = promise };
+    vat.clients[client].embargo = .{ .session = session, .index = id };
+    vat.send_control(session, DisembargoControl{
+        .target = target,
+        .context = .{ .sender_loopback = id },
+    }, DisembargoControl.build);
+    return true;
+}
+
+fn lift_embargo(vat: *Vat, session: u16, id: u16) void {
+    const s = &vat.sessions[session];
+    const emb = s.embargoes[id];
+    s.embargoes[id] = .{};
+    s.embargo_free.appendAssumeCapacity(id);
+    const e = &vat.clients[emb.client];
+    e.embargo = null;
+    vat.redeliver(&e.queued);
+    vat.export_resolved(emb.client);
+    if (emb.promise != none) vat.promise_unref(emb.promise);
+    vat.client_unref_index(emb.client);
+}
+
+const DisembargoControl = struct {
+    target: WireTarget,
+    context: union(enum) { sender_loopback: u32, receiver_loopback: u32 },
+
+    fn build(self: DisembargoControl, m: wire.Message.Builder) layout.Error!void {
+        const d = try m.init_disembargo();
+        write_target(try d.init_target(), self.target) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => unreachable,
+        };
+        const ctx = d.init_context();
+        switch (self.context) {
+            .sender_loopback => |id| ctx.set_sender_loopback(id),
+            .receiver_loopback => |id| ctx.set_receiver_loopback(id),
+        }
+    }
+};
+
+fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error || Violation)!void {
+    const ctx = d.get_context();
+    switch (ctx.which()) {
+        .sender_loopback => {
+            const c = try vat.read_target(session, try d.get_target());
+            defer vat.client_unref(c);
+            const target = vat.loopback_target(session, c.index) orelse
+                return vat.violate("disembargo target does not point back to the sender");
+            vat.send_control(session, DisembargoControl{
+                .target = target,
+                .context = .{ .receiver_loopback = ctx.get_sender_loopback() },
+            }, DisembargoControl.build);
+        },
+        .receiver_loopback => {
+            const s = &vat.sessions[session];
+            const id = ctx.get_receiver_loopback();
+            if (id >= s.embargoes.len or s.embargoes[id].client == none) {
+                return vat.violate("disembargo for an unknown embargo");
+            }
+            vat.lift_embargo(session, @intCast(id));
+        },
+        else => return vat.violate("unsupported disembargo"),
+    }
+}
+
+/// Where a capability the peer resolved into one of its own lives on the
+/// peer, for reflecting a disembargo there.
+fn loopback_target(vat: *Vat, session: u16, index: u32) ?WireTarget {
+    const at = vat.final_client(index);
+    switch (vat.clients[at].kind) {
+        .import => |imp| if (imp.session == session) {
+            return .{ .imported = vat.sessions[session].imports[imp.import].export_id };
+        },
+        .pipeline => |pl| switch (vat.promises[pl.promise].route) {
+            .question => |q| if (q.session == session) {
+                return .{ .promised = .{ .question = q.question, .ops = pl.ops } };
+            },
+            else => {},
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// A promise the peer exported to this vat resolved.
+fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Violation)!void {
+    const s = &vat.sessions[session];
+    const id = r.get_promise_id();
+    var resolution: Client = .{};
+    var failure: ?Failure = null;
+    switch (r.which()) {
+        .cap => resolution = try vat.read_descriptor(session, try r.get_cap()),
+        .exception => failure = failure_of(try r.get_exception()),
+        _ => return vat.violate("unknown resolution"),
+    }
+    // A promise this vat already released resolves to nothing it needs.
+    const i = s.import_ids.get(id) orelse return vat.client_unref(resolution);
+    const imp = s.imports[i];
+    const index = imp.client;
+    const e = &vat.clients[index];
+    if (failure) |f| {
+        e.kind = .{ .broken = f };
+    } else if (resolution.is_null()) {
+        e.kind = .{ .broken = .init(.failed, "promise resolved to null") };
+    } else {
+        e.kind = .{ .forward = resolution.index };
+        if (e.received_call and !vat.reaches_session(resolution.index, session)) {
+            _ = vat.start_embargo(session, index, none, .{ .imported = id });
+        }
+    }
+    // The entry no longer refers to the import, so return it to the peer.
+    vat.import_drop(session, i);
+    if (e.embargo == null) vat.export_resolved(index);
+}
+
+/// Promise `index` finished: pipeline clients on it that this vat exported
+/// as promises resolve.
+fn resolve_exports(vat: *Vat, p_index: u32) void {
+    for (vat.sessions) |*s| {
+        if (s.state != .open) continue;
+        for (s.exports) |*x| {
+            if (x.refs == 0 or !x.promise or x.resolved) continue;
+            switch (vat.clients[x.client].kind) {
+                .pipeline => |pl| if (pl.promise == p_index) vat.resolve_pipeline(x.client),
+                else => {},
+            }
+        }
+    }
+    for (vat.sessions, 0..) |*s, si| {
+        if (s.state != .open) continue;
+        for (s.exports, 0..) |*x, id| {
+            if (x.refs == 0 or !x.promise or x.resolved) continue;
+            const e = &vat.clients[x.client];
+            if (e.kind == .pipeline or e.embargo != null) continue;
+            vat.send_resolve(@intCast(si), @intCast(id));
+        }
+    }
+}
+
+/// Client `index` resolved: exports of it as a promise tell their peers.
+fn export_resolved(vat: *Vat, index: u32) void {
+    for (vat.sessions, 0..) |*s, si| {
+        if (s.state != .open) continue;
+        for (s.exports, 0..) |*x, id| {
+            if (x.refs == 0 or x.client != index or !x.promise or x.resolved) continue;
+            vat.send_resolve(@intCast(si), @intCast(id));
+        }
+    }
+}
+
+fn send_resolve(vat: *Vat, session: u16, id: u16) void {
+    const x = &vat.sessions[session].exports[id];
+    x.resolved = true;
+    const index = vat.final_client(x.client);
+    const e = &vat.clients[index];
+    const ctx: ResolveControl = .{ .vat = vat, .session = session, .id = id, .client = index };
+    switch (e.kind) {
+        .broken => |*f| vat.send_control(session, ResolveControl{
+            .vat = vat,
+            .session = session,
+            .id = id,
+            .client = none,
+            .failure = f,
+        }, ResolveControl.build),
+        else => vat.send_control(session, ctx, ResolveControl.build),
+    }
+}
+
+const ResolveControl = struct {
+    vat: *Vat,
+    session: u16,
+    id: u16,
+    client: u32,
+    failure: ?*const Failure = null,
+
+    fn build(self: ResolveControl, m: wire.Message.Builder) layout.Error!void {
+        const r = try m.init_resolve();
+        r.set_promise_id(self.id);
+        if (self.failure) |f| return write_exception(try r.init_exception(), f);
+        const c = self.vat.client_handle(self.client);
+        self.vat.write_descriptor(self.session, c, try r.init_cap()) catch |err| {
+            const f: Failure = .from_error(err);
+            return write_exception(try r.init_exception(), &f);
+        };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Sessions
+
+/// Takes a free session for a new connection. Any task. Post `.open` next.
+pub fn session_take(vat: *Vat, io: Io) Error!u16 {
+    return vat.session_free.getOne(io) catch |err| map_queue_error(err);
+}
+
+fn open_session(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    assert(s.state == .free);
+    s.state = .open;
+}
+
+/// Sends `Abort`, then fails everything that depended on the session.
+fn abort_session(vat: *Vat, session: u16, failure: Failure) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return;
+    if (vat.take_control(session, true)) |index| {
+        vat.slot_build(index);
+        const root = vat.slots[index].builder.init_root(wire.Message) catch unreachable;
+        const e = root.init_abort() catch unreachable;
+        write_exception(e, &failure) catch unreachable;
+        vat.send_slot(session, index);
+        vat.slot_unref(index);
+    }
+    vat.teardown(session, .init(.disconnected, failure.reason()));
+}
+
+/// The session is over: its questions fail, its answers are canceled, its
+/// imports break, and its exports are released.
+fn teardown(vat: *Vat, session: u16, failure: Failure) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return;
+    s.state = .closed;
+    s.outbox.close(vat.io);
+    for (s.questions) |*q| {
+        if (q.state != .waiting) continue;
+        const p = q.promise;
+        q.* = .{};
+        if (p == none) continue;
+        vat.promises[p].route = .none;
+        vat.complete(p, none, failure);
+    }
+    var waiting = s.calls_waiting;
+    s.calls_waiting = .{};
+    while (waiting.head != none) {
+        const index = waiting.head;
+        waiting.head = vat.slots[index].next;
+        vat.slots[index].next = none;
+        vat.fail_call(index, failure);
+    }
+    var answers = s.answers.iterator();
+    while (answers.next()) |kv| {
+        const p = &vat.promises[kv.value_ptr.*];
+        p.answer = null;
+        if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
+        vat.promise_unref(kv.value_ptr.*);
+    }
+    s.answers.clearRetainingCapacity();
+    vat.teardown_tables(session, failure);
+}
+
+fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
+    const s = &vat.sessions[session];
+    for (s.imports) |*imp| {
+        if (imp.client == none) continue;
+        vat.clients[imp.client].kind = .{ .broken = failure };
+        imp.* = .{};
+    }
+    s.import_ids.clearRetainingCapacity();
+    for (s.embargoes, 0..) |emb, id| {
+        if (emb.client != none) vat.lift_embargo(session, @intCast(id));
+    }
+    for (s.exports) |*x| {
+        if (x.refs == 0) continue;
+        const client = x.client;
+        x.* = .{};
+        vat.client_unref_index(client);
+    }
+}
+
+fn free_session(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    if (s.state == .open) vat.teardown(session, .init(.disconnected, "connection closed"));
+    assert(s.state == .closed);
+    vat.reset_session(s);
+    vat.session_free.putOneUncancelable(vat.io, session) catch unreachable;
+}
