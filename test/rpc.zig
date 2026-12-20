@@ -1,0 +1,941 @@
+//! RPC tests: ports of the C++ reference implementation's tests, run over
+//! real connections between two vats.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const testing = std.testing;
+const Io = std.Io;
+const capnp = @import("capnp");
+const rpc = capnp.rpc;
+const t = @import("test_schema");
+
+const TestInterface = t.TestInterface;
+
+/// What runs a vat in a test: the `std.Io` driver, or the io_uring one.
+const Driver = enum { io, uring };
+
+/// Every test runs once on each driver, with both vats on the same one.
+const drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .io, .uring } else &.{.io};
+
+/// A vat and the driver that runs it.
+const Node = struct {
+    vat: rpc.Vat,
+    driver: Driver,
+    uring: if (builtin.os.tag == .linux) rpc.UringDriver else void = undefined,
+
+    fn start(node: *Node, io: Io, driver: Driver, options: rpc.Options, actors: *Io.Group) !void {
+        node.driver = driver;
+        try node.vat.init(testing.allocator, io, options);
+        errdefer node.vat.deinit();
+        switch (driver) {
+            .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+            .uring => if (builtin.os.tag == .linux) {
+                try node.uring.init(&node.vat, testing.allocator);
+                errdefer node.uring.deinit();
+                try actors.concurrent(io, run_uring, .{&node.uring});
+            } else unreachable,
+        }
+    }
+
+    fn run_uring(driver: *rpc.UringDriver) void {
+        driver.run() catch |err| std.debug.panic("io_uring driver failed: {t}", .{err});
+    }
+
+    fn attach(node: *Node, io: Io, connections: *Io.Group, stream: Io.net.Stream) !u16 {
+        return switch (node.driver) {
+            .io => rpc.IoDriver.attach(&node.vat, io, connections, stream),
+            .uring => if (builtin.os.tag == .linux) node.uring.attach(io, stream) else unreachable,
+        };
+    }
+
+    /// Ends what runs the vat. The uring loop must be told to stop; the
+    /// `std.Io` actor stops when its group is canceled.
+    fn stop(node: *Node, io: Io) void {
+        if (builtin.os.tag == .linux and node.driver == .uring) node.uring.shutdown(io);
+    }
+
+    fn deinit(node: *Node) void {
+        if (builtin.os.tag == .linux and node.driver == .uring) node.uring.deinit();
+        node.vat.deinit();
+    }
+};
+
+/// A TCP loopback connection: the listening end and the connecting end.
+fn loopback(io: Io) !struct { Io.net.Stream, Io.net.Stream } {
+    var address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const a = try listener.socket.address.connect(io, .{ .mode = .stream });
+    errdefer a.close(io);
+    const b = try listener.accept(io);
+    return .{ a, b };
+}
+
+/// Two vats joined by a TCP loopback connection.
+const Pair = struct {
+    server: Node,
+    client: Node,
+    actors: Io.Group = .init,
+    connections: Io.Group = .init,
+    client_session: u16 = 0,
+    server_session: u16 = 0,
+
+    /// Small enough that the uring driver can register every slot under
+    /// the default 8 MiB memory-lock limit.
+    const options: rpc.Options = .{
+        .sessions_max = 2,
+        .questions_max = 8,
+        .answers_max = 8,
+        .message_bytes_max = 64 * 1024,
+        .imports_max = 32,
+        .exports_max = 32,
+        .clients_max = 128,
+        .promises_max = 64,
+    };
+
+    fn init(pair: *Pair, io: Io, driver: Driver, bootstrap_server: ?rpc.Server) !void {
+        pair.actors = .init;
+        pair.connections = .init;
+        var server_options = options;
+        server_options.bootstrap = bootstrap_server;
+        try pair.server.start(io, driver, server_options, &pair.actors);
+        try pair.client.start(io, driver, options, &pair.actors);
+        const a, const b = try loopback(io);
+        pair.server_session = try pair.server.attach(io, &pair.connections, b);
+        pair.client_session = try pair.client.attach(io, &pair.connections, a);
+    }
+
+    fn deinit(pair: *Pair, io: Io) void {
+        pair.server.stop(io);
+        pair.client.stop(io);
+        pair.connections.cancel(io);
+        pair.actors.cancel(io);
+        pair.server.deinit();
+        pair.client.deinit();
+    }
+
+    fn bootstrap(pair: *Pair, io: Io, comptime Interface: type) !Interface.Client {
+        return .{ .raw = try pair.client.vat.bootstrap(io, pair.client_session) };
+    }
+};
+
+/// Counts calls across every server of a test, as the C++ tests'
+/// `TestRestorer.callCount` does.
+const Counter = std.atomic.Value(u32);
+
+/// `TestInterfaceImpl` in `test-util.c++`.
+const TestInterfaceImpl = struct {
+    call_count: *Counter,
+
+    pub const partial = true;
+
+    pub fn foo(self: *TestInterfaceImpl, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const params = try call.params();
+        if (params.get_i() != 123 or !params.get_j()) return error.Failed;
+        try (try call.results()).set_x("foo");
+    }
+};
+
+/// `TestExtendsImpl` in `test-util.c++`.
+const TestExtendsImpl = struct {
+    call_count: *Counter,
+
+    pub const partial = true;
+
+    pub fn foo(self: *TestExtendsImpl, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const params = try call.params();
+        if (params.get_i() != 321 or params.get_j()) return error.Failed;
+        try (try call.results()).set_x("bar");
+    }
+
+    pub fn grault(
+        self: *TestExtendsImpl,
+        call: rpc.Call(t.TestExtends.Methods.grault),
+    ) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const results = try call.results();
+        results.set_int32_field(-12345678);
+        try results.set_text_field("foo");
+    }
+};
+
+/// `TestCallOrderImpl` in `test-util.c++`.
+const TestCallOrderImpl = struct {
+    count: u32 = 0,
+
+    pub fn get_call_sequence(
+        self: *TestCallOrderImpl,
+        call: rpc.Call(t.TestCallOrder.Methods.get_call_sequence),
+    ) rpc.Error!void {
+        (try call.results()).set_n(self.count);
+        self.count += 1;
+    }
+};
+
+/// Calls `foo(123, true)` on `cap` and checks that it returns "foo".
+fn expect_foo(io: Io, cap: TestInterface.Client) !void {
+    var request = try cap.foo(io);
+    const params = try request.params();
+    params.set_i(123);
+    params.set_j(true);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    var response = try promise.wait(io);
+    if (!std.mem.eql(u8, "foo", try (try response.results()).get_x())) return error.Failed;
+}
+
+fn call_sequence(io: Io, cap: t.TestCallOrder.Client, expected: u32) !CallSequence {
+    var request = try cap.get_call_sequence(io);
+    (try request.params()).set_expected(expected);
+    return try request.send(io);
+}
+
+const CallSequence = rpc.Promise(t.TestCallOrder.Methods.get_call_sequence);
+
+fn sequence_of(io: Io, promise: *CallSequence) !u32 {
+    defer promise.deinit(io);
+    var response = try promise.wait(io);
+    return (try response.results()).get_n();
+}
+
+/// `TestPipelineImpl` in `test-util.c++`. A method that waits on another
+/// call defers its return and finishes in a task of `tasks`, since methods
+/// run on the actor and must not wait.
+const TestPipelineImpl = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    call_count: *Counter,
+    extends: TestExtendsImpl,
+    tasks: Io.Group = .init,
+
+    pub const partial = true;
+
+    const M = t.TestPipeline.Methods.get_cap;
+
+    pub fn get_cap(self: *TestPipelineImpl, call: rpc.Call(M)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const params = try call.params();
+        if (params.get_n() != 234) return error.Failed;
+        const cap = (try params.get_in_cap()).raw.dup();
+        self.tasks.concurrent(self.io, get_cap_finish, .{ self, call.defer_return(), cap }) catch {
+            cap.release(self.io);
+            return error.Overloaded;
+        };
+    }
+
+    fn get_cap_finish(
+        self: *TestPipelineImpl,
+        deferred: rpc.Deferred(M),
+        cap: rpc.Client,
+    ) Io.Cancelable!void {
+        var d = deferred;
+        defer cap.release(self.io);
+        expect_foo(self.io, .{ .raw = cap }) catch return d.fail(self.io, .init(.failed, "foo"));
+        const extends = rpc.Server.of(t.TestExtends, &self.extends);
+        const client = self.vat.local_client(self.io, extends) catch
+            return d.fail(self.io, .init(.overloaded, "no client"));
+        defer client.release(self.io);
+        const results = d.results(self.io) catch return d.fail(self.io, .init(.failed, "results"));
+        results.set_s("bar") catch return d.fail(self.io, .init(.failed, "s"));
+        const box = results.init_out_box() catch return d.fail(self.io, .init(.failed, "box"));
+        box.set_cap(.{ .raw = client }) catch return d.fail(self.io, .init(.failed, "cap"));
+        d.finish(self.io);
+    }
+};
+
+/// `TestMoreStuffImpl` in `test-util.c++`, for the methods the tests here use.
+const TestMoreStuffImpl = struct {
+    io: Io,
+    vat: *rpc.Vat = undefined,
+    call_count: *Counter,
+    handle_count: Counter = .init(0),
+    held: rpc.Client = .{},
+    tasks: Io.Group = .init,
+    handles: [8]HandleImpl = undefined,
+    handles_used: u8 = 0,
+    never: ?rpc.Deferred(t.TestMoreStuff.Methods.never_return) = null,
+
+    pub const partial = true;
+    const Self = @This();
+    const MS = t.TestMoreStuff.Methods;
+
+    const HandleImpl = struct {
+        count: *Counter,
+
+        pub fn release(self: *HandleImpl) void {
+            _ = self.count.fetchSub(1, .monotonic);
+        }
+    };
+
+    fn deinit(self: *Self) void {
+        self.tasks.cancel(self.io);
+        self.held.release(self.io);
+    }
+
+    pub fn get_call_sequence(
+        self: *Self,
+        call: rpc.Call(t.TestCallOrder.Methods.get_call_sequence),
+    ) rpc.Error!void {
+        (try call.results()).set_n(self.call_count.fetchAdd(1, .monotonic));
+    }
+
+    pub fn call_foo(self: *Self, call: rpc.Call(MS.call_foo)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const cap = (try (try call.params()).get_cap()).raw.dup();
+        try self.spawn_foo(call.defer_return(), cap);
+    }
+
+    pub fn hold(self: *Self, call: rpc.Call(MS.hold)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const cap = (try (try call.params()).get_cap()).raw.dup();
+        self.held.release(self.io);
+        self.held = cap;
+    }
+
+    pub fn call_held(self: *Self, call: rpc.Call(MS.call_held)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        try self.spawn_foo(call.defer_return(), self.held.dup());
+    }
+
+    pub fn get_held(self: *Self, call: rpc.Call(MS.get_held)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        try (try call.results()).set_cap(.{ .raw = self.held });
+    }
+
+    pub fn echo(self: *Self, call: rpc.Call(MS.echo)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const cap = try (try call.params()).get_cap();
+        try (try call.results()).set_cap(cap);
+    }
+
+    pub fn never_return(self: *Self, call: rpc.Call(MS.never_return)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const cap = try (try call.params()).get_cap();
+        try (try call.results()).set_cap_copy(cap);
+        // Cancelation is cooperative: the test finishes the call once the
+        // caller has canceled it, which releases everything it holds.
+        assert(self.never == null);
+        self.never = call.defer_return();
+    }
+
+    pub fn get_handle(self: *Self, call: rpc.Call(MS.get_handle)) rpc.Error!void {
+        assert(self.handles_used < self.handles.len);
+        const h = &self.handles[self.handles_used];
+        self.handles_used += 1;
+        h.* = .{ .count = &self.handle_count };
+        _ = self.handle_count.fetchAdd(1, .monotonic);
+        const client = try self.vat.local_client(self.io, rpc.Server.of(t.TestHandle, h));
+        defer client.release(self.io);
+        try (try call.results()).set_handle(.{ .raw = client });
+    }
+
+    pub fn throw_exception(self: *Self, call: rpc.Call(MS.throw_exception)) rpc.Error!void {
+        _ = self;
+        _ = call;
+        return error.Failed;
+    }
+
+    fn spawn_foo(self: *Self, deferred: anytype, cap: rpc.Client) rpc.Error!void {
+        const finish = FooFinish(@TypeOf(deferred)).run;
+        self.tasks.concurrent(self.io, finish, .{ self, deferred, cap }) catch {
+            cap.release(self.io);
+            return error.Overloaded;
+        };
+    }
+
+    /// Calls `foo` on a capability, then returns "bar" from a deferred call.
+    fn FooFinish(comptime D: type) type {
+        return struct {
+            fn run(self: *Self, deferred: D, cap: rpc.Client) Io.Cancelable!void {
+                var d = deferred;
+                defer cap.release(self.io);
+                expect_foo(self.io, .{ .raw = cap }) catch
+                    return d.fail(self.io, .init(.failed, "foo"));
+                const results = d.results(self.io) catch
+                    return d.fail(self.io, .init(.failed, "results"));
+                results.set_s("bar") catch return d.fail(self.io, .init(.failed, "s"));
+                d.finish(self.io);
+            }
+        };
+    }
+};
+
+fn test_basic(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer pair.deinit(io);
+
+    const client = try pair.bootstrap(io, TestInterface);
+    defer client.raw.release(io);
+    try expect_foo(io, client);
+    try testing.expectEqual(1, count.load(.monotonic));
+}
+
+fn test_pipelining(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var chained: Counter = .init(0);
+    var pair: Pair = undefined;
+    var impl: TestPipelineImpl = .{
+        .io = io,
+        .call_count = &count,
+        .extends = .{ .call_count = &count },
+        .vat = &pair.server.vat,
+    };
+    try pair.init(io, driver, rpc.Server.of(t.TestPipeline, &impl));
+    defer pair.deinit(io);
+    defer impl.tasks.cancel(io);
+
+    const client = try pair.bootstrap(io, t.TestPipeline);
+    defer client.raw.release(io);
+
+    var in_impl: TestInterfaceImpl = .{ .call_count = &chained };
+    const in_cap = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &in_impl));
+    var request = try client.get_cap(io);
+    const params = try request.params();
+    params.set_n(234);
+    try params.set_in_cap(.{ .raw = in_cap });
+    in_cap.release(io);
+    var promise = try request.send(io);
+
+    const out_cap = try promise.pipeline().get_out_box().get_cap(io);
+    defer out_cap.raw.release(io);
+    var foo_request = try out_cap.foo(io);
+    (try foo_request.params()).set_i(321);
+    var foo_promise = try foo_request.send(io);
+    defer foo_promise.deinit(io);
+
+    const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
+    var grault_request = try extends.grault(io);
+    var grault_promise = try grault_request.send(io);
+    defer grault_promise.deinit(io);
+
+    // Just to be annoying, drop the original promise. The C++ test also
+    // checks that nothing ran yet, which holds only on its one-thread event
+    // loop: here the vats run while the test does.
+    promise.deinit(io);
+
+    var response = try foo_promise.wait(io);
+    try testing.expectEqualStrings("bar", try (try response.results()).get_x());
+    var response2 = try grault_promise.wait(io);
+    const all = try response2.results();
+    try testing.expectEqual(-12345678, all.get_int32_field());
+    try testing.expectEqualStrings("foo", try all.get_text_field());
+
+    try testing.expectEqual(3, count.load(.monotonic));
+    try testing.expectEqual(1, chained.load(.monotonic));
+}
+
+/// Messages several times the first segment's 8 KiB, in both directions:
+/// frames of many segments, and reads that end inside a frame.
+const LargeImpl = struct {
+    pub const partial = true;
+
+    const bytes = 40 * 1024;
+
+    fn fill(data: []u8, seed: u8) void {
+        for (data, 0..) |*b, i| b.* = @truncate(i *% 31 +% seed);
+    }
+
+    fn check(data: []const u8, seed: u8) bool {
+        if (data.len != bytes) return false;
+        for (data, 0..) |b, i| if (b != @as(u8, @truncate(i *% 31 +% seed))) return false;
+        return true;
+    }
+
+    pub fn corge(self: *LargeImpl, call: rpc.Call(t.TestExtends.Methods.corge)) rpc.Error!void {
+        _ = self;
+        if (!check(try (try call.params()).get_data_field(), 7)) return error.Failed;
+    }
+
+    pub fn grault(self: *LargeImpl, call: rpc.Call(t.TestExtends.Methods.grault)) rpc.Error!void {
+        _ = self;
+        fill(try (try call.results()).init_data_field(bytes), 11);
+    }
+};
+
+fn test_large_messages(driver: Driver) !void {
+    const io = testing.io;
+    var impl: LargeImpl = .{};
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(t.TestExtends, &impl));
+    defer pair.deinit(io);
+    const client = try pair.bootstrap(io, t.TestExtends);
+    defer client.raw.release(io);
+
+    // Several in flight at once, so frames queue behind one another.
+    var corges: [4]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
+    var graults: [4]rpc.Promise(t.TestExtends.Methods.grault) = undefined;
+    for (&corges, &graults) |*c, *g| {
+        const request = try client.corge(io);
+        LargeImpl.fill(try (try request.params()).init_data_field(LargeImpl.bytes), 7);
+        c.* = try request.send(io);
+        g.* = try (try client.grault(io)).send(io);
+    }
+    for (&corges, &graults) |*c, *g| {
+        defer c.deinit(io);
+        defer g.deinit(io);
+        _ = try c.wait(io);
+        var response = try g.wait(io);
+        try testing.expect(LargeImpl.check(try (try response.results()).get_data_field(), 11));
+    }
+}
+
+test "large messages" {
+    for (drivers) |driver| try test_large_messages(driver);
+}
+
+/// Yields to the vats a few times, as the C++ tests' `evalLater` loops do,
+/// by making round trips on `client`.
+fn settle(io: Io, client: t.TestMoreStuff.Client) !void {
+    for (0..4) |_| {
+        var p = try call_sequence(io, .{ .raw = client.raw }, 0);
+        _ = try sequence_of(io, &p);
+    }
+}
+
+fn more_stuff(
+    pair: *Pair,
+    io: Io,
+    driver: Driver,
+    impl: *TestMoreStuffImpl,
+) !t.TestMoreStuff.Client {
+    impl.vat = &pair.server.vat;
+    try pair.init(io, driver, rpc.Server.of(t.TestMoreStuff, impl));
+    return .{ .raw = try pair.client.vat.bootstrap(io, pair.client_session) };
+}
+
+fn test_release(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var p1 = try (try client.get_handle(io)).send(io);
+    var r1 = try p1.wait(io);
+    const handle1 = (try (try r1.results()).get_handle()).raw.dup();
+    p1.deinit(io);
+    var p2 = try (try client.get_handle(io)).send(io);
+    var r2 = try p2.wait(io);
+    const handle2 = (try (try r2.results()).get_handle()).raw.dup();
+    try testing.expectEqual(2, impl.handle_count.load(.monotonic));
+
+    handle1.release(io);
+    try settle(io, client);
+    try testing.expectEqual(1, impl.handle_count.load(.monotonic));
+
+    handle2.release(io);
+    try settle(io, client);
+    // The response still holds the handle.
+    try testing.expectEqual(1, impl.handle_count.load(.monotonic));
+
+    p2.deinit(io);
+    try settle(io, client);
+    try testing.expectEqual(0, impl.handle_count.load(.monotonic));
+}
+
+fn test_retainandrelease(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var chained: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var cap_impl: TestInterfaceImpl = .{ .call_count = &chained };
+    const cap = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &cap_impl));
+    {
+        var request = try client.hold(io);
+        try (try request.params()).set_cap(.{ .raw = cap });
+        cap.release(io);
+        var p = try request.send(io);
+        defer p.deinit(io);
+        _ = try p.wait(io);
+    }
+    var seq = try call_sequence(io, .{ .raw = client.raw }, 1);
+    try testing.expectEqual(1, try sequence_of(io, &seq));
+
+    {
+        var p = try (try client.call_held(io)).send(io);
+        defer p.deinit(io);
+        var r = try p.wait(io);
+        try testing.expectEqualStrings("bar", try (try r.results()).get_s());
+    }
+    {
+        var p = try (try client.get_held(io)).send(io);
+        defer p.deinit(io);
+        var r = try p.wait(io);
+        const copy = try (try r.results()).get_cap();
+        // The held capability is this vat's own: calling it stays local.
+        try expect_foo(io, copy);
+        var request = try client.call_foo(io);
+        try (try request.params()).set_cap(copy);
+        var p2 = try request.send(io);
+        defer p2.deinit(io);
+        var r2 = try p2.wait(io);
+        try testing.expectEqualStrings("bar", try (try r2.results()).get_s());
+    }
+    try testing.expectEqual(3, chained.load(.monotonic));
+}
+
+fn test_embargo(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var order: TestCallOrderImpl = .{};
+    const cap = try pair.client.vat.local_client(io, rpc.Server.of(t.TestCallOrder, &order));
+    var early = try call_sequence(io, .{ .raw = client.raw }, 0);
+
+    var echo_request = try client.echo(io);
+    try (try echo_request.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    var echo = try echo_request.send(io);
+    defer echo.deinit(io);
+    const pipeline = try echo.pipeline().get_cap(io);
+    defer pipeline.raw.release(io);
+
+    var calls: [6]CallSequence = undefined;
+    calls[0] = try call_sequence(io, pipeline, 0);
+    calls[1] = try call_sequence(io, pipeline, 1);
+    _ = try sequence_of(io, &early);
+    calls[2] = try call_sequence(io, pipeline, 2);
+    _ = try echo.wait(io);
+    calls[3] = try call_sequence(io, pipeline, 3);
+    calls[4] = try call_sequence(io, pipeline, 4);
+    calls[5] = try call_sequence(io, pipeline, 5);
+    for (&calls, 0..) |*call, i| try testing.expectEqual(i, try sequence_of(io, call));
+}
+
+fn test_cancel(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var destroyed: Destructor = .{};
+    const cap = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &destroyed));
+    {
+        var request = try client.never_return(io);
+        try (try request.params()).set_cap(.{ .raw = cap });
+        cap.release(io);
+        var p = try request.send(io);
+        try settle(io, client);
+        try testing.expect(!destroyed.released.load(.acquire));
+        try testing.expect(!impl.never.?.is_canceled());
+        p.deinit(io);
+    }
+    try settle(io, client);
+    try testing.expect(impl.never.?.is_canceled());
+    try testing.expect(!destroyed.released.load(.acquire));
+    impl.never.?.fail(io, .init(.failed, "canceled"));
+    try settle(io, client);
+    try testing.expect(destroyed.released.load(.acquire));
+}
+
+fn test_method_throws_exception(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var p = try (try client.throw_exception(io)).send(io);
+    defer p.deinit(io);
+    try testing.expectError(error.Failed, p.wait(io));
+    try testing.expect(p.failure() != null);
+    // The connection survives.
+    try settle(io, client);
+}
+
+fn test_call_unimplemented_method(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var p = try (try client.get_enormous_string(io)).send(io);
+    defer p.deinit(io);
+    try testing.expectError(error.Unimplemented, p.wait(io));
+}
+
+/// `TestCapDestructor` in `test-util.h`: records that its last reference is
+/// gone.
+const Destructor = struct {
+    released: std.atomic.Value(bool) = .init(false),
+
+    pub const partial = true;
+
+    pub fn release(self: *Destructor) void {
+        self.released.store(true, .release);
+    }
+};
+
+/// A vat serving one end of a TCP loopback connection, with the test
+/// speaking the protocol by hand on the other end.
+const Raw = struct {
+    node: Node,
+    actors: Io.Group = .init,
+    connections: Io.Group = .init,
+    stream: Io.net.Stream,
+    read_buffer: [4096]u8 = undefined,
+    write_buffer: [4096]u8 = undefined,
+
+    fn init(raw: *Raw, io: Io, driver: Driver, bootstrap: ?rpc.Server) !void {
+        raw.actors = .init;
+        raw.connections = .init;
+        var options = Pair.options;
+        options.bootstrap = bootstrap;
+        try raw.node.start(io, driver, options, &raw.actors);
+        const a, const b = try loopback(io);
+        raw.stream = a;
+        _ = try raw.node.attach(io, &raw.connections, b);
+    }
+
+    fn deinit(raw: *Raw, io: Io) void {
+        raw.stream.close(io);
+        raw.node.stop(io);
+        raw.connections.cancel(io);
+        raw.actors.cancel(io);
+        raw.node.deinit();
+    }
+
+    fn send(raw: *Raw, io: Io, bytes: []const u8) !void {
+        var w = raw.stream.writer(io, &raw.write_buffer);
+        try w.interface.writeAll(bytes);
+        try w.interface.flush();
+    }
+
+    fn send_message(raw: *Raw, io: Io, msg: *capnp.MessageBuilder) !void {
+        var w = raw.stream.writer(io, &raw.write_buffer);
+        try capnp.write_message(&w.interface, msg);
+        try w.interface.flush();
+    }
+
+    /// The next message from the vat, or null once it closed the connection.
+    fn receive(raw: *Raw, io: Io, r: *Io.net.Stream.Reader) !?capnp.Message {
+        _ = raw;
+        _ = io;
+        return capnp.read_message(testing.allocator, &r.interface, .{}) catch |err| switch (err) {
+            error.EndOfStream => null,
+            error.ReadFailed => null,
+            else => err,
+        };
+    }
+};
+
+/// The vat answers a protocol violation with `Abort`, then closes.
+fn expect_abort(io: Io, raw: *Raw) !void {
+    var r = raw.stream.reader(io, &raw.read_buffer);
+    var reply = (try raw.receive(io, &r)) orelse return error.TestUnexpectedResult;
+    defer reply.deinit();
+    const root = try reply.get_root(rpc.wire.Message);
+    try testing.expectEqual(rpc.wire.Message.Which.abort, root.which());
+    try testing.expectEqual(null, try raw.receive(io, &r));
+}
+
+fn test_abort(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+
+    // A Return to a question that was never asked.
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(1234);
+    ret.set_canceled();
+    try raw.send_message(io, &msg);
+    try expect_abort(io, &raw);
+}
+
+fn test_untrusted_peer_too_many_segments(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+
+    // A segment table claiming 1000 segments, over the per-frame limit.
+    var header: [8]u8 = @splat(0);
+    std.mem.writeInt(u32, header[0..4], 999, .little);
+    try raw.send(io, &header);
+    var r = raw.stream.reader(io, &raw.read_buffer);
+    // The vat drops a connection whose framing it cannot trust.
+    while (try raw.receive(io, &r)) |m| {
+        var reply = m;
+        reply.deinit();
+    }
+}
+
+fn test_untrusted_peer_frame_larger_than_a_slot(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+
+    var header: [8]u8 = @splat(0);
+    std.mem.writeInt(u32, header[4..8], Pair.options.message_bytes_max / 8 + 1, .little);
+    try raw.send(io, &header);
+    var r = raw.stream.reader(io, &raw.read_buffer);
+    while (try raw.receive(io, &r)) |m| {
+        var reply = m;
+        reply.deinit();
+    }
+}
+
+/// `Finish` with `releaseResultCaps` drops what the `Return` exported, as
+/// `rpc.c++` does; without it, the caps stay the peer's to release.
+fn test_finish_releases_result_caps(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    for ([_]bool{ false, true }) |release| {
+        var raw: Raw = undefined;
+        try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+        defer raw.deinit(io);
+        var r = raw.stream.reader(io, &raw.read_buffer);
+
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+        try raw.send_message(io, &msg);
+        var reply = (try raw.receive(io, &r)) orelse return error.TestUnexpectedResult;
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        const caps = try (try ret.get_results()).get_cap_table();
+        try testing.expectEqual(1, caps.len());
+        const id = caps.get(0).get_sender_hosted();
+        reply.deinit();
+
+        var finish_msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer finish_msg.deinit();
+        const finish = try (try finish_msg.init_root(rpc.wire.Message)).init_finish();
+        finish.set_question_id(0);
+        finish.set_release_result_caps(release);
+        try raw.send_message(io, &finish_msg);
+
+        var release_msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer release_msg.deinit();
+        const rel = try (try release_msg.init_root(rpc.wire.Message)).init_release();
+        rel.set_id(id);
+        rel.set_reference_count(1);
+        try raw.send_message(io, &release_msg);
+
+        if (release) {
+            // The export is gone, so releasing it again breaks the protocol.
+            try expect_abort(io, &raw);
+        } else {
+            // The release was valid: the session survives it and still
+            // answers.
+            var again: capnp.MessageBuilder = .init(testing.allocator);
+            defer again.deinit();
+            (try (try again.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(1);
+            try raw.send_message(io, &again);
+            var answer = (try raw.receive(io, &r)) orelse return error.TestUnexpectedResult;
+            defer answer.deinit();
+            const root = try answer.get_root(rpc.wire.Message);
+            try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+            try testing.expectEqual(1, (try root.get_return()).get_answer_id());
+        }
+    }
+}
+
+fn test_untrusted_peer_call_to_an_unknown_import(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+    call.set_question_id(0);
+    call.set_interface_id(TestInterface.type_id);
+    (try call.init_target()).set_imported_cap(77);
+    _ = try call.init_params();
+    try raw.send_message(io, &msg);
+
+    // An unknown import is a protocol error in C++: the vat aborts.
+    try expect_abort(io, &raw);
+}
+
+test "Basic" {
+    for (drivers) |driver| try test_basic(driver);
+}
+
+test "Pipelining" {
+    for (drivers) |driver| try test_pipelining(driver);
+}
+
+test "Release" {
+    for (drivers) |driver| try test_release(driver);
+}
+
+test "RetainAndRelease" {
+    for (drivers) |driver| try test_retainandrelease(driver);
+}
+
+test "Embargo" {
+    for (drivers) |driver| try test_embargo(driver);
+}
+
+test "Cancel" {
+    for (drivers) |driver| try test_cancel(driver);
+}
+
+test "method throws exception" {
+    for (drivers) |driver| try test_method_throws_exception(driver);
+}
+
+test "call unimplemented method" {
+    for (drivers) |driver| try test_call_unimplemented_method(driver);
+}
+
+test "Abort" {
+    for (drivers) |driver| try test_abort(driver);
+}
+
+test "untrusted peer: too many segments" {
+    for (drivers) |driver| try test_untrusted_peer_too_many_segments(driver);
+}
+
+test "untrusted peer: frame larger than a slot" {
+    for (drivers) |driver| try test_untrusted_peer_frame_larger_than_a_slot(driver);
+}
+
+test "untrusted peer: call to an unknown import" {
+    for (drivers) |driver| try test_untrusted_peer_call_to_an_unknown_import(driver);
+}
+
+test "Finish releases result caps" {
+    for (drivers) |driver| try test_finish_releases_result_caps(driver);
+}

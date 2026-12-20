@@ -11,16 +11,21 @@ inc=$(dirname "$(dirname "$(command -v capnp)")")/include
 # The generator's own bindings must regenerate unchanged.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-(cd "$inc/capnp" && capnp compile -o"$plugin:$tmp" schema.capnp)
+(cd "$inc/capnp" && capnp compile -o"$plugin:$tmp" schema.capnp rpc.capnp)
 cmp "$tmp/schema.capnp.zig" src/capnpc-zig/schema.capnp.zig
+# The library's RPC bindings import it by path, since they are part of it.
+sed 's|@import("capnp")|@import("../capnp.zig")|' "$tmp/rpc.capnp.zig" | cmp - src/rpc/rpc.capnp.zig
 
 rm -rf test/gen && mkdir -p test/gen
 capnp compile -I"$inc" --src-prefix=test/schemas -o"$plugin:test/gen" test/schemas/*.capnp
 capnp compile -I"$inc" --src-prefix=test/conformance -o"$plugin:test/gen" test/conformance/test.capnp
+capnp compile -I"$inc" --src-prefix="$inc" -o"$plugin:test/gen" "$inc/capnp/stream.capnp"
 zig fmt --check src test
 
 zig test --dep capnp -Mroot=test/main.zig -Mcapnp=src/capnp.zig
 zig test --dep capnp -Mroot=test/conformance.zig -Mcapnp=src/capnp.zig
+zig test --dep capnp --dep test_schema -Mroot=test/rpc.zig \
+  --dep capnp -Mtest_schema=test/gen/test.capnp.zig -Mcapnp=src/capnp.zig
 
 # The C++ implementation must decode what this one wrote, one-word
 # segments included, to the reference text.
