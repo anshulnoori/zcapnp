@@ -126,7 +126,11 @@ const Plain = struct {
 };
 
 /// Reads a message through `src`, a `Plain` or an `Unpacker`.
-fn readFramed(allocator: Allocator, src: anytype, options: layout.ReaderOptions) ReadAllocError!Message {
+fn readFramed(
+    allocator: Allocator,
+    src: anytype,
+    options: layout.ReaderOptions,
+) ReadAllocError!Message {
     // The table is at least one word, and both encodings read whole words.
     var header: [max_header_bytes]u8 = undefined;
     try src.readAll(header[0..word_bytes]);

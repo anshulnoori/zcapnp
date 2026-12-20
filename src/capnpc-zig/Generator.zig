@@ -1,6 +1,7 @@
 //! Turns the nodes of a `CodeGeneratorRequest` into Zig source.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const capnp = @import("capnp");
 const schema = @import("schema.capnp.zig");
@@ -46,7 +47,9 @@ pub fn generateFile(g: *Generator, file_id: u64, file_name: []const u8) Error![]
     try w.writeAll("const capnp = @import(\"capnp\");\nconst _root = @This();\n");
     for (g.imports.keys()) |id| {
         const target = try (try g.node(id)).getDisplayName();
-        try w.print("const {s} = @import(\"{f}\");\n", .{ try importAlias(g.arena, id), std.zig.fmtString(try g.importPath(target)) });
+        const alias = try importAlias(g.arena, id);
+        const path = try g.importPath(target);
+        try w.print("const {s} = @import(\"{f}\");\n", .{ alias, std.zig.fmtString(path) });
     }
     try w.writeAll("\n");
     try w.writeAll(g.out.written());
@@ -161,7 +164,10 @@ fn emitNode(g: *Generator, node_id: u64) Error!void {
 fn emitEnum(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
     try g.open("pub const {f} = enum(u16) {{", .{zid(name)});
     const es = try n.getEnum().getEnumerants();
-    for (0..es.len()) |i| try g.line("{f} = {d},", .{ std.zig.fmtIdP(try es.get(@intCast(i)).getName()), i });
+    for (0..es.len()) |i| {
+        const enumerant = try es.get(@intCast(i)).getName();
+        try g.line("{f} = {d},", .{ std.zig.fmtIdP(enumerant), i });
+    }
     try g.line("_,", .{});
     try g.line("", .{});
     try g.line("pub const type_id: u64 = 0x{x:0>16};", .{n.getId()});
@@ -176,7 +182,9 @@ fn emitStruct(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
     try g.line("pub const type_id: u64 = 0x{x:0>16};", .{n.getId()});
     try g.line("pub const data_words: u16 = {d};", .{s.getDataWordCount()});
     try g.line("pub const ptr_count: u16 = {d};", .{s.getPointerCount()});
-    if (n.getIsGeneric()) try g.line("// Generic: type parameters are read and written as capnp.AnyPointer.", .{});
+    if (n.getIsGeneric()) {
+        try g.line("// Generic: type parameters are read and written as capnp.AnyPointer.", .{});
+    }
 
     try g.emitNested(n);
     for (0..fields.len()) |i| {
@@ -191,13 +199,20 @@ fn emitStruct(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
         try g.open("pub const Which = enum(u16) {{", .{});
         for (0..fields.len()) |i| {
             const f = fields.get(@intCast(i));
-            if (f.getDiscriminantValue() != 0xffff) try g.line("{f} = {d},", .{ std.zig.fmtIdP(try f.getName()), f.getDiscriminantValue() });
+            const value = f.getDiscriminantValue();
+            if (value != no_discriminant) {
+                try g.line("{f} = {d},", .{ std.zig.fmtIdP(try f.getName()), value });
+            }
         }
         try g.line("_,", .{});
         try g.close("}};", .{});
     }
 
-    for (0..fields.len()) |i| try g.emitDefault(fields.get(@intCast(i)));
+    for (0..fields.len()) |i| {
+        const f = fields.get(@intCast(i));
+        try assertSlotFits(s, f);
+        try g.emitDefault(f);
+    }
 
     const disc_off = s.getDiscriminantOffset() * 2;
     const self_path = try g.typePath(n.getId());
@@ -205,17 +220,41 @@ fn emitStruct(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
         const Name = if (side == .reader) "Reader" else "Builder";
         try g.line("", .{});
         try g.open("pub const " ++ Name ++ " = struct {{", .{});
-        try g.line(if (side == .reader) "_r: capnp.StructReader," else "_b: capnp.StructBuilder,", .{});
+        try g.line("{s}: capnp.Struct{s},", .{ side.field(), Name });
         if (s.getDiscriminantCount() > 0) {
             try g.line("", .{});
             try g.open("pub fn which(self: @This()) {s}.Which {{", .{self_path});
-            try g.line("return @fromBackingInt(self.{s}.readData(u16, {d}, 0));", .{ side.field(), disc_off });
+            try g.line(
+                "return @fromBackingInt(self.{s}.readData(u16, {d}, 0));",
+                .{ side.field(), disc_off },
+            );
             try g.close("}}", .{});
         }
-        for (0..fields.len()) |i| try g.emitField(side, fields.get(@intCast(i)), disc_off, self_path);
+        for (0..fields.len()) |i| {
+            try g.emitField(side, fields.get(@intCast(i)), disc_off, self_path);
+        }
         try g.close("}};", .{});
     }
     try g.close("}};", .{});
+}
+
+/// The schema compiler places every slot inside its struct's sections; a
+/// group's sections are its parent's.
+fn assertSlotFits(s: Node.Struct.Reader, f: Field.Reader) Error!void {
+    if (f.which() != .slot) return;
+    const slot = f.getSlot();
+    const off: u64 = slot.getOffset();
+    const t = (try slot.getType()).which();
+    const bits: u64 = if (scalarOf(t)) |sc| sc.bits else switch (t) {
+        .void => return,
+        .bool => 1,
+        .@"enum" => 16,
+        else => {
+            assert(off < s.getPointerCount());
+            return;
+        },
+    };
+    assert((off + 1) * bits <= @as(u64, s.getDataWordCount()) * 64);
 }
 
 const Side = enum {
@@ -259,12 +298,23 @@ fn scalarDefault(g: *Generator, t: Type.Which, v: Value.Reader) Error![]const u8
         .uint16 => std.fmt.allocPrint(a, "{d}", .{v.getUint16()}),
         .uint32 => std.fmt.allocPrint(a, "{d}", .{v.getUint32()}),
         .uint64 => std.fmt.allocPrint(a, "{d}", .{v.getUint64()}),
-        .float32 => if (@as(u32, @bitCast(v.getFloat32())) == 0) "0" else std.fmt.allocPrint(a, "@as(f32, @bitCast(@as(u32, 0x{x:0>8})))", .{@as(u32, @bitCast(v.getFloat32()))}),
-        .float64 => if (@as(u64, @bitCast(v.getFloat64())) == 0) "0" else std.fmt.allocPrint(a, "@as(f64, @bitCast(@as(u64, 0x{x:0>16})))", .{@as(u64, @bitCast(v.getFloat64()))}),
+        // Floats are written as their bits, so NaN payloads and -0 survive.
+        .float32 => floatLiteral(a, f32, v.getFloat32()),
+        .float64 => floatLiteral(a, f64, v.getFloat64()),
         .bool => if (v.getBool()) "true" else "false",
         .@"enum" => std.fmt.allocPrint(a, "{d}", .{v.getEnum()}),
         else => unreachable,
     };
+}
+
+fn floatLiteral(a: Allocator, comptime F: type, value: F) Allocator.Error![]const u8 {
+    const U = @Int(.unsigned, @bitSizeOf(F));
+    const bits: U = @bitCast(value);
+    if (bits == 0) return "0";
+    const fmt = std.fmt.comptimePrint("@as({s}, @bitCast(@as({s}, 0x{{x:0>{d}}})))", .{
+        @typeName(F), @typeName(U), @bitSizeOf(F) / 4,
+    });
+    return std.fmt.allocPrint(a, fmt, .{bits});
 }
 
 /// The Zig type used as a list element or `capnp.List` argument.
@@ -275,7 +325,10 @@ fn elemType(g: *Generator, t: Type.Reader) Error![]const u8 {
         .bool => "bool",
         .text => "capnp.Text",
         .data => "capnp.Data",
-        .list => std.fmt.allocPrint(g.arena, "capnp.List({s})", .{try g.elemType(try t.getList().getElementType())}),
+        .list => {
+            const elem = try g.elemType(try t.getList().getElementType());
+            return std.fmt.allocPrint(g.arena, "capnp.List({s})", .{elem});
+        },
         .@"enum" => g.typePath(t.getEnum().getTypeId()),
         .@"struct" => g.typePath(t.getStruct().getTypeId()),
         else => "capnp.AnyPointer",
@@ -321,15 +374,39 @@ fn emitDefault(g: *Generator, f: Field.Reader) Error!void {
         else => return,
     };
     if (p.isNull()) return;
-    try g.line("const {s} = {s};", .{ try g.defaultName(f), try g.bytesLiteral(try g.encodePointer(p)) });
+    const bytes = try g.bytesLiteral(try g.encodePointer(p));
+    try g.line("const {s} = {s};", .{ try g.defaultName(f), bytes });
 }
 
-fn emitField(g: *Generator, side: Side, f: Field.Reader, disc_off: u32, self_path: []const u8) Error!void {
+/// A union member's discriminant: setting the member writes `value` at
+/// `byte_offset` in the data section.
+const Discriminant = struct { byte_offset: u32, value: u16 };
+
+/// No discriminant: the field is not in a union.
+const no_discriminant = 0xffff;
+
+fn emitSetDiscriminant(g: *Generator, disc: ?Discriminant) Error!void {
+    const d = disc orelse return;
+    try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ d.byte_offset, d.value });
+}
+
+fn emitField(
+    g: *Generator,
+    side: Side,
+    f: Field.Reader,
+    disc_off: u32,
+    self_path: []const u8,
+) Error!void {
     const name = try f.getName();
     const cap = try g.upperFirst(name);
     const Self = side.name();
     const sf = side.field();
-    const disc = f.getDiscriminantValue();
+    const disc: ?Discriminant = if (f.getDiscriminantValue() == no_discriminant) null else .{
+        .byte_offset = disc_off,
+        .value = f.getDiscriminantValue(),
+    };
+    // Only builders write, so only builders set the discriminant.
+    const set_disc = if (side == .builder) disc else null;
     try g.line("", .{});
 
     if (f.which() == .group) {
@@ -340,7 +417,7 @@ fn emitField(g: *Generator, side: Side, f: Field.Reader, disc_off: u32, self_pat
         if (side == .builder) {
             try g.line("", .{});
             try g.open("pub fn init{s}(self: @This()) {s}.Builder {{", .{ cap, path });
-            if (disc != 0xffff) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
+            try g.emitSetDiscriminant(set_disc);
             try g.emitClearGroup(try g.node(f.getGroup().getTypeId()));
             try g.line("return .{{ ._b = self._b }};", .{});
             try g.close("}}", .{});
@@ -352,18 +429,18 @@ fn emitField(g: *Generator, side: Side, f: Field.Reader, disc_off: u32, self_pat
     const t = try slot.getType();
     const v = try slot.getDefaultValue();
     const off = slot.getOffset();
-    const set_disc = disc != 0xffff and side == .builder;
 
     if (scalarOf(t.which())) |sc| {
         const d = try g.scalarDefault(t.which(), v);
+        const byte_offset = off * sc.bits / 8;
         try g.open("pub fn get{s}(self: @This()) {s} {{", .{ cap, sc.zig });
-        try g.line("return self.{s}.readData({s}, {d}, {s});", .{ sf, sc.zig, off * sc.bits / 8, d });
+        try g.line("return self.{s}.readData({s}, {d}, {s});", .{ sf, sc.zig, byte_offset, d });
         try g.close("}}", .{});
         if (side == .builder) {
             try g.line("", .{});
             try g.open("pub fn set{s}(self: @This(), _value: {s}) void {{", .{ cap, sc.zig });
-            if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
-            try g.line("self._b.writeData({s}, {d}, _value, {s});", .{ sc.zig, off * sc.bits / 8, d });
+            try g.emitSetDiscriminant(set_disc);
+            try g.line("self._b.writeData({s}, {d}, _value, {s});", .{ sc.zig, byte_offset, d });
             try g.close("}}", .{});
         }
         return;
@@ -371,9 +448,9 @@ fn emitField(g: *Generator, side: Side, f: Field.Reader, disc_off: u32, self_pat
 
     switch (t.which()) {
         .void => {
-            if (side == .builder and disc != 0xffff) {
+            if (set_disc != null) {
                 try g.open("pub fn set{s}(self: @This()) void {{", .{cap});
-                try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
+                try g.emitSetDiscriminant(set_disc);
                 try g.close("}}", .{});
             } else {
                 try g.line("pub fn get{s}(_: @This()) void {{}}", .{cap});
@@ -387,7 +464,7 @@ fn emitField(g: *Generator, side: Side, f: Field.Reader, disc_off: u32, self_pat
             if (side == .builder) {
                 try g.line("", .{});
                 try g.open("pub fn set{s}(self: @This(), _value: bool) void {{", .{cap});
-                if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
+                try g.emitSetDiscriminant(set_disc);
                 try g.line("self._b.writeBool({d}, _value, {s});", .{ off, d });
                 try g.close("}}", .{});
             }
@@ -396,64 +473,58 @@ fn emitField(g: *Generator, side: Side, f: Field.Reader, disc_off: u32, self_pat
             const path = try g.typePath(t.getEnum().getTypeId());
             const d = try g.scalarDefault(.@"enum", v);
             try g.open("pub fn get{s}(self: @This()) {s} {{", .{ cap, path });
-            try g.line("return @fromBackingInt(self.{s}.readData(u16, {d}, {s}));", .{ sf, off * 2, d });
+            try g.line(
+                "return @fromBackingInt(self.{s}.readData(u16, {d}, {s}));",
+                .{ sf, off * 2, d },
+            );
             try g.close("}}", .{});
             if (side == .builder) {
                 try g.line("", .{});
                 try g.open("pub fn set{s}(self: @This(), _value: {s}) void {{", .{ cap, path });
-                if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
-                try g.line("self._b.writeData(u16, {d}, @backingInt(_value), {s});", .{ off * 2, d });
+                try g.emitSetDiscriminant(set_disc);
+                try g.line(
+                    "self._b.writeData(u16, {d}, @backingInt(_value), {s});",
+                    .{ off * 2, d },
+                );
                 try g.close("}}", .{});
             }
         },
-        .text, .data => {
-            const is_text = t.which() == .text;
-            const lit = if (!slot.getHadExplicitDefault())
-                "\"\""
-            else if (is_text)
-                try std.fmt.allocPrint(g.arena, "\"{f}\"", .{std.zig.fmtString(try v.getText())})
-            else
-                try std.fmt.allocPrint(g.arena, "&{s}", .{try g.bytesLiteral(try v.getData())});
-            const kind = if (is_text) "Text" else "Data";
-            try g.emitHas(side, cap, off);
-            try g.open("pub fn get{s}(self: @This()) capnp.Error![]const u8 {{", .{cap});
-            try g.line("return self.{s}.getPointer({d}).get{s}({s});", .{ sf, off, kind, lit });
-            try g.close("}}", .{});
-            if (side == .builder) {
-                try g.line("", .{});
-                try g.open("pub fn set{s}(self: @This(), _value: []const u8) capnp.Error!void {{", .{cap});
-                if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
-                try g.line("return self._b.getPointer({d}).set{s}(_value);", .{ off, kind });
-                try g.close("}}", .{});
-                if (!is_text) {
-                    try g.line("", .{});
-                    try g.open("pub fn init{s}(self: @This(), _len: u32) capnp.Error![]u8 {{", .{cap});
-                    if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
-                    try g.line("return self._b.getPointer({d}).initData(_len);", .{off});
-                    try g.close("}}", .{});
-                }
-            }
-        },
+        .text, .data => try g.emitBytesField(side, slot, t, v, cap, set_disc),
         .@"struct" => {
             const path = try g.typePath(t.getStruct().getTypeId());
             const d = try g.pointerDefault(f, slot, v.getStruct(), self_path);
             try g.emitHas(side, cap, off);
             try g.open("pub fn get{s}(self: @This()) capnp.Error!{s}.{s} {{", .{ cap, path, Self });
-            if (side == .reader)
-                try g.line("return .{{ ._r = try self._r.getStruct({d}, {s}) }};", .{ off, d })
-            else
-                try g.line("return .{{ ._b = try self._b.getPointer({d}).getStruct({s}.data_words, {s}.ptr_count, {s}) }};", .{ off, path, path, d });
+            if (side == .reader) {
+                try g.line("return .{{ ._r = try self._r.getStruct({d}, {s}) }};", .{ off, d });
+            } else {
+                try g.line(
+                    "return .{{ ._b = try self._b.getPointer({d})" ++
+                        ".getStruct({s}.data_words, {s}.ptr_count, {s}) }};",
+                    .{ off, path, path, d },
+                );
+            }
             try g.close("}}", .{});
             if (side == .builder) {
                 try g.line("", .{});
-                try g.open("pub fn init{s}(self: @This()) capnp.Error!{s}.Builder {{", .{ cap, path });
-                if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
-                try g.line("return .{{ ._b = try self._b.getPointer({d}).initStruct({s}.data_words, {s}.ptr_count) }};", .{ off, path, path });
+                try g.open(
+                    "pub fn init{s}(self: @This()) capnp.Error!{s}.Builder {{",
+                    .{ cap, path },
+                );
+                try g.emitSetDiscriminant(set_disc);
+                try g.line(
+                    "return .{{ ._b = try self._b.getPointer({d})" ++
+                        ".initStruct({s}.data_words, {s}.ptr_count) }};",
+                    .{ off, path, path },
+                );
                 try g.close("}}", .{});
                 try g.line("", .{});
                 try g.line("/// Sets the field to a deep copy of `value`.", .{});
-                try g.open("pub fn set{s}(self: @This(), _value: {s}.Reader) capnp.Error!void {{", .{ cap, path });
-                if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
+                try g.open(
+                    "pub fn set{s}(self: @This(), _value: {s}.Reader) capnp.Error!void {{",
+                    .{ cap, path },
+                );
+                try g.emitSetDiscriminant(set_disc);
                 try g.line("return self._b.getPointer({d}).setStruct(_value._r);", .{off});
                 try g.close("}}", .{});
             }
@@ -463,35 +534,94 @@ fn emitField(g: *Generator, side: Side, f: Field.Reader, disc_off: u32, self_pat
             const d = try g.pointerDefault(f, slot, v.getList(), self_path);
             try g.emitHas(side, cap, off);
             if (side == .reader) {
-                try g.open("pub fn get{s}(self: @This()) capnp.Error!capnp.List({s}).Reader {{", .{ cap, elem });
-                try g.line("return capnp.readList({s}, self._r.getPointer({d}), {s});", .{ elem, off, d });
+                try g.open(
+                    "pub fn get{s}(self: @This()) capnp.Error!capnp.List({s}).Reader {{",
+                    .{ cap, elem },
+                );
+                try g.line(
+                    "return capnp.readList({s}, self._r.getPointer({d}), {s});",
+                    .{ elem, off, d },
+                );
                 try g.close("}}", .{});
                 return;
             }
-            try g.open("pub fn get{s}(self: @This()) capnp.Error!capnp.List({s}).Builder {{", .{ cap, elem });
-            try g.line("return capnp.getList({s}, self._b.getPointer({d}), {s});", .{ elem, off, d });
+            try g.open(
+                "pub fn get{s}(self: @This()) capnp.Error!capnp.List({s}).Builder {{",
+                .{ cap, elem },
+            );
+            try g.line(
+                "return capnp.getList({s}, self._b.getPointer({d}), {s});",
+                .{ elem, off, d },
+            );
             try g.close("}}", .{});
             try g.line("", .{});
-            try g.open("pub fn init{s}(self: @This(), _len: u32) capnp.Error!capnp.List({s}).Builder {{", .{ cap, elem });
-            if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
-            try g.line("return capnp.initList({s}, self._b.getPointer({d}), _len);", .{ elem, off });
+            try g.open(
+                "pub fn init{s}(self: @This(), _len: u32) capnp.Error!capnp.List({s}).Builder {{",
+                .{ cap, elem },
+            );
+            try g.emitSetDiscriminant(set_disc);
+            try g.line(
+                "return capnp.initList({s}, self._b.getPointer({d}), _len);",
+                .{ elem, off },
+            );
             try g.close("}}", .{});
             try g.line("", .{});
             try g.line("/// Sets the field to a deep copy of `value`.", .{});
-            try g.open("pub fn set{s}(self: @This(), _value: capnp.List({s}).Reader) capnp.Error!void {{", .{ cap, elem });
-            if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
+            try g.open(
+                "pub fn set{s}(self: @This(), _value: capnp.List({s}).Reader) capnp.Error!void {{",
+                .{ cap, elem },
+            );
+            try g.emitSetDiscriminant(set_disc);
             try g.line("return self._b.getPointer({d}).setList(_value.raw);", .{off});
             try g.close("}}", .{});
         },
         else => {
             // AnyPointer, interfaces, and generic parameters.
+            const pointer_type = if (side == .reader) "PointerReader" else "PointerBuilder";
             try g.emitHas(side, cap, off);
-            try g.open("pub fn get{s}(self: @This()) capnp.{s} {{", .{ cap, if (side == .reader) "PointerReader" else "PointerBuilder" });
-            if (set_disc) try g.line("self._b.writeData(u16, {d}, {d}, 0);", .{ disc_off, disc });
+            try g.open("pub fn get{s}(self: @This()) capnp.{s} {{", .{ cap, pointer_type });
+            try g.emitSetDiscriminant(set_disc);
             try g.line("return self.{s}.getPointer({d});", .{ sf, off });
             try g.close("}}", .{});
         },
     }
+}
+
+fn emitBytesField(
+    g: *Generator,
+    side: Side,
+    slot: Field.Slot.Reader,
+    t: Type.Reader,
+    v: Value.Reader,
+    cap: []const u8,
+    set_disc: ?Discriminant,
+) Error!void {
+    const is_text = t.which() == .text;
+    assert(is_text or t.which() == .data);
+    const off = slot.getOffset();
+    const lit = if (!slot.getHadExplicitDefault())
+        "\"\""
+    else if (is_text)
+        try std.fmt.allocPrint(g.arena, "\"{f}\"", .{std.zig.fmtString(try v.getText())})
+    else
+        try std.fmt.allocPrint(g.arena, "&{s}", .{try g.bytesLiteral(try v.getData())});
+    const kind = if (is_text) "Text" else "Data";
+    try g.emitHas(side, cap, off);
+    try g.open("pub fn get{s}(self: @This()) capnp.Error![]const u8 {{", .{cap});
+    try g.line("return self.{s}.getPointer({d}).get{s}({s});", .{ side.field(), off, kind, lit });
+    try g.close("}}", .{});
+    if (side == .reader) return;
+    try g.line("", .{});
+    try g.open("pub fn set{s}(self: @This(), _value: []const u8) capnp.Error!void {{", .{cap});
+    try g.emitSetDiscriminant(set_disc);
+    try g.line("return self._b.getPointer({d}).set{s}(_value);", .{ off, kind });
+    try g.close("}}", .{});
+    if (is_text) return;
+    try g.line("", .{});
+    try g.open("pub fn init{s}(self: @This(), _len: u32) capnp.Error![]u8 {{", .{cap});
+    try g.emitSetDiscriminant(set_disc);
+    try g.line("return self._b.getPointer({d}).initData(_len);", .{off});
+    try g.close("}}", .{});
 }
 
 fn emitHas(g: *Generator, side: Side, cap: []const u8, off: u32) Error!void {
@@ -504,7 +634,13 @@ fn emitHas(g: *Generator, side: Side, cap: []const u8, off: u32) Error!void {
     try g.line("", .{});
 }
 
-fn pointerDefault(g: *Generator, f: Field.Reader, slot: Field.Slot.Reader, p: capnp.PointerReader, self_path: []const u8) Error![]const u8 {
+fn pointerDefault(
+    g: *Generator,
+    f: Field.Reader,
+    slot: Field.Slot.Reader,
+    p: capnp.PointerReader,
+    self_path: []const u8,
+) Error![]const u8 {
     if (!slot.getHadExplicitDefault() or p.isNull()) return "null";
     return std.fmt.allocPrint(g.arena, "&{s}.{s}", .{ self_path, try g.defaultName(f) });
 }
@@ -537,28 +673,47 @@ fn emitConst(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
     const t = try c.getType();
     const v = try c.getValue();
     if (scalarOf(t.which())) |sc| {
-        return g.line("pub const {f}: {s} = {s};", .{ zid(name), sc.zig, try g.scalarDefault(t.which(), v) });
+        const value = try g.scalarDefault(t.which(), v);
+        return g.line("pub const {f}: {s} = {s};", .{ zid(name), sc.zig, value });
     }
     switch (t.which()) {
         .void => try g.line("pub const {f}: void = {{}};", .{zid(name)}),
-        .bool => try g.line("pub const {f}: bool = {s};", .{ zid(name), try g.scalarDefault(.bool, v) }),
-        .@"enum" => try g.line("pub const {f}: {s} = @fromBackingInt({d});", .{ zid(name), try g.typePath(t.getEnum().getTypeId()), v.getEnum() }),
-        .text => try g.line("pub const {f}: []const u8 = \"{f}\";", .{ zid(name), std.zig.fmtString(try v.getText()) }),
-        .data => try g.line("pub const {f}: []const u8 = &{s};", .{ zid(name), try g.bytesLiteral(try v.getData()) }),
+        .bool => {
+            const value = try g.scalarDefault(.bool, v);
+            try g.line("pub const {f}: bool = {s};", .{ zid(name), value });
+        },
+        .@"enum" => {
+            const path = try g.typePath(t.getEnum().getTypeId());
+            const value = v.getEnum();
+            try g.line("pub const {f}: {s} = @fromBackingInt({d});", .{ zid(name), path, value });
+        },
+        .text => {
+            const text = std.zig.fmtString(try v.getText());
+            try g.line("pub const {f}: []const u8 = \"{f}\";", .{ zid(name), text });
+        },
+        .data => {
+            const bytes = try g.bytesLiteral(try v.getData());
+            try g.line("pub const {f}: []const u8 = &{s};", .{ zid(name), bytes });
+        },
         .@"struct" => {
             const path = try g.typePath(t.getStruct().getTypeId());
-            try g.line("const const_{s} = {s};", .{ name, try g.bytesLiteral(try g.encodePointer(v.getStruct())) });
+            const bytes = try g.bytesLiteral(try g.encodePointer(v.getStruct()));
+            try g.line("const const_{s} = {s};", .{ name, bytes });
             try g.open("pub fn {f}() {s}.Reader {{", .{ zid(name), path });
             try g.line("return capnp.readConstStruct({s}, &const_{s});", .{ path, name });
             try g.close("}}", .{});
         },
         .list => {
             const elem = try g.elemType(try t.getList().getElementType());
-            try g.line("const const_{s} = {s};", .{ name, try g.bytesLiteral(try g.encodePointer(v.getList())) });
+            const bytes = try g.bytesLiteral(try g.encodePointer(v.getList()));
+            try g.line("const const_{s} = {s};", .{ name, bytes });
             try g.open("pub fn {f}() capnp.List({s}).Reader {{", .{ zid(name), elem });
             try g.line("return capnp.readConstList({s}, &const_{s});", .{ elem, name });
             try g.close("}}", .{});
         },
-        else => try g.line("// const {s}: AnyPointer and interface constants are not supported.", .{name}),
+        else => try g.line(
+            "// const {s}: AnyPointer and interface constants are not supported.",
+            .{name},
+        ),
     }
 }
