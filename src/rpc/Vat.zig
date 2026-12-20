@@ -2165,8 +2165,9 @@ fn unexport_descriptors(vat: *Vat, session: u16, list: anytype, count: u32) void
     }
 }
 
-/// Whether client `from` is `to` or forwards to it, through embargoes too:
-/// an embargo holds calls but still forwards them once it lifts.
+/// Whether client `from` is `to` or forwards to it, through embargoes and
+/// done pipelines too: an embargo holds calls but forwards them once it
+/// lifts. Changes nothing, so it can guard the forwards it walks.
 fn forwards_to(vat: *Vat, from: u32, to: u32) bool {
     var at = from;
     var hops: u32 = 0;
@@ -2175,8 +2176,13 @@ fn forwards_to(vat: *Vat, from: u32, to: u32) bool {
         switch (vat.clients[at].kind) {
             .forward => |next| at = next,
             .pipeline => |pl| {
-                if (vat.promises[pl.promise].state != .done) return false;
-                vat.resolve_pipeline(at);
+                const p = &vat.promises[pl.promise];
+                if (p.state != .done or p.failed) return false;
+                const c = vat.follow_ops(pl.promise, pl.ops) catch return false;
+                // The result slot keeps its own reference.
+                vat.client_unref(c);
+                if (c.is_null()) return false;
+                at = c.index;
             },
             else => return false,
         }
@@ -2304,6 +2310,12 @@ fn resolve_pipeline(vat: *Vat, index: u32) void {
     };
     if (c.is_null()) {
         e.kind = .{ .broken = .init(.failed, "pipelined capability is null") };
+        return vat.promise_unref(pl.promise);
+    }
+    // A peer can answer with a capability that leads back to this pipeline.
+    if (vat.forwards_to(c.index, index)) {
+        vat.client_unref(c);
+        e.kind = .{ .broken = .init(.failed, "pipelined capability resolves to itself") };
         return vat.promise_unref(pl.promise);
     }
     e.kind = .{ .forward = c.index };

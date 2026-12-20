@@ -858,15 +858,17 @@ const Raw = struct {
         if (to) |d| switch (d) {
             .sender_hosted => |e| (try r.init_cap()).set_sender_hosted(e),
             .receiver_hosted => |e| (try r.init_cap()).set_receiver_hosted(e),
+            .receiver_answer => |q| {
+                (try (try r.init_cap()).init_receiver_answer()).set_question_id(q);
+            },
         } else {
             try (try r.init_exception()).set_reason("broken");
         }
         try raw.send_message(io, &msg);
     }
 
-    /// Answers question `question` with one capability: export `id` of
-    /// this peer.
-    fn send_return_cap(raw: *Raw, io: Io, minter: *Minter, question: u32, id: u32) !void {
+    /// Answers question `question` with the one capability `cap`.
+    fn send_return_cap(raw: *Raw, io: Io, minter: *Minter, question: u32, cap: Descriptor) !void {
         var msg: capnp.MessageBuilder = .init(testing.allocator);
         defer msg.deinit();
         var buffer: [1]rpc.Client = undefined;
@@ -877,7 +879,12 @@ const Raw = struct {
         ret.set_answer_id(question);
         const results = try ret.init_results();
         try results.get_content().set_capability(minter.client);
-        (try results.init_cap_table(1)).get(0).set_sender_hosted(id);
+        const d = (try results.init_cap_table(1)).get(0);
+        switch (cap) {
+            .sender_hosted => |id| d.set_sender_hosted(id),
+            .receiver_hosted => |id| d.set_receiver_hosted(id),
+            .receiver_answer => |q| (try d.init_receiver_answer()).set_question_id(q),
+        }
         try raw.send_message(io, &msg);
     }
 
@@ -938,7 +945,9 @@ const CallSpec = struct {
     promised: ?u32 = null,
 };
 
-const Descriptor = union(enum) { sender_hosted: u32, receiver_hosted: u32 };
+/// A capability in a hand-built message. `receiver_answer` names the
+/// results of one of the vat's answers, with no transform.
+const Descriptor = union(enum) { sender_hosted: u32, receiver_hosted: u32, receiver_answer: u32 };
 
 /// A vat no actor runs, for minting a client to put in a hand-built
 /// message: only its cap table's descriptors reach the peer.
@@ -1300,7 +1309,7 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
     // The vat bootstraps the hand-driven peer, which hosts export 0.
     const client: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
     defer client.raw.release(io);
-    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), 0);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
 
     var promise = try (try client.foo(io)).send(io);
     defer promise.deinit(io);
@@ -1437,6 +1446,40 @@ fn test_finish_cancels_a_forwarded_call(driver: Driver) !void {
     // Before the fix neither went out until the forwarded call returned.
     try testing.expect(finished);
     try testing.expect(canceled);
+}
+
+/// A peer must not make a pipeline forward to itself: the call the vat
+/// forwarded back returns the pipeline on that same call's answer.
+fn test_pipeline_resolved_to_itself(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(1);
+    echoed.deinit();
+    try r.raw.send_call(io, &r.minter, .{
+        .question = 2,
+        .target = 0,
+        .promised = 1,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+    });
+    const forwarded = try r.raw.next_call();
+    // Before the fix, returning answer 2's own pipeline crashed the vat.
+    try r.raw.send_return_cap(io, &r.minter, forwarded, .{ .receiver_answer = 2 });
+    var ret = try r.raw.next_return(2);
+    ret.deinit();
+    // The connection still works.
+    try r.raw.send_bootstrap(io, 9);
+    var probe = try r.raw.next_return(9);
+    probe.deinit();
 }
 
 /// A `Resolve` must not close a cycle through an embargoed promise: A,
@@ -1612,6 +1655,10 @@ test "re-exported promise resolves with its import" {
 
 test "Finish cancels a forwarded call" {
     for (drivers) |driver| try test_finish_cancels_a_forwarded_call(driver);
+}
+
+test "pipeline resolved to itself" {
+    for (drivers) |driver| try test_pipeline_resolved_to_itself(driver);
 }
 
 test "Resolve cycle through an embargo" {
