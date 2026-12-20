@@ -13,6 +13,9 @@ const gpa = testing.allocator;
 const binary = @embedFile("conformance/testdata/binary");
 const segmented = @embedFile("conformance/testdata/segmented");
 const flat = @embedFile("conformance/testdata/flat");
+const packed_bytes = @embedFile("conformance/testdata/packed");
+const segmented_packed = @embedFile("conformance/testdata/segmented-packed");
+const packedflat = @embedFile("conformance/testdata/packedflat");
 
 fn fill(list: anytype, values: anytype) void {
     for (values, 0..) |v, i| list.set(@intCast(i), v);
@@ -234,6 +237,60 @@ test "a deep copy of the reference message is byte for byte the same" {
     const bytes = try frame(&mb);
     defer gpa.free(bytes);
     try testing.expectEqualSlices(u8, binary, bytes);
+}
+
+test "reads the packed reference messages: packed, segmented-packed, and packedflat" {
+    for ([_][]const u8{ packed_bytes, segmented_packed }) |bytes| {
+        // One byte at a time, so runs straddle reads.
+        var buf: [1]u8 = undefined;
+        var r: testing.Reader = .init(&buf, &.{.{ .buffer = bytes }});
+        r.artificial_limit = .limited(1);
+        var msg = try capnp.readPackedMessage(gpa, &r.interface, .{});
+        defer msg.deinit();
+        try checkTestMessage(try msg.getRoot(t.TestAllTypes));
+    }
+    const words = try gpa.alignedAlloc(u8, .@"8", flat.len);
+    defer gpa.free(words);
+    var r: std.Io.Reader = .fixed(packedflat);
+    try capnp.unpack(&r, words);
+    try testing.expectEqualSlices(u8, flat, words);
+}
+
+test "writes the packed reference message byte for byte" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    try initTestMessage(try mb.initRoot(t.TestAllTypes));
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try capnp.writePackedMessage(&out.writer, &mb);
+    try testing.expectEqualSlices(u8, packed_bytes, out.written());
+    var flat_out: std.Io.Writer.Allocating = .init(gpa);
+    defer flat_out.deinit();
+    try capnp.pack(&flat_out.writer, mb.segment(0));
+    try testing.expectEqualSlices(u8, packedflat, flat_out.written());
+}
+
+test "packed: hostile runs stop at the message's end" {
+    // A table for one one-word segment, then a zero word that claims 255
+    // more zero words.
+    const bytes = [_]u8{ 0x10, 0x01, 0x00, 0xff };
+    var r: std.Io.Reader = .fixed(&bytes);
+    try testing.expectError(error.InvalidPackedInput, capnp.readPackedMessage(gpa, &r, .{}));
+}
+
+test "packed: random corruption never crashes" {
+    const copy = try gpa.dupe(u8, packed_bytes);
+    defer gpa.free(copy);
+    var prng = std.Random.DefaultPrng.init(0x9ac);
+    const rand = prng.random();
+    for (0..20_000) |_| {
+        @memcpy(copy, packed_bytes);
+        for (0..rand.intRangeAtMost(usize, 1, 4)) |_| copy[rand.uintLessThan(usize, copy.len)] = rand.int(u8);
+        var r: std.Io.Reader = .fixed(copy);
+        var msg = capnp.readPackedMessage(gpa, &r, .{ .traversal_limit_words = 1 << 16 }) catch continue;
+        defer msg.deinit();
+        checkTestMessage(msg.getRoot(t.TestAllTypes) catch continue) catch {};
+    }
 }
 
 test "TestDefaults: schema defaults equal the reference message" {
