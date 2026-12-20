@@ -40,6 +40,20 @@ pub const Error = layout.Error || Io.Cancelable || error{
     Closed,
 };
 
+/// Turns off Nagle's algorithm on a TCP stream, so a small frame is sent at
+/// once instead of waiting for the peer to acknowledge the last one. Does
+/// nothing on other sockets, such as Unix sockets, which refuse the option.
+pub fn no_delay(stream: Io.net.Stream) void {
+    if (@import("builtin").os.tag == .windows) return;
+    const on: c_int = 1;
+    std.posix.setsockopt(
+        stream.socket.handle,
+        std.posix.IPPROTO.TCP,
+        std.posix.TCP.NODELAY,
+        std.mem.asBytes(&on),
+    ) catch {};
+}
+
 /// A reference to a capability. Each copy that is kept must be balanced:
 /// `dup` adds a reference and `release` drops one. Clients read from a
 /// message belong to that message and stay valid while it does.

@@ -41,6 +41,7 @@ pub fn shutdown(vat: *Vat, io: Io) void {
 /// `group`. Returns the session, for `Vat.bootstrap`. The stream is closed
 /// when the connection ends.
 pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Error!u16 {
+    rpc.no_delay(stream);
     const session = try vat.session_take(io);
     try vat.post(io, .{ .open = session });
     group.concurrent(io, connection, .{ vat, io, session, stream }) catch {

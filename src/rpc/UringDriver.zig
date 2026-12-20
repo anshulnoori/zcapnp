@@ -126,6 +126,7 @@ fn wake(ctx: *anyopaque) void {
 /// `Vat.bootstrap`.
 pub fn attach(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16 {
     const vat = driver.vat;
+    rpc.no_delay(stream);
     const session = try vat.session_take(io);
     const c = &driver.connections[session];
     // The session was free, so the loop does not look at this entry until
