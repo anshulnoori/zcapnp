@@ -28,7 +28,8 @@ pub fn main(init: std.process.Init) !void {
     for (0..files.len()) |i| {
         const f = files.get(@intCast(i));
         const source = try gen.generateFile(f.getId(), try f.getFilename());
-        const name = try std.fmt.allocPrint(arena, "{s}.zig", .{std.mem.trimStart(u8, try f.getFilename(), "/")});
+        const path = std.mem.trimStart(u8, try f.getFilename(), "/");
+        const name = try std.fmt.allocPrint(arena, "{s}.zig", .{path});
         if (std.fs.path.dirname(name)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = source });
     }

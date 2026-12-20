@@ -4,9 +4,10 @@
 //! its segment, every followed pointer is charged against the message's
 //! traversal limit, and every struct or list pointer followed uses one level
 //! of the nesting limit. Builders write into segments they allocated
-//! themselves, so they trust their own pointers.
+//! themselves, so they trust their own pointers and assert instead.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{
@@ -56,48 +57,172 @@ pub fn dataBitsPerElement(es: ElementSize) u32 {
     };
 }
 
-pub fn pointersPerElement(es: ElementSize) u32 {
+pub fn pointersPerElement(es: ElementSize) u16 {
     return if (es == .pointer) 1 else 0;
 }
 
+// ---------------------------------------------------------------------------
+// Wire encoding
+
 /// Largest segment, in words. Near pointers carry a signed 30-bit offset and
 /// far pointers a 29-bit one, so no segment may be larger.
-pub const max_segment_words: u32 = (1 << 29) - 1;
+pub const max_segment_words: u32 = std.math.maxInt(u29);
 /// Largest element count of a list.
-pub const max_list_elements: u32 = (1 << 29) - 1;
+pub const max_list_elements: u32 = std.math.maxInt(u29);
 
-inline fn wordAt(seg: []const u8, i: usize) u64 {
-    return std.mem.readInt(u64, seg[i * 8 ..][0..8], .little);
-}
+const word_bytes = 8;
+const word_bits = 64;
 
-inline fn setWord(seg: []u8, i: usize, v: u64) void {
-    std.mem.writeInt(u64, seg[i * 8 ..][0..8], v, .little);
-}
+/// What a pointer points at, from its low two bits.
+const PointerKind = enum(u2) { @"struct" = 0, list = 1, far = 2, other = 3 };
 
-inline fn segWords(seg: []const u8) u64 {
-    return seg.len / 8;
-}
+const StructPointer = packed struct(u64) {
+    kind: PointerKind = .@"struct",
+    /// Words from the end of the pointer to the struct.
+    offset_words: i30,
+    data_words: u16,
+    ptr_count: u16,
+};
 
-inline fn pointerOffset(w: u64) i64 {
-    const lo: u32 = @truncate(w);
-    return @as(i32, @bitCast(lo)) >> 2;
-}
+const ListPointer = packed struct(u64) {
+    kind: PointerKind = .list,
+    /// Words from the end of the pointer to the first element.
+    offset_words: i30,
+    element_size: ElementSize,
+    /// The element count, or for `.inline_composite` the words after the tag.
+    count: u29,
+};
 
-inline fn kindOf(w: u64) u2 {
-    return @truncate(w);
-}
+const FarPointer = packed struct(u64) {
+    kind: PointerKind = .far,
+    /// Whether the landing pad is two words: a far pointer to the content,
+    /// then the content's tag.
+    double: bool,
+    pad_offset_words: u29,
+    segment_id: u32,
+};
 
-inline fn structDataWords(tag: u64) u16 {
-    return @truncate(tag >> 32);
-}
+/// The word before the elements of an `.inline_composite` list.
+const CompositeTag = packed struct(u64) {
+    kind: PointerKind = .@"struct",
+    element_count: u30,
+    data_words: u16,
+    ptr_count: u16,
+};
 
-inline fn structPtrCount(tag: u64) u16 {
-    return @truncate(tag >> 48);
+comptime {
+    // Struct and list pointers share the offset field, so code that only
+    // moves an object may treat either as a `StructPointer`.
+    const offset_bit = @bitOffsetOf(StructPointer, "offset_words");
+    assert(offset_bit == @bitOffsetOf(ListPointer, "offset_words"));
+    assert(@bitOffsetOf(StructPointer, "data_words") == @bitOffsetOf(CompositeTag, "data_words"));
+    assert(max_segment_words <= std.math.maxInt(i30));
+    assert(max_list_elements <= std.math.maxInt(@FieldType(CompositeTag, "element_count")));
+    for (std.enums.values(ElementSize)) |es| {
+        assert(dataBitsPerElement(es) <= word_bits);
+        assert(dataBitsPerElement(es) == 0 or pointersPerElement(es) == 0);
+    }
 }
 
 /// The encoding of a pointer to a struct with no data and no pointers. Its
 /// offset is -1 so that it is never all zeros, which would mean null.
-const zero_sized_struct: u64 = 0xffff_fffc;
+const zero_sized_struct: u64 = @bitCast(StructPointer{
+    .offset_words = -1,
+    .data_words = 0,
+    .ptr_count = 0,
+});
+
+inline fn kindOf(w: u64) PointerKind {
+    return @as(StructPointer, @bitCast(w)).kind;
+}
+
+inline fn offsetOf(w: u64) i30 {
+    return @as(StructPointer, @bitCast(w)).offset_words;
+}
+
+/// `tag`, a struct or list pointer, with its offset replaced.
+inline fn withOffset(tag: u64, offset_words: i30) u64 {
+    assert(kindOf(tag) == .@"struct" or kindOf(tag) == .list);
+    var p: StructPointer = @bitCast(tag);
+    p.offset_words = offset_words;
+    return @bitCast(p);
+}
+
+inline fn farPointer(segment_id: u32, pad_offset_words: u32, double: bool) u64 {
+    return @bitCast(FarPointer{
+        .double = double,
+        .pad_offset_words = @intCast(pad_offset_words),
+        .segment_id = segment_id,
+    });
+}
+
+inline fn wordAt(seg: []const u8, index_words: u64) u64 {
+    return std.mem.readInt(u64, seg[@intCast(index_words * word_bytes)..][0..word_bytes], .little);
+}
+
+inline fn setWord(seg: []u8, index_words: u64, v: u64) void {
+    std.mem.writeInt(u64, seg[@intCast(index_words * word_bytes)..][0..word_bytes], v, .little);
+}
+
+/// The bytes of `size_words` words starting at word `start_words`.
+inline fn wordSlice(seg: anytype, start_words: u64, size_words: u64) @TypeOf(seg) {
+    return seg[@intCast(start_words * word_bytes)..][0..@intCast(size_words * word_bytes)];
+}
+
+inline fn segWords(seg: []const u8) u64 {
+    return @divExact(seg.len, word_bytes);
+}
+
+inline fn wordsForBits(bits: u64) u64 {
+    return std.math.divCeil(u64, bits, word_bits) catch unreachable;
+}
+
+/// How a list's elements are laid out, decoded from its pointer and, for
+/// lists of structs, its tag.
+const ListShape = struct {
+    elem: ElementSize,
+    len: u32,
+    step_bits: u32,
+    data_bits: u32,
+    ptr_count: u16,
+
+    fn primitive(es: ElementSize, len: u32) ListShape {
+        assert(es != .inline_composite);
+        const data_bits = dataBitsPerElement(es);
+        const ptr_count = pointersPerElement(es);
+        return .{
+            .elem = es,
+            .len = len,
+            .step_bits = data_bits + @as(u32, ptr_count) * word_bits,
+            .data_bits = data_bits,
+            .ptr_count = ptr_count,
+        };
+    }
+
+    fn composite(tag: CompositeTag) ListShape {
+        assert(tag.kind == .@"struct");
+        return .{
+            .elem = .inline_composite,
+            .len = tag.element_count,
+            .step_bits = (@as(u32, tag.data_words) + tag.ptr_count) * word_bits,
+            .data_bits = @as(u32, tag.data_words) * word_bits,
+            .ptr_count = tag.ptr_count,
+        };
+    }
+
+    /// Words the elements take, not counting a tag.
+    fn elementWords(self: ListShape) u64 {
+        return wordsForBits(@as(u64, self.len) * self.step_bits);
+    }
+
+    /// Whether elements of this shape can be read as elements of size `es`.
+    fn readableAs(self: ListShape, es: ElementSize) bool {
+        if (es == self.elem or es == .inline_composite) return self.elem != .bit or es == .bit;
+        if (es == .bit or self.elem == .bit) return false;
+        return self.data_bits >= dataBitsPerElement(es) and
+            self.ptr_count >= pointersPerElement(es);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Reading
@@ -107,7 +232,8 @@ pub const ReaderOptions = struct {
     /// counts again, which stops messages that point many times at one large
     /// object. The default, 64 MiB, matches the C++ implementation.
     traversal_limit_words: u64 = 8 * 1024 * 1024,
-    /// How deeply struct and list pointers may nest.
+    /// How deeply struct and list pointers may nest. This also bounds the
+    /// recursion of every function that walks a message being read.
     nesting_limit: u32 = 64,
 };
 
@@ -115,29 +241,37 @@ pub const ReaderOptions = struct {
 /// keep a pointer to it, so it must not move while they are in use.
 pub const MessageReader = struct {
     segments: []const []const u8,
-    traversal_remaining: u64,
+    traversal_remaining_words: u64,
     nesting_limit: u32,
 
     pub fn init(segments: []const []const u8, options: ReaderOptions) Error!MessageReader {
-        for (segments) |s| if (s.len % 8 != 0) return error.InvalidSegment;
+        for (segments) |s| if (s.len % word_bytes != 0) return error.InvalidSegment;
         return .{
             .segments = segments,
-            .traversal_remaining = options.traversal_limit_words,
+            .traversal_remaining_words = options.traversal_limit_words,
             .nesting_limit = options.nesting_limit,
         };
     }
 
     /// The root pointer. A message with no root word reads as an empty root.
     pub fn root(self: *MessageReader) PointerReader {
-        if (self.segments.len == 0 or self.segments[0].len < 8) return .{};
-        return .{ .msg = self, .seg = self.segments[0], .word = 0, .nesting = self.nesting_limit };
+        if (self.segments.len == 0 or self.segments[0].len < word_bytes) return .{};
+        return .{
+            .msg = self,
+            .seg = self.segments[0],
+            .word = 0,
+            .nesting = self.nesting_limit,
+        };
     }
 
     /// Whether the message is in canonical form: one segment holding exactly
     /// what `canonicalize` makes of its root. Malformed messages are not.
     pub fn isCanonical(self: *MessageReader, allocator: Allocator) Allocator.Error!bool {
         if (self.segments.len != 1) return false;
-        const c = canonicalize(allocator, self.root()) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
+        const c = canonicalize(allocator, self.root()) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
         defer allocator.free(c);
         return std.mem.eql(u8, c, self.segments[0]);
     }
@@ -147,14 +281,14 @@ pub const MessageReader = struct {
         return .{ ._r = try self.root().getStruct(null) };
     }
 
-    fn segment(self: *MessageReader, id: u64) Error![]const u8 {
+    fn segment(self: *MessageReader, id: u32) Error![]const u8 {
         if (id >= self.segments.len) return error.InvalidPointer;
-        return self.segments[@intCast(id)];
+        return self.segments[id];
     }
 
     fn charge(self: *MessageReader, words: u64) Error!void {
-        if (words > self.traversal_remaining) return error.TraversalLimitExceeded;
-        self.traversal_remaining -= words;
+        if (words > self.traversal_remaining_words) return error.TraversalLimitExceeded;
+        self.traversal_remaining_words -= words;
     }
 };
 
@@ -163,11 +297,12 @@ const Target = struct {
     /// The pointer word that describes the object, with its offset ignored.
     tag: u64,
     /// Word index of the object's content in `seg`.
-    start: u64,
+    start_words: u64,
 };
 
+/// The word a near pointer at word `at` points to, checked against `seg`.
 fn targetIndex(seg: []const u8, at: u64, w: u64) Error!u64 {
-    const t: i64 = @as(i64, @intCast(at)) + 1 + pointerOffset(w);
+    const t: i64 = @as(i64, @intCast(at)) + 1 + offsetOf(w);
     if (t < 0 or t > segWords(seg)) return error.PointerOutOfBounds;
     return @intCast(t);
 }
@@ -184,34 +319,47 @@ pub const PointerReader = struct {
         return self.seg.len == 0 or wordAt(self.seg, self.word) == 0;
     }
 
+    /// `self`, or when it is null, the pointer encoded in `default`.
+    fn orDefault(self: PointerReader, default: ?[]const u8) PointerReader {
+        if (!self.isNull()) return self;
+        return .{ .seg = default orelse &.{} };
+    }
+
     fn resolve(self: PointerReader) Error!?Target {
         if (self.seg.len == 0) return null;
+        assert(self.word < segWords(self.seg));
         const w = wordAt(self.seg, self.word);
         if (w == 0) return null;
         switch (kindOf(w)) {
-            0, 1 => return .{ .seg = self.seg, .tag = w, .start = try targetIndex(self.seg, self.word, w) },
-            2 => {
-                const msg = self.msg orelse return error.InvalidPointer;
-                const pad_seg = try msg.segment(w >> 32);
-                const pad_off: u64 = (w >> 3) & 0x1fff_ffff;
-                if (w & 4 == 0) {
-                    if (pad_off + 1 > segWords(pad_seg)) return error.PointerOutOfBounds;
-                    const pad = wordAt(pad_seg, pad_off);
-                    if (kindOf(pad) > 1) return error.InvalidPointer;
-                    return .{ .seg = pad_seg, .tag = pad, .start = try targetIndex(pad_seg, pad_off, pad) };
-                }
-                if (pad_off + 2 > segWords(pad_seg)) return error.PointerOutOfBounds;
-                const far = wordAt(pad_seg, pad_off);
-                const tag = wordAt(pad_seg, pad_off + 1);
-                if (kindOf(far) != 2 or far & 4 != 0) return error.InvalidPointer;
-                if (kindOf(tag) > 1) return error.InvalidPointer;
-                const content_seg = try msg.segment(far >> 32);
-                const start = (far >> 3) & 0x1fff_ffff;
-                if (start > segWords(content_seg)) return error.PointerOutOfBounds;
-                return .{ .seg = content_seg, .tag = tag, .start = start };
+            .@"struct", .list => return .{
+                .seg = self.seg,
+                .tag = w,
+                .start_words = try targetIndex(self.seg, self.word, w),
             },
-            3 => return error.UnsupportedCapability,
+            .far => {},
+            .other => return error.UnsupportedCapability,
         }
+        const far: FarPointer = @bitCast(w);
+        const msg = self.msg orelse return error.InvalidPointer;
+        const pad_seg = try msg.segment(far.segment_id);
+        const pad_words: u64 = if (far.double) 2 else 1;
+        if (far.pad_offset_words + pad_words > segWords(pad_seg)) return error.PointerOutOfBounds;
+        const pad = wordAt(pad_seg, far.pad_offset_words);
+        if (!far.double) {
+            if (kindOf(pad) != .@"struct" and kindOf(pad) != .list) return error.InvalidPointer;
+            return .{
+                .seg = pad_seg,
+                .tag = pad,
+                .start_words = try targetIndex(pad_seg, far.pad_offset_words, pad),
+            };
+        }
+        const content: FarPointer = @bitCast(pad);
+        if (content.kind != .far or content.double) return error.InvalidPointer;
+        const tag = wordAt(pad_seg, far.pad_offset_words + 1);
+        if (kindOf(tag) != .@"struct" and kindOf(tag) != .list) return error.InvalidPointer;
+        const content_seg = try msg.segment(content.segment_id);
+        if (content.pad_offset_words > segWords(content_seg)) return error.PointerOutOfBounds;
+        return .{ .seg = content_seg, .tag = tag, .start_words = content.pad_offset_words };
     }
 
     fn charge(self: PointerReader, words: u64) Error!void {
@@ -221,106 +369,82 @@ pub const PointerReader = struct {
     /// Reads a struct. A null pointer reads as `default`, an encoded
     /// single-segment message, or as an empty struct when there is none.
     pub fn getStruct(self: PointerReader, default: ?[]const u8) Error!StructReader {
-        const t = (try self.resolve()) orelse {
-            if (default) |d| return (PointerReader{ .seg = d }).getStruct(null);
-            return .{};
-        };
-        if (self.nesting == 0) return error.NestingLimitExceeded;
-        if (kindOf(t.tag) != 0) return error.UnexpectedPointerType;
-        const dw = structDataWords(t.tag);
-        const pc = structPtrCount(t.tag);
-        if (t.start + dw + pc > segWords(t.seg)) return error.PointerOutOfBounds;
-        try self.charge(@as(u64, dw) + pc);
-        const start: usize = @intCast(t.start);
+        const p = self.orDefault(default);
+        const t = (try p.resolve()) orelse return .{};
+        if (p.nesting == 0) return error.NestingLimitExceeded;
+        if (kindOf(t.tag) != .@"struct") return error.UnexpectedPointerType;
+        const sp: StructPointer = @bitCast(t.tag);
+        const size_words = @as(u64, sp.data_words) + sp.ptr_count;
+        if (t.start_words + size_words > segWords(t.seg)) return error.PointerOutOfBounds;
+        try p.charge(size_words);
         return .{
-            .msg = self.msg,
+            .msg = p.msg,
             .seg = t.seg,
-            .data = t.seg[start * 8 ..][0 .. @as(usize, dw) * 8],
-            .ptr_word = @intCast(start + dw),
-            .ptr_count = pc,
-            .nesting = self.nesting - 1,
+            .data = wordSlice(t.seg, t.start_words, sp.data_words),
+            .ptr_word = @intCast(t.start_words + sp.data_words),
+            .ptr_count = sp.ptr_count,
+            .nesting = p.nesting - 1,
         };
     }
 
     /// Reads a list. With `expected` set, fails unless the elements can be
     /// read as that size; `.inline_composite` means a list of structs. A null
     /// pointer reads as `default` or as an empty list.
-    pub fn getList(self: PointerReader, expected: ?ElementSize, default: ?[]const u8) Error!ListReader {
-        const t = (try self.resolve()) orelse {
-            if (default) |d| return (PointerReader{ .seg = d }).getList(expected, null);
-            return .{};
-        };
-        if (self.nesting == 0) return error.NestingLimitExceeded;
-        if (kindOf(t.tag) != 1) return error.UnexpectedPointerType;
-        const es: ElementSize = @fromBackingInt(@intCast(@as(u3, @truncate(t.tag >> 32))));
-        const n: u32 = @truncate(t.tag >> 35);
-        if (es == .inline_composite) {
-            const word_count: u64 = n;
-            if (t.start + 1 + word_count > segWords(t.seg)) return error.PointerOutOfBounds;
-            const tag = wordAt(t.seg, @intCast(t.start));
-            if (kindOf(tag) != 0) return error.InvalidPointer;
-            const count: u32 = @truncate((tag >> 2) & 0x3fff_ffff);
-            const dw = structDataWords(tag);
-            const pc = structPtrCount(tag);
-            const per: u64 = @as(u64, dw) + pc;
-            if (@as(u64, count) * per > word_count) return error.PointerOutOfBounds;
-            try self.charge(word_count + 1);
-            // Elements with no content cost a word each, so a small message
-            // cannot claim a huge list of empty structs.
-            if (per == 0) try self.charge(count);
-            if (expected) |ex| switch (ex) {
-                .void, .inline_composite => {},
-                .bit => return error.IncompatibleListType,
-                .byte, .two_bytes, .four_bytes, .eight_bytes => if (dw == 0) return error.IncompatibleListType,
-                .pointer => if (pc == 0) return error.IncompatibleListType,
-            };
-            return .{
-                .msg = self.msg,
-                .seg = t.seg,
-                .start = @intCast(t.start + 1),
-                .len = count,
-                .step_bits = @intCast(per * 64),
-                .data_bits = @as(u32, dw) * 64,
-                .ptr_count = pc,
-                .elem = es,
-                .nesting = self.nesting - 1,
-            };
+    pub fn getList(
+        self: PointerReader,
+        expected: ?ElementSize,
+        default: ?[]const u8,
+    ) Error!ListReader {
+        const p = self.orDefault(default);
+        const t = (try p.resolve()) orelse return .{};
+        if (p.nesting == 0) return error.NestingLimitExceeded;
+        if (kindOf(t.tag) != .list) return error.UnexpectedPointerType;
+        const lp: ListPointer = @bitCast(t.tag);
+        var start_words = t.start_words;
+        var shape: ListShape = undefined;
+        if (lp.element_size == .inline_composite) {
+            const size_words: u64 = lp.count;
+            if (t.start_words + 1 + size_words > segWords(t.seg)) return error.PointerOutOfBounds;
+            const tag = wordAt(t.seg, t.start_words);
+            if (kindOf(tag) != .@"struct") return error.InvalidPointer;
+            shape = .composite(@bitCast(tag));
+            if (shape.elementWords() > size_words) return error.PointerOutOfBounds;
+            try p.charge(size_words + 1);
+            start_words += 1;
+        } else {
+            shape = .primitive(lp.element_size, lp.count);
+            if (t.start_words + shape.elementWords() > segWords(t.seg)) {
+                return error.PointerOutOfBounds;
+            }
+            try p.charge(shape.elementWords());
         }
-        const db = dataBitsPerElement(es);
-        const pp = pointersPerElement(es);
-        const step: u64 = db + pp * 64;
-        const words = (@as(u64, n) * step + 63) / 64;
-        if (t.start + words > segWords(t.seg)) return error.PointerOutOfBounds;
-        try self.charge(words);
-        if (step == 0) try self.charge(n);
-        if (expected) |ex| if (ex != es) {
-            if (ex == .bit or es == .bit) return error.IncompatibleListType;
-            if (ex != .inline_composite and (db < dataBitsPerElement(ex) or pp < pointersPerElement(ex)))
-                return error.IncompatibleListType;
-        };
+        // Elements with no content cost a word each, so a small message
+        // cannot claim a huge list of empty elements.
+        if (shape.step_bits == 0) try p.charge(shape.len);
+        if (expected) |es| if (!shape.readableAs(es)) return error.IncompatibleListType;
         return .{
-            .msg = self.msg,
+            .msg = p.msg,
             .seg = t.seg,
-            .start = @intCast(t.start),
-            .len = n,
-            .step_bits = @intCast(step),
-            .data_bits = db,
-            .ptr_count = @intCast(pp),
-            .elem = es,
-            .nesting = self.nesting - 1,
+            .start = @intCast(start_words),
+            .len = shape.len,
+            .step_bits = shape.step_bits,
+            .data_bits = shape.data_bits,
+            .ptr_count = shape.ptr_count,
+            .elem = shape.elem,
+            .nesting = p.nesting - 1,
         };
     }
 
     fn getBytes(self: PointerReader) Error!?[]const u8 {
         const t = (try self.resolve()) orelse return null;
         if (self.nesting == 0) return error.NestingLimitExceeded;
-        if (kindOf(t.tag) != 1) return error.UnexpectedPointerType;
-        if (@as(u3, @truncate(t.tag >> 32)) != @backingInt(ElementSize.byte)) return error.IncompatibleListType;
-        const n: u64 = t.tag >> 35;
-        const words = (n + 7) / 8;
-        if (t.start + words > segWords(t.seg)) return error.PointerOutOfBounds;
-        try self.charge(words);
-        return t.seg[@intCast(t.start * 8)..][0..@intCast(n)];
+        if (kindOf(t.tag) != .list) return error.UnexpectedPointerType;
+        const lp: ListPointer = @bitCast(t.tag);
+        if (lp.element_size != .byte) return error.IncompatibleListType;
+        const size_words = wordsForBits(@as(u64, lp.count) * 8);
+        if (t.start_words + size_words > segWords(t.seg)) return error.PointerOutOfBounds;
+        try self.charge(size_words);
+        return t.seg[@intCast(t.start_words * word_bytes)..][0..lp.count];
     }
 
     /// Reads text, without its NUL terminator.
@@ -348,19 +472,28 @@ pub const StructReader = struct {
     /// Reads an integer or float at `byte_offset` in the data section. Fields
     /// past the end of the data section, written by an older schema, read as
     /// `default`.
-    pub fn readData(self: StructReader, comptime T: type, byte_offset: u32, default: T) T {
+    pub fn readData(
+        self: StructReader,
+        comptime T: type,
+        comptime byte_offset: u32,
+        default: T,
+    ) T {
+        comptime assert(byte_offset % @sizeOf(T) == 0);
         return readScalar(T, self.data, byte_offset, default);
     }
 
-    pub fn readBool(self: StructReader, bit_offset: u32, default: bool) bool {
-        const byte = bit_offset / 8;
-        const v = byte < self.data.len and (self.data[byte] >> @intCast(bit_offset % 8)) & 1 == 1;
-        return v != default;
+    pub fn readBool(self: StructReader, comptime bit_offset: u32, default: bool) bool {
+        return readBit(self.data, bit_offset) != default;
     }
 
     pub fn getPointer(self: StructReader, i: u16) PointerReader {
         if (i >= self.ptr_count) return .{};
-        return .{ .msg = self.msg, .seg = self.seg, .word = self.ptr_word + i, .nesting = self.nesting };
+        return .{
+            .msg = self.msg,
+            .seg = self.seg,
+            .word = self.ptr_word + i,
+            .nesting = self.nesting,
+        };
     }
 
     pub fn getStruct(self: StructReader, i: u16, default: ?[]const u8) Error!StructReader {
@@ -380,14 +513,35 @@ pub const StructReader = struct {
     }
 };
 
-fn readScalar(comptime T: type, data: []const u8, byte_offset: u32, default: T) T {
+/// Reads a scalar stored XOR its default. Bytes past the end of `data` read
+/// as zero, so a field an older schema did not have reads as its default.
+fn readScalar(comptime T: type, data: []const u8, byte_offset: u64, default: T) T {
+    comptime assert(@sizeOf(T) == @bitSizeOf(T) / 8);
     const U = @Int(.unsigned, @bitSizeOf(T));
-    const size = @sizeOf(T);
-    const raw: U = if (@as(usize, byte_offset) + size <= data.len)
-        std.mem.readInt(U, data[byte_offset..][0..size], .little)
+    const raw: U = if (byte_offset + @sizeOf(T) <= data.len)
+        std.mem.readInt(U, data[@intCast(byte_offset)..][0..@sizeOf(T)], .little)
     else
         0;
     return @bitCast(raw ^ @as(U, @bitCast(default)));
+}
+
+fn writeScalar(comptime T: type, data: []u8, byte_offset: u64, value: T, default: T) void {
+    const U = @Int(.unsigned, @bitSizeOf(T));
+    assert(byte_offset + @sizeOf(T) <= data.len);
+    const raw = @as(U, @bitCast(value)) ^ @as(U, @bitCast(default));
+    std.mem.writeInt(U, data[@intCast(byte_offset)..][0..@sizeOf(T)], raw, .little);
+}
+
+fn readBit(data: []const u8, bit_offset: u64) bool {
+    const byte = bit_offset / 8;
+    if (byte >= data.len) return false;
+    return (data[@intCast(byte)] >> @intCast(bit_offset % 8)) & 1 == 1;
+}
+
+fn writeBit(data: []u8, bit_offset: u64, value: bool) void {
+    const byte = &data[@intCast(bit_offset / 8)];
+    const mask = @as(u8, 1) << @intCast(bit_offset % 8);
+    if (value) byte.* |= mask else byte.* &= ~mask;
 }
 
 /// A list in a message being read. The zero value is an empty list.
@@ -404,21 +558,21 @@ pub const ListReader = struct {
     elem: ElementSize = .void,
     nesting: u32 = std.math.maxInt(u32),
 
-    fn elemByte(self: ListReader, i: u32) usize {
-        std.debug.assert(i < self.len);
-        return @as(usize, self.start) * 8 + @as(usize, i) * self.step_bits / 8;
+    fn elemBit(self: ListReader, i: u32) u64 {
+        assert(i < self.len);
+        return @as(u64, self.start) * word_bits + @as(u64, i) * self.step_bits;
     }
 
     /// Reads element `i` as a struct. Lists of primitives and pointers read
     /// as structs whose only field is the element.
     pub fn getStruct(self: ListReader, i: u32) StructReader {
-        const byte = self.elemByte(i);
+        const byte = self.elemBit(i) / 8;
         const data_bytes = self.data_bits / 8;
         return .{
             .msg = self.msg,
             .seg = self.seg,
-            .data = self.seg[byte..][0..data_bytes],
-            .ptr_word = @intCast((byte + data_bytes) / 8),
+            .data = self.seg[@intCast(byte)..][0..data_bytes],
+            .ptr_word = @intCast((byte + data_bytes) / word_bytes),
             .ptr_count = self.ptr_count,
             .nesting = self.nesting,
         };
@@ -426,27 +580,30 @@ pub const ListReader = struct {
 
     pub fn readData(self: ListReader, comptime T: type, i: u32) T {
         if (self.data_bits < @bitSizeOf(T)) return 0;
-        return readScalar(T, self.seg, @intCast(self.elemByte(i)), 0);
+        return readScalar(T, self.seg, self.elemBit(i) / 8, 0);
     }
 
     pub fn readBool(self: ListReader, i: u32) bool {
-        std.debug.assert(i < self.len);
-        if (self.data_bits == 0) return false;
-        const bit = @as(usize, self.start) * 64 + @as(usize, i) * self.step_bits;
-        return (self.seg[bit / 8] >> @intCast(bit % 8)) & 1 == 1;
+        const bit = self.elemBit(i);
+        return self.data_bits != 0 and readBit(self.seg, bit);
     }
 
     pub fn getPointer(self: ListReader, i: u32) PointerReader {
         if (self.ptr_count == 0) return .{};
-        const byte = self.elemByte(i) + self.data_bits / 8;
-        return .{ .msg = self.msg, .seg = self.seg, .word = @intCast(byte / 8), .nesting = self.nesting };
+        const byte = self.elemBit(i) / 8 + self.data_bits / 8;
+        return .{
+            .msg = self.msg,
+            .seg = self.seg,
+            .word = @intCast(byte / word_bytes),
+            .nesting = self.nesting,
+        };
     }
 };
 
 // ---------------------------------------------------------------------------
 // Building
 
-pub const Loc = struct { seg: u32, word: u32 };
+const Loc = struct { seg: u32, word: u32 };
 
 /// A message being built. All segments come from `allocator`, except the
 /// first when `initBuffer` supplies it. Builders created from it keep a
@@ -458,9 +615,12 @@ pub const MessageBuilder = struct {
     next_size: u32 = 1024,
     /// Whether each new segment is twice the size of the last.
     grow: bool = true,
-    first_buffer: ?[]align(8) u8 = null,
+    first_buffer: ?[]align(word_bytes) u8 = null,
 
-    pub const Segment = struct { bytes: []align(8) u8, used: u32, owned: bool };
+    const Segment = struct { bytes: []align(word_bytes) u8, used_words: u32, owned: bool };
+
+    /// Growth stops at 512 MiB segments, as in the C++ implementation.
+    const max_grown_words: u32 = 1 << 26;
 
     pub fn init(allocator: Allocator) MessageBuilder {
         return .{ .allocator = allocator };
@@ -468,8 +628,8 @@ pub const MessageBuilder = struct {
 
     /// Uses `buffer` as the first segment, so small messages allocate only
     /// the segment list. `buffer` must be at least one word.
-    pub fn initBuffer(allocator: Allocator, buffer: []align(8) u8) MessageBuilder {
-        std.debug.assert(buffer.len >= 8);
+    pub fn initBuffer(allocator: Allocator, buffer: []align(word_bytes) u8) MessageBuilder {
+        assert(buffer.len >= word_bytes);
         return .{ .allocator = allocator, .first_buffer = buffer };
     }
 
@@ -486,52 +646,81 @@ pub const MessageBuilder = struct {
     /// The written part of segment `i`.
     pub fn segment(self: *const MessageBuilder, i: usize) []const u8 {
         const s = self.segments.items[i];
-        return s.bytes[0 .. @as(usize, s.used) * 8];
+        return wordSlice(s.bytes, 0, s.used_words);
     }
 
     fn bytes(self: *MessageBuilder, seg: u32) []u8 {
         return self.segments.items[seg].bytes;
     }
 
-    fn newSegment(self: *MessageBuilder, min_words: u64) Error!u32 {
-        if (min_words > max_segment_words) return error.MessageTooLarge;
+    fn newSegment(self: *MessageBuilder, min_words: u32) Error!u32 {
+        assert(min_words <= max_segment_words);
         try self.segments.ensureUnusedCapacity(self.allocator, 1);
+        const first = if (self.segments.items.len == 0) self.first_buffer else null;
         var seg: Segment = undefined;
-        if (self.segments.items.len == 0 and self.first_buffer != null and
-            self.first_buffer.?.len / 8 >= min_words)
-        {
-            const buf = self.first_buffer.?;
-            const n = @min(buf.len / 8, max_segment_words);
-            seg = .{ .bytes = buf[0 .. n * 8], .used = 0, .owned = false };
+        if (first != null and segWords(first.?) >= min_words) {
+            const size_words = @min(segWords(first.?), max_segment_words);
+            seg = .{ .bytes = wordSlice(first.?, 0, size_words), .used_words = 0, .owned = false };
         } else {
-            const words: u32 = @intCast(@max(min_words, self.next_size));
-            seg = .{ .bytes = try self.allocator.alignedAlloc(u8, .@"8", @as(usize, words) * 8), .used = 0, .owned = true };
-            if (self.grow) self.next_size = @min(self.next_size *| 2, 1 << 26);
+            const size_words = @min(@max(min_words, self.next_size), max_segment_words);
+            const size_bytes = @as(usize, size_words) * word_bytes;
+            const b = try self.allocator.alignedAlloc(u8, .@"8", size_bytes);
+            seg = .{ .bytes = b, .used_words = 0, .owned = true };
+            if (self.grow) self.next_size = @min(self.next_size *| 2, max_grown_words);
         }
+        assert(segWords(seg.bytes) >= min_words);
         @memset(seg.bytes, 0);
         self.segments.appendAssumeCapacity(seg);
         return @intCast(self.segments.items.len - 1);
     }
 
-    fn hasRoom(self: *MessageBuilder, seg: u32, words: u64) bool {
+    fn hasRoom(self: *MessageBuilder, seg: u32, size_words: u64) bool {
         const s = self.segments.items[seg];
-        return s.used + words <= s.bytes.len / 8;
+        return s.used_words + size_words <= segWords(s.bytes);
     }
 
-    fn bump(self: *MessageBuilder, seg: u32, words: u32) Loc {
+    fn bump(self: *MessageBuilder, seg: u32, size_words: u32) Loc {
+        assert(self.hasRoom(seg, size_words));
         const s = &self.segments.items[seg];
-        const at = s.used;
-        s.used += words;
+        const at = s.used_words;
+        s.used_words += size_words;
         return .{ .seg = seg, .word = at };
     }
 
     /// Allocates zeroed words, in the last segment when they fit.
-    fn allocate(self: *MessageBuilder, words: u64) Error!Loc {
-        if (words > max_segment_words) return error.MessageTooLarge;
+    fn allocate(self: *MessageBuilder, size_words: u64) Error!Loc {
+        if (size_words > max_segment_words) return error.MessageTooLarge;
         const n = self.segments.items.len;
-        if (n > 0 and self.hasRoom(@intCast(n - 1), words)) return self.bump(@intCast(n - 1), @intCast(words));
-        const seg = try self.newSegment(words);
-        return self.bump(seg, @intCast(words));
+        if (n > 0 and self.hasRoom(@intCast(n - 1), size_words)) {
+            return self.bump(@intCast(n - 1), @intCast(size_words));
+        }
+        const seg = try self.newSegment(@intCast(size_words));
+        return self.bump(seg, @intCast(size_words));
+    }
+
+    /// The struct a builder target describes.
+    fn structAt(self: *MessageBuilder, t: BuilderTarget) StructBuilder {
+        const sp: StructPointer = @bitCast(t.tag);
+        assert(sp.kind == .@"struct");
+        return .{
+            .msg = self,
+            .seg = t.seg,
+            .data_word = t.start,
+            .data_words = sp.data_words,
+            .ptr_count = sp.ptr_count,
+        };
+    }
+
+    /// The list a builder target describes.
+    fn listAt(self: *MessageBuilder, t: BuilderTarget) ListBuilder {
+        const lp: ListPointer = @bitCast(t.tag);
+        assert(lp.kind == .list);
+        if (lp.element_size != .inline_composite) {
+            return .init(self, t.seg, t.start, .primitive(lp.element_size, lp.count));
+        }
+        const shape: ListShape = .composite(@bitCast(wordAt(self.bytes(t.seg), t.start)));
+        assert(shape.elementWords() <= lp.count);
+        return .init(self, t.seg, t.start + 1, shape);
     }
 
     pub fn rootPointer(self: *MessageBuilder) Error!PointerBuilder {
@@ -545,7 +734,8 @@ pub const MessageBuilder = struct {
     }
 
     pub fn getRoot(self: *MessageBuilder, comptime T: type) Error!T.Builder {
-        return .{ ._b = try (try self.rootPointer()).getStruct(T.data_words, T.ptr_count, null) };
+        const p = try self.rootPointer();
+        return .{ ._b = try p.getStruct(T.data_words, T.ptr_count, null) };
     }
 
     /// Sets the root to a deep copy of `value`.
@@ -553,6 +743,30 @@ pub const MessageBuilder = struct {
         try (try self.rootPointer()).setStruct(value._r);
     }
 };
+
+const BuilderTarget = struct {
+    seg: u32,
+    /// The pointer word that describes the object, with its offset ignored.
+    tag: u64,
+    /// Word index of the object in `seg`: its content, or a list's tag.
+    start: u32,
+};
+
+/// Words the object `t` takes, a list's tag included.
+fn objectWords(t: BuilderTarget) u32 {
+    switch (kindOf(t.tag)) {
+        .@"struct" => {
+            const sp: StructPointer = @bitCast(t.tag);
+            return @as(u32, sp.data_words) + sp.ptr_count;
+        },
+        .list => {
+            const lp: ListPointer = @bitCast(t.tag);
+            if (lp.element_size == .inline_composite) return @as(u32, lp.count) + 1;
+            return @intCast(ListShape.primitive(lp.element_size, lp.count).elementWords());
+        },
+        .far, .other => unreachable,
+    }
+}
 
 /// A pointer in a message being built.
 pub const PointerBuilder = struct {
@@ -585,128 +799,140 @@ pub const PointerBuilder = struct {
 
     /// Zeroes the object the pointer points to, its landing pads, and
     /// everything it points to in turn, so replaced data never reaches the
-    /// output.
+    /// output. It recurses once per level of nesting: data copied from a
+    /// reader is bounded by the reader's nesting limit, and data built by
+    /// hand is as deep as its builder made it.
     fn zeroTarget(self: PointerBuilder) void {
         const w = self.get();
-        if (w == 0 or kindOf(w) == 3) return;
+        if (w == 0 or kindOf(w) == .other) return;
         const t = self.resolve().?;
-        if (kindOf(w) == 2) {
-            const pad_words: usize = if (w & 4 == 0) 1 else 2;
-            @memset(self.msg.bytes(@intCast(w >> 32))[((w >> 3) & 0x1fff_ffff) * 8 ..][0 .. pad_words * 8], 0);
+        if (kindOf(w) == .far) {
+            const far: FarPointer = @bitCast(w);
+            const pad_words: u32 = if (far.double) 2 else 1;
+            @memset(wordSlice(self.msg.bytes(far.segment_id), far.pad_offset_words, pad_words), 0);
         }
-        const b = self.msg.bytes(t.seg);
-        var words: usize = undefined;
-        if (kindOf(t.tag) == 0) {
-            const dw = structDataWords(t.tag);
-            const pc = structPtrCount(t.tag);
-            for (0..pc) |i| (PointerBuilder{ .msg = self.msg, .seg = t.seg, .word = t.start + dw + @as(u32, @intCast(i)) }).zeroTarget();
-            words = @as(usize, dw) + pc;
-        } else {
-            const es: ElementSize = @fromBackingInt(@as(u3, @truncate(t.tag >> 32)));
-            const n: usize = @intCast(t.tag >> 35);
-            switch (es) {
-                .pointer => {
-                    for (0..n) |i| (PointerBuilder{ .msg = self.msg, .seg = t.seg, .word = t.start + @as(u32, @intCast(i)) }).zeroTarget();
-                    words = n;
-                },
-                .inline_composite => {
-                    const tag = wordAt(b, t.start);
-                    const dw = structDataWords(tag);
-                    const pc = structPtrCount(tag);
-                    const count: usize = @intCast((tag >> 2) & 0x3fff_ffff);
-                    for (0..count) |e| for (0..pc) |i| (PointerBuilder{
-                        .msg = self.msg,
-                        .seg = t.seg,
-                        .word = t.start + 1 + @as(u32, @intCast(e * (@as(usize, dw) + pc) + dw + i)),
-                    }).zeroTarget();
-                    words = n + 1;
-                },
-                else => words = (n * dataBitsPerElement(es) + 63) / 64,
-            }
+        switch (kindOf(t.tag)) {
+            .@"struct" => self.msg.structAt(t).view().zeroPointers(),
+            .list => {
+                const l = self.msg.listAt(t);
+                if (l.ptr_count > 0) for (0..l.len) |i| l.elementView(@intCast(i)).zeroPointers();
+            },
+            .far, .other => unreachable,
         }
-        @memset(b[@as(usize, t.start) * 8 ..][0 .. words * 8], 0);
+        @memset(wordSlice(self.msg.bytes(t.seg), t.start, objectWords(t)), 0);
     }
 
-    fn writeNear(self: PointerBuilder, target: u32, tag: u64) void {
-        const off: i32 = @as(i32, @intCast(target)) - @as(i32, @intCast(self.word)) - 1;
-        const lo: u32 = @bitCast(off << 2);
-        self.set((tag & ~@as(u64, 0xffff_fffc)) | lo);
+    fn writeNear(self: PointerBuilder, target_word: u32, tag: u64) void {
+        const offset_words = @as(i64, target_word) - self.word - 1;
+        self.set(withOffset(tag, @intCast(offset_words)));
     }
 
-    /// Allocates `words` for an object described by `tag` and points at them.
-    /// When the pointer's segment is full, the object goes elsewhere behind a
-    /// landing pad.
-    fn alloc(self: PointerBuilder, words: u64, tag: u64) Error!Loc {
+    /// Allocates `size_words` for an object described by `tag` and points at
+    /// them. When the pointer's segment is full, the object goes elsewhere
+    /// behind a landing pad.
+    fn alloc(self: PointerBuilder, size_words: u64, tag: u64) Error!Loc {
         self.zeroTarget();
         const m = self.msg;
-        if (words <= max_segment_words and m.hasRoom(self.seg, words)) {
-            const loc = m.bump(self.seg, @intCast(words));
+        if (size_words <= max_segment_words and m.hasRoom(self.seg, size_words)) {
+            const loc = m.bump(self.seg, @intCast(size_words));
             self.writeNear(loc.word, tag);
             return loc;
         }
-        const loc = try m.allocate(words + 1);
-        setWord(m.bytes(loc.seg), loc.word, tag & ~@as(u64, 0xffff_fffc));
-        self.set(2 | (@as(u64, loc.word) << 3) | (@as(u64, loc.seg) << 32));
-        return .{ .seg = loc.seg, .word = loc.word + 1 };
+        const pad = try m.allocate(size_words + 1);
+        setWord(m.bytes(pad.seg), pad.word, withOffset(tag, 0));
+        self.set(farPointer(pad.seg, pad.word, false));
+        return .{ .seg = pad.seg, .word = pad.word + 1 };
     }
 
-    const TargetB = struct { seg: u32, tag: u64, start: u32 };
-
-    fn resolve(self: PointerBuilder) ?TargetB {
+    /// What the pointer points to. Builders wrote every pointer themselves,
+    /// so this trusts them. Capability pointers resolve to null.
+    fn resolve(self: PointerBuilder) ?BuilderTarget {
         const w = self.get();
         if (w == 0) return null;
         switch (kindOf(w)) {
-            0, 1 => return .{ .seg = self.seg, .tag = w, .start = @intCast(@as(i64, self.word) + 1 + pointerOffset(w)) },
-            2 => {
-                const pad_seg: u32 = @intCast(w >> 32);
-                const pad_off: u32 = @intCast((w >> 3) & 0x1fff_ffff);
-                const b = self.msg.bytes(pad_seg);
-                if (w & 4 == 0) {
-                    const pad = wordAt(b, pad_off);
-                    return .{ .seg = pad_seg, .tag = pad, .start = @intCast(@as(i64, pad_off) + 1 + pointerOffset(pad)) };
-                }
-                const far = wordAt(b, pad_off);
-                return .{ .seg = @intCast(far >> 32), .tag = wordAt(b, pad_off + 1), .start = @intCast((far >> 3) & 0x1fff_ffff) };
+            .@"struct", .list => return .{
+                .seg = self.seg,
+                .tag = w,
+                .start = @intCast(@as(i64, self.word) + 1 + offsetOf(w)),
             },
-            3 => return null,
+            .far => {},
+            .other => return null,
         }
+        const far: FarPointer = @bitCast(w);
+        const b = self.msg.bytes(far.segment_id);
+        const pad = wordAt(b, far.pad_offset_words);
+        if (!far.double) return .{
+            .seg = far.segment_id,
+            .tag = pad,
+            .start = @intCast(@as(i64, far.pad_offset_words) + 1 + offsetOf(pad)),
+        };
+        const content: FarPointer = @bitCast(pad);
+        assert(content.kind == .far and !content.double);
+        return .{
+            .seg = content.segment_id,
+            .tag = wordAt(b, far.pad_offset_words + 1),
+            .start = content.pad_offset_words,
+        };
     }
 
     pub fn initStruct(self: PointerBuilder, data_words: u16, ptr_count: u16) Error!StructBuilder {
         if (data_words == 0 and ptr_count == 0) {
             self.zeroTarget();
             self.set(zero_sized_struct);
-            return .{ .msg = self.msg, .seg = self.seg, .data_word = self.word, .data_words = 0, .ptr_count = 0 };
+            return .{
+                .msg = self.msg,
+                .seg = self.seg,
+                .data_word = self.word,
+                .data_words = 0,
+                .ptr_count = 0,
+            };
         }
-        const tag = (@as(u64, data_words) << 32) | (@as(u64, ptr_count) << 48);
-        const loc = try self.alloc(@as(u64, data_words) + ptr_count, tag);
-        return .{ .msg = self.msg, .seg = loc.seg, .data_word = loc.word, .data_words = data_words, .ptr_count = ptr_count };
+        const tag: StructPointer = .{
+            .offset_words = 0,
+            .data_words = data_words,
+            .ptr_count = ptr_count,
+        };
+        const loc = try self.alloc(@as(u64, data_words) + ptr_count, @bitCast(tag));
+        return .{
+            .msg = self.msg,
+            .seg = loc.seg,
+            .data_word = loc.word,
+            .data_words = data_words,
+            .ptr_count = ptr_count,
+        };
+    }
+
+    /// What the pointer points to. A null pointer first gets a copy of
+    /// `default`, a trusted encoded pointer, when there is one.
+    fn resolveOrCopy(self: PointerBuilder, default: ?[]const u8) Error!?BuilderTarget {
+        if (self.resolve()) |t| return t;
+        const d = default orelse return null;
+        try self.copyFrom(.{ .seg = d });
+        return self.resolve();
     }
 
     /// Returns the struct the pointer points to, creating it when the pointer
     /// is null. A struct written by an older schema is smaller; it is moved
     /// to a new struct of the current size first.
-    pub fn getStruct(self: PointerBuilder, data_words: u16, ptr_count: u16, default: ?[]const u8) Error!StructBuilder {
-        const t = self.resolve() orelse {
-            if (default) |d| {
-                try self.copyFrom(.{ .seg = d });
-                return self.getStruct(data_words, ptr_count, null);
-            }
+    pub fn getStruct(
+        self: PointerBuilder,
+        data_words: u16,
+        ptr_count: u16,
+        default: ?[]const u8,
+    ) Error!StructBuilder {
+        const t = (try self.resolveOrCopy(default)) orelse {
             return self.initStruct(data_words, ptr_count);
         };
-        if (kindOf(t.tag) != 0) return error.UnexpectedPointerType;
-        const old: StructBuilder = .{
-            .msg = self.msg,
-            .seg = t.seg,
-            .data_word = t.start,
-            .data_words = structDataWords(t.tag),
-            .ptr_count = structPtrCount(t.tag),
-        };
+        if (kindOf(t.tag) != .@"struct") return error.UnexpectedPointerType;
+        const old = self.msg.structAt(t);
         if (old.data_words >= data_words and old.ptr_count >= ptr_count) return old;
-        self.set(0); // detach, so initStruct does not zero the old struct yet
-        const new = try self.initStruct(@max(data_words, old.data_words), @max(ptr_count, old.ptr_count));
+        self.set(0); // Detach, so initStruct does not zero the old struct yet.
+        const new = try self.initStruct(
+            @max(data_words, old.data_words),
+            @max(ptr_count, old.ptr_count),
+        );
         try upgradeElement(new, old.view());
-        @memset(self.msg.bytes(old.seg)[@as(usize, old.data_word) * 8 ..][0 .. (@as(usize, old.data_words) + old.ptr_count) * 8], 0);
+        @memset(wordSlice(self.msg.bytes(t.seg), t.start, objectWords(t)), 0);
         return new;
     }
 
@@ -718,92 +944,92 @@ pub const PointerBuilder = struct {
     /// Copies a struct. A canonical copy drops trailing zero data words and
     /// trailing null pointers.
     fn copyStruct(self: PointerBuilder, src: StructReader, canonical: bool) Error!void {
-        const size = if (canonical) canonicalSize(src) else Size{ .data = src.data.len, .ptrs = src.ptr_count };
-        const sb = try self.initStruct(@intCast((size.data + 7) / 8), size.ptrs);
+        const size: Size = if (canonical) canonicalSize(src) else .{
+            .data_bytes = @intCast(src.data.len),
+            .ptr_count = src.ptr_count,
+        };
+        const data_words = std.math.divCeil(u32, size.data_bytes, word_bytes) catch unreachable;
+        const sb = try self.initStruct(@intCast(data_words), size.ptr_count);
         try copyElement(sb, src, size, canonical);
     }
 
     pub fn initList(self: PointerBuilder, es: ElementSize, n: u32) Error!ListBuilder {
-        std.debug.assert(es != .inline_composite);
+        assert(es != .inline_composite);
         if (n > max_list_elements) return error.MessageTooLarge;
-        const db = dataBitsPerElement(es);
-        const pp = pointersPerElement(es);
-        const step = db + pp * 64;
-        const words = (@as(u64, n) * step + 63) / 64;
-        const tag = 1 | (@as(u64, @backingInt(es)) << 32) | (@as(u64, n) << 35);
-        const loc = try self.alloc(words, tag);
-        return .{ .msg = self.msg, .seg = loc.seg, .start = loc.word, .len = n, .step_bits = step, .data_bits = db, .ptr_count = @intCast(pp), .elem = es };
+        const shape: ListShape = .primitive(es, n);
+        const tag: ListPointer = .{ .offset_words = 0, .element_size = es, .count = @intCast(n) };
+        const loc = try self.alloc(shape.elementWords(), @bitCast(tag));
+        return .init(self.msg, loc.seg, loc.word, shape);
     }
 
-    pub fn initStructList(self: PointerBuilder, n: u32, data_words: u16, ptr_count: u16) Error!ListBuilder {
-        const per: u64 = @as(u64, data_words) + ptr_count;
-        const words = @as(u64, n) * per;
-        if (words > max_segment_words - 1) return error.MessageTooLarge;
-        const tag = 1 | (@as(u64, 7) << 32) | (words << 35);
-        const loc = try self.alloc(words + 1, tag);
-        setWord(self.msg.bytes(loc.seg), loc.word, (@as(u64, n) << 2) | (@as(u64, data_words) << 32) | (@as(u64, ptr_count) << 48));
-        return .{
-            .msg = self.msg,
-            .seg = loc.seg,
-            .start = loc.word + 1,
-            .len = n,
-            .step_bits = @intCast(per * 64),
-            .data_bits = @as(u32, data_words) * 64,
+    pub fn initStructList(
+        self: PointerBuilder,
+        n: u32,
+        data_words: u16,
+        ptr_count: u16,
+    ) Error!ListBuilder {
+        if (n > max_list_elements) return error.MessageTooLarge;
+        const element_tag: CompositeTag = .{
+            .element_count = @intCast(n),
+            .data_words = data_words,
             .ptr_count = ptr_count,
-            .elem = .inline_composite,
         };
+        const shape: ListShape = .composite(element_tag);
+        const size_words = shape.elementWords();
+        if (size_words > max_segment_words - 1) return error.MessageTooLarge;
+        const tag: ListPointer = .{
+            .offset_words = 0,
+            .element_size = .inline_composite,
+            .count = @intCast(size_words),
+        };
+        const loc = try self.alloc(size_words + 1, @bitCast(tag));
+        setWord(self.msg.bytes(loc.seg), loc.word, @bitCast(element_tag));
+        return .init(self.msg, loc.seg, loc.word + 1, shape);
     }
 
     /// Returns the list the pointer points to. A null pointer gives a copy
     /// of `default`, or an empty list. For lists of structs, pass the
     /// struct's size; elements written by an older schema are moved to a new
     /// list of the current size first.
-    pub fn getList(self: PointerBuilder, es: ElementSize, data_words: u16, ptr_count: u16, default: ?[]const u8) Error!ListBuilder {
-        const t = self.resolve() orelse {
-            if (default) |d| {
-                try self.copyFrom(.{ .seg = d });
-                return self.getList(es, data_words, ptr_count, null);
-            }
-            return .{ .msg = self.msg, .seg = self.seg, .start = 0, .len = 0, .step_bits = 0, .data_bits = 0, .ptr_count = 0, .elem = es };
+    pub fn getList(
+        self: PointerBuilder,
+        es: ElementSize,
+        data_words: u16,
+        ptr_count: u16,
+        default: ?[]const u8,
+    ) Error!ListBuilder {
+        const t = (try self.resolveOrCopy(default)) orelse {
+            return .init(self.msg, self.seg, 0, .{
+                .elem = es,
+                .len = 0,
+                .step_bits = 0,
+                .data_bits = 0,
+                .ptr_count = 0,
+            });
         };
-        if (kindOf(t.tag) != 1) return error.UnexpectedPointerType;
-        const wire: ElementSize = @fromBackingInt(@intCast(@as(u3, @truncate(t.tag >> 32))));
-        var lb: ListBuilder = undefined;
-        if (wire == .inline_composite) {
-            const tag = wordAt(self.msg.bytes(t.seg), t.start);
-            const dw = structDataWords(tag);
-            const pc = structPtrCount(tag);
-            lb = .{
-                .msg = self.msg,
-                .seg = t.seg,
-                .start = t.start + 1,
-                .len = @truncate((tag >> 2) & 0x3fff_ffff),
-                .step_bits = (@as(u32, dw) + pc) * 64,
-                .data_bits = @as(u32, dw) * 64,
-                .ptr_count = pc,
-                .elem = wire,
-            };
-        } else {
-            const db = dataBitsPerElement(wire);
-            const pp = pointersPerElement(wire);
-            lb = .{ .msg = self.msg, .seg = t.seg, .start = t.start, .len = @truncate(t.tag >> 35), .step_bits = db + pp * 64, .data_bits = db, .ptr_count = @intCast(pp), .elem = wire };
-        }
+        if (kindOf(t.tag) != .list) return error.UnexpectedPointerType;
+        const old = self.msg.listAt(t);
+        const old_shape = old.shape();
         if (es != .inline_composite) {
-            if (wire == es) return lb;
-            if (es == .bit or wire == .bit) return error.IncompatibleListType;
-            if (lb.data_bits < dataBitsPerElement(es) or lb.ptr_count < pointersPerElement(es)) return error.IncompatibleListType;
-            return lb;
+            if (!old_shape.readableAs(es)) return error.IncompatibleListType;
+            return old;
         }
-        if (wire == .bit) return error.IncompatibleListType;
-        if (wire == .inline_composite and lb.data_bits >= @as(u32, data_words) * 64 and lb.ptr_count >= ptr_count) return lb;
+        if (old.elem == .bit) return error.IncompatibleListType;
+        if (old.elem == .inline_composite and old.data_bits >= @as(u32, data_words) * word_bits and
+            old.ptr_count >= ptr_count) return old;
         // Move each element into a list of structs of the current size.
-        const ndw: u16 = @max(data_words, @as(u16, @intCast((lb.data_bits + 63) / 64)));
-        const npc: u16 = @max(ptr_count, lb.ptr_count);
-        self.set(0); // detach, so initStructList does not zero the old list yet
-        const new = try self.initStructList(lb.len, ndw, npc);
-        for (0..lb.len) |i| try upgradeElement(new.getStruct(@intCast(i)), lb.elementView(@intCast(i)));
-        const old_words = if (wire == .inline_composite) @as(usize, @truncate(t.tag >> 35)) + 1 else (@as(usize, lb.len) * lb.step_bits + 63) / 64;
-        @memset(self.msg.bytes(t.seg)[@as(usize, t.start) * 8 ..][0 .. old_words * 8], 0);
+        const old_data_words: u16 = @intCast(wordsForBits(old.data_bits));
+        self.set(0); // Detach, so initStructList does not zero the old list yet.
+        const new = try self.initStructList(
+            old.len,
+            @max(data_words, old_data_words),
+            @max(ptr_count, old.ptr_count),
+        );
+        for (0..old.len) |i| {
+            const e: u32 = @intCast(i);
+            try upgradeElement(new.getStruct(e), old.elementView(e));
+        }
+        @memset(wordSlice(self.msg.bytes(t.seg), t.start, objectWords(t)), 0);
         return new;
     }
 
@@ -825,19 +1051,17 @@ pub const PointerBuilder = struct {
 
     fn getBytes(self: PointerBuilder) Error!?[]u8 {
         const t = self.resolve() orelse return null;
-        if (kindOf(t.tag) != 1) return error.UnexpectedPointerType;
-        if (@as(u3, @truncate(t.tag >> 32)) != @backingInt(ElementSize.byte)) return error.IncompatibleListType;
-        return self.msg.bytes(t.seg)[@as(usize, t.start) * 8 ..][0..@intCast(t.tag >> 35)];
+        if (kindOf(t.tag) != .list) return error.UnexpectedPointerType;
+        const lp: ListPointer = @bitCast(t.tag);
+        if (lp.element_size != .byte) return error.IncompatibleListType;
+        return self.msg.bytes(t.seg)[@as(usize, t.start) * word_bytes ..][0..lp.count];
     }
 
     /// Returns the text, first copying a non-empty `default` into the
     /// message when the pointer is null, as the C++ implementation does.
     pub fn getText(self: PointerBuilder, default: []const u8) Error![]const u8 {
-        const b = (try self.getBytes()) orelse {
-            if (default.len == 0) return default;
-            try self.setText(default);
-            return self.getText("");
-        };
+        if (default.len > 0 and self.resolve() == null) try self.setText(default);
+        const b = (try self.getBytes()) orelse return default;
         if (b.len == 0 or b[b.len - 1] != 0) return error.InvalidText;
         return b[0 .. b.len - 1];
     }
@@ -845,11 +1069,8 @@ pub const PointerBuilder = struct {
     /// Returns the data, first copying a non-empty `default` into the
     /// message when the pointer is null.
     pub fn getData(self: PointerBuilder, default: []const u8) Error![]const u8 {
-        return (try self.getBytes()) orelse {
-            if (default.len == 0) return default;
-            try self.setData(default);
-            return self.getData("");
-        };
+        if (default.len > 0 and self.resolve() == null) try self.setData(default);
+        return (try self.getBytes()) orelse default;
     }
 
     /// Sets the pointer to a deep copy of what `src` points to. `src` may be
@@ -858,10 +1079,15 @@ pub const PointerBuilder = struct {
         return self.copy(src, false);
     }
 
+    /// Copies what `src` points to. It recurses once per level of nesting,
+    /// which the reader's nesting limit bounds.
     fn copy(self: PointerBuilder, src: PointerReader, canonical: bool) Error!void {
         const t = (try src.resolve()) orelse return self.clear();
-        if (kindOf(t.tag) == 0) return self.copyStruct(try src.getStruct(null), canonical);
-        return self.copyList(try src.getList(null, null), canonical);
+        return switch (kindOf(t.tag)) {
+            .@"struct" => self.copyStruct(try src.getStruct(null), canonical),
+            .list => self.copyList(try src.getList(null, null), canonical),
+            .far, .other => unreachable,
+        };
     }
 
     /// Sets the pointer to a deep copy of a list, keeping its wire encoding.
@@ -875,28 +1101,39 @@ pub const PointerBuilder = struct {
     fn copyList(self: PointerBuilder, src: ListReader, canonical: bool) Error!void {
         switch (src.elem) {
             .inline_composite => {
-                var size: Size = .{ .data = src.data_bits / 8, .ptrs = src.ptr_count };
+                var size: Size = .{ .data_bytes = src.data_bits / 8, .ptr_count = src.ptr_count };
                 if (canonical) {
-                    size = .{ .data = 0, .ptrs = 0 };
+                    size = .{ .data_bytes = 0, .ptr_count = 0 };
                     for (0..src.len) |i| {
                         const c = canonicalSize(src.getStruct(@intCast(i)));
-                        size = .{ .data = @max(size.data, c.data), .ptrs = @max(size.ptrs, c.ptrs) };
+                        size.data_bytes = @max(size.data_bytes, c.data_bytes);
+                        size.ptr_count = @max(size.ptr_count, c.ptr_count);
                     }
                 }
-                const lb = try self.initStructList(src.len, @intCast((size.data + 7) / 8), size.ptrs);
-                for (0..src.len) |i| try copyElement(lb.getStruct(@intCast(i)), src.getStruct(@intCast(i)), size, canonical);
+                const data_words = @divExact(size.data_bytes, word_bytes);
+                const lb = try self.initStructList(src.len, @intCast(data_words), size.ptr_count);
+                for (0..src.len) |i| {
+                    const e: u32 = @intCast(i);
+                    try copyElement(lb.getStruct(e), src.getStruct(e), size, canonical);
+                }
             },
             .pointer => {
                 const lb = try self.initList(.pointer, src.len);
-                for (0..src.len) |i| try lb.getPointer(@intCast(i)).copy(src.getPointer(@intCast(i)), canonical);
+                for (0..src.len) |i| {
+                    const e: u32 = @intCast(i);
+                    try lb.getPointer(e).copy(src.getPointer(e), canonical);
+                }
             },
             else => {
                 const lb = try self.initList(src.elem, src.len);
-                const bits = @as(usize, src.len) * src.step_bits;
+                const bits = @as(u64, src.len) * src.step_bits;
+                const whole: usize = @intCast(bits / 8);
                 const dst = lb.bytes();
-                const from = src.seg[@as(usize, src.start) * 8 ..];
-                @memcpy(dst[0 .. bits / 8], from[0 .. bits / 8]);
-                if (bits % 8 != 0) dst[bits / 8] = from[bits / 8] & ((@as(u8, 1) << @intCast(bits % 8)) - 1);
+                const from = src.seg[@as(usize, src.start) * word_bytes ..];
+                @memcpy(dst[0..whole], from[0..whole]);
+                if (bits % 8 != 0) {
+                    dst[whole] = from[whole] & ((@as(u8, 1) << @intCast(bits % 8)) - 1);
+                }
             },
         }
     }
@@ -904,55 +1141,69 @@ pub const PointerBuilder = struct {
     /// Points `self` at what `src` points to, then nulls `src`. Both are in
     /// the same message.
     fn transferFrom(self: PointerBuilder, src: PointerBuilder) Error!void {
+        assert(self.msg == src.msg);
         const w = src.get();
         src.set(0);
-        if (w == 0 or kindOf(w) >= 2) return self.set(w);
-        if (kindOf(w) == 0 and structDataWords(w) == 0 and structPtrCount(w) == 0) return self.set(zero_sized_struct);
-        const target: u32 = @intCast(@as(i64, src.word) + 1 + pointerOffset(w));
+        if (w == 0 or kindOf(w) == .far or kindOf(w) == .other) return self.set(w);
+        const sp: StructPointer = @bitCast(w);
+        if (sp.kind == .@"struct" and sp.data_words == 0 and sp.ptr_count == 0) {
+            return self.set(zero_sized_struct);
+        }
+        const target: u32 = @intCast(@as(i64, src.word) + 1 + offsetOf(w));
         if (self.seg == src.seg) return self.writeNear(target, w);
         const m = self.msg;
         if (m.hasRoom(src.seg, 1)) {
             const pad = m.bump(src.seg, 1);
             (PointerBuilder{ .msg = m, .seg = pad.seg, .word = pad.word }).writeNear(target, w);
-            return self.set(2 | (@as(u64, pad.word) << 3) | (@as(u64, pad.seg) << 32));
+            return self.set(farPointer(pad.seg, pad.word, false));
         }
         const pad = try m.allocate(2);
         const b = m.bytes(pad.seg);
-        setWord(b, pad.word, 2 | (@as(u64, target) << 3) | (@as(u64, src.seg) << 32));
-        setWord(b, pad.word + 1, w & ~@as(u64, 0xffff_fffc));
-        self.set(6 | (@as(u64, pad.word) << 3) | (@as(u64, pad.seg) << 32));
+        setWord(b, pad.word, farPointer(src.seg, target, false));
+        setWord(b, pad.word + 1, withOffset(w, 0));
+        self.set(farPointer(pad.seg, pad.word, true));
     }
 };
 
-const Size = struct { data: usize, ptrs: u16 };
+const Size = struct { data_bytes: u32, ptr_count: u16 };
 
 /// The size of a struct without trailing zero data words and null pointers.
 fn canonicalSize(s: StructReader) Size {
-    var data = s.data.len / 8 * 8;
-    while (data > 0 and std.mem.allEqual(u8, s.data[data - 8 .. data], 0)) data -= 8;
-    var ptrs = s.ptr_count;
-    while (ptrs > 0 and s.getPointer(ptrs - 1).isNull()) ptrs -= 1;
-    return .{ .data = data, .ptrs = ptrs };
+    var data_bytes: u32 = @intCast(s.data.len / word_bytes * word_bytes);
+    while (data_bytes > 0 and
+        std.mem.allEqual(u8, s.data[data_bytes - word_bytes .. data_bytes], 0))
+    {
+        data_bytes -= word_bytes;
+    }
+    var ptr_count = s.ptr_count;
+    while (ptr_count > 0 and s.getPointer(ptr_count - 1).isNull()) ptr_count -= 1;
+    assert(data_bytes % word_bytes == 0);
+    return .{ .data_bytes = data_bytes, .ptr_count = ptr_count };
 }
 
 /// Copies the first `size` of struct `src` into `dst`.
 fn copyElement(dst: StructBuilder, src: StructReader, size: Size, canonical: bool) Error!void {
-    const n = @min(size.data, src.data.len);
+    const n = @min(size.data_bytes, src.data.len);
     @memcpy(dst.data()[0..n], src.data[0..n]);
-    for (0..@min(size.ptrs, src.ptr_count)) |i| try dst.getPointer(@intCast(i)).copy(src.getPointer(@intCast(i)), canonical);
+    for (0..@min(size.ptr_count, src.ptr_count)) |i| {
+        const p: u16 = @intCast(i);
+        try dst.getPointer(p).copy(src.getPointer(p), canonical);
+    }
 }
 
-/// The words `p` and everything it points to take, not counting `p`.
+/// The words `p` and everything it points to take, not counting `p`. It
+/// recurses once per level of nesting, which the reader's nesting limit
+/// bounds.
 pub fn totalSize(p: PointerReader) Error!u64 {
     const t = (try p.resolve()) orelse return 0;
-    if (kindOf(t.tag) == 0) {
+    if (kindOf(t.tag) == .@"struct") {
         const s = try p.getStruct(null);
-        var n: u64 = s.data.len / 8 + s.ptr_count;
+        var n: u64 = s.data.len / word_bytes + s.ptr_count;
         for (0..s.ptr_count) |i| n += try totalSize(s.getPointer(@intCast(i)));
         return n;
     }
     const l = try p.getList(null, null);
-    var n: u64 = (@as(u64, l.len) * l.step_bits + 63) / 64;
+    var n: u64 = wordsForBits(@as(u64, l.len) * l.step_bits);
     if (l.elem == .inline_composite) n += 1;
     if (l.ptr_count > 0) for (0..l.len) |i| {
         const e = l.getStruct(@intCast(i));
@@ -967,13 +1218,16 @@ pub fn totalSize(p: PointerReader) Error!u64 {
 /// signed. Returns the segment, root pointer included; free it with
 /// `allocator`.
 pub fn canonicalize(allocator: Allocator, src: PointerReader) Error![]align(8) u8 {
-    const words = try totalSize(src) + 1;
-    if (words > max_segment_words) return error.MessageTooLarge;
+    const size_words = try totalSize(src) + 1;
+    if (size_words > max_segment_words) return error.MessageTooLarge;
     var mb = MessageBuilder.init(allocator);
     defer mb.deinit();
-    mb.next_size = @intCast(words);
+    mb.next_size = @intCast(size_words);
     try (try mb.rootPointer()).copy(src, true);
-    std.debug.assert(mb.segmentCount() == 1);
+    // Canonical objects never exceed their source, so one segment of the
+    // source's total size holds them all.
+    assert(mb.segmentCount() == 1);
+    assert(segWords(mb.segment(0)) <= size_words);
     const out = try allocator.alignedAlloc(u8, .@"8", mb.segment(0).len);
     @memcpy(out, mb.segment(0));
     return out;
@@ -981,11 +1235,35 @@ pub fn canonicalize(allocator: Allocator, src: PointerReader) Error![]align(8) u
 
 /// Copies an element's data and moves its pointers into a larger element.
 fn upgradeElement(new: StructBuilder, old: ElementView) Error!void {
-    @memcpy(new.data()[0..old.data_bytes], old.msg.bytes(old.seg)[old.data_byte..][0..old.data_bytes]);
-    for (0..old.ptr_count) |i| try new.getPointer(@intCast(i)).transferFrom(.{ .msg = old.msg, .seg = old.seg, .word = old.ptr_word + @as(u32, @intCast(i)) });
+    assert(new.data_words * word_bytes >= old.data_bytes);
+    assert(new.ptr_count >= old.ptr_count);
+    const old_data = old.msg.bytes(old.seg)[old.data_byte..][0..old.data_bytes];
+    @memcpy(new.data()[0..old.data_bytes], old_data);
+    for (0..old.ptr_count) |i| {
+        const p: u16 = @intCast(i);
+        try new.getPointer(p).transferFrom(old.getPointer(p));
+    }
 }
 
-const ElementView = struct { msg: *MessageBuilder, seg: u32, data_byte: usize, data_bytes: usize, ptr_word: u32, ptr_count: u16 };
+/// An element of a list being built, or a struct, located to the byte so
+/// that it also describes elements of lists of primitives.
+const ElementView = struct {
+    msg: *MessageBuilder,
+    seg: u32,
+    data_byte: usize,
+    data_bytes: u32,
+    ptr_word: u32,
+    ptr_count: u16,
+
+    fn getPointer(self: ElementView, i: u16) PointerBuilder {
+        assert(i < self.ptr_count);
+        return .{ .msg = self.msg, .seg = self.seg, .word = self.ptr_word + i };
+    }
+
+    fn zeroPointers(self: ElementView) void {
+        for (0..self.ptr_count) |i| self.getPointer(@intCast(i)).zeroTarget();
+    }
+};
 
 /// A struct in a message being built.
 pub const StructBuilder = struct {
@@ -996,45 +1274,64 @@ pub const StructBuilder = struct {
     ptr_count: u16,
 
     pub fn data(self: StructBuilder) []u8 {
-        return self.msg.bytes(self.seg)[@as(usize, self.data_word) * 8 ..][0 .. @as(usize, self.data_words) * 8];
+        return wordSlice(self.msg.bytes(self.seg), self.data_word, self.data_words);
     }
 
-    pub fn readData(self: StructBuilder, comptime T: type, byte_offset: u32, default: T) T {
+    pub fn readData(
+        self: StructBuilder,
+        comptime T: type,
+        comptime byte_offset: u32,
+        default: T,
+    ) T {
+        comptime assert(byte_offset % @sizeOf(T) == 0);
         return readScalar(T, self.data(), byte_offset, default);
     }
 
-    pub fn writeData(self: StructBuilder, comptime T: type, byte_offset: u32, value: T, default: T) void {
-        const U = @Int(.unsigned, @bitSizeOf(T));
+    /// Writes a scalar field. Writes past the data section are dropped; a
+    /// builder only has a smaller section than its schema's when it is a
+    /// zero-sized struct.
+    pub fn writeData(
+        self: StructBuilder,
+        comptime T: type,
+        comptime byte_offset: u32,
+        value: T,
+        default: T,
+    ) void {
+        comptime assert(byte_offset % @sizeOf(T) == 0);
         const d = self.data();
-        if (@as(usize, byte_offset) + @sizeOf(T) > d.len) return;
-        std.mem.writeInt(U, d[byte_offset..][0..@sizeOf(T)], @as(U, @bitCast(value)) ^ @as(U, @bitCast(default)), .little);
+        if (byte_offset + @sizeOf(T) > d.len) return;
+        writeScalar(T, d, byte_offset, value, default);
     }
 
-    pub fn readBool(self: StructBuilder, bit_offset: u32, default: bool) bool {
-        return self.asReader().readBool(bit_offset, default);
+    pub fn readBool(self: StructBuilder, comptime bit_offset: u32, default: bool) bool {
+        return readBit(self.data(), bit_offset) != default;
     }
 
-    pub fn writeBool(self: StructBuilder, bit_offset: u32, value: bool, default: bool) void {
+    pub fn writeBool(
+        self: StructBuilder,
+        comptime bit_offset: u32,
+        value: bool,
+        default: bool,
+    ) void {
         const d = self.data();
-        const byte = bit_offset / 8;
-        if (byte >= d.len) return;
-        const mask: u8 = @as(u8, 1) << @intCast(bit_offset % 8);
-        if (value != default) d[byte] |= mask else d[byte] &= ~mask;
+        if (bit_offset / 8 >= d.len) return;
+        writeBit(d, bit_offset, value != default);
     }
 
     pub fn getPointer(self: StructBuilder, i: u16) PointerBuilder {
-        std.debug.assert(i < self.ptr_count);
+        assert(i < self.ptr_count);
         return .{ .msg = self.msg, .seg = self.seg, .word = self.data_word + self.data_words + i };
     }
 
-    /// A reader over this struct's data section only. Use it to read
-    /// scalar fields; it does not follow pointers.
-    fn asReader(self: StructBuilder) StructReader {
-        return .{ .data = self.data() };
-    }
-
     fn view(self: StructBuilder) ElementView {
-        return .{ .msg = self.msg, .seg = self.seg, .data_byte = @as(usize, self.data_word) * 8, .data_bytes = @as(usize, self.data_words) * 8, .ptr_word = self.data_word + self.data_words, .ptr_count = self.ptr_count };
+        return .{
+            .msg = self.msg,
+            .seg = self.seg,
+            .data_byte = @as(usize, self.data_word) * word_bytes,
+            .data_bytes = @as(u32, self.data_words) * word_bytes,
+            .ptr_word = self.data_word + self.data_words,
+            .ptr_count = self.ptr_count,
+        };
     }
 };
 
@@ -1042,6 +1339,7 @@ pub const StructBuilder = struct {
 pub const ListBuilder = struct {
     msg: *MessageBuilder,
     seg: u32,
+    /// Word index of the first element.
     start: u32,
     len: u32,
     step_bits: u32,
@@ -1049,57 +1347,86 @@ pub const ListBuilder = struct {
     ptr_count: u16,
     elem: ElementSize,
 
-    fn bytes(self: ListBuilder) []u8 {
-        return self.msg.bytes(self.seg)[@as(usize, self.start) * 8 ..];
+    fn init(msg: *MessageBuilder, seg: u32, start: u32, layout: ListShape) ListBuilder {
+        return .{
+            .msg = msg,
+            .seg = seg,
+            .start = start,
+            .len = layout.len,
+            .step_bits = layout.step_bits,
+            .data_bits = layout.data_bits,
+            .ptr_count = layout.ptr_count,
+            .elem = layout.elem,
+        };
     }
 
-    fn elemByte(self: ListBuilder, i: u32) usize {
-        std.debug.assert(i < self.len);
-        return @as(usize, i) * self.step_bits / 8;
+    fn shape(self: ListBuilder) ListShape {
+        return .{
+            .elem = self.elem,
+            .len = self.len,
+            .step_bits = self.step_bits,
+            .data_bits = self.data_bits,
+            .ptr_count = self.ptr_count,
+        };
+    }
+
+    fn bytes(self: ListBuilder) []u8 {
+        return self.msg.bytes(self.seg)[@as(usize, self.start) * word_bytes ..];
+    }
+
+    /// Bit offset of element `i` from the first element.
+    fn elemBit(self: ListBuilder, i: u32) u64 {
+        assert(i < self.len);
+        return @as(u64, i) * self.step_bits;
     }
 
     pub fn getStruct(self: ListBuilder, i: u32) StructBuilder {
-        std.debug.assert(self.elem == .inline_composite);
-        const byte = self.elemByte(i);
-        return .{ .msg = self.msg, .seg = self.seg, .data_word = self.start + @as(u32, @intCast(byte / 8)), .data_words = @intCast(self.data_bits / 64), .ptr_count = self.ptr_count };
+        assert(self.elem == .inline_composite);
+        return .{
+            .msg = self.msg,
+            .seg = self.seg,
+            .data_word = self.start + @as(u32, @intCast(self.elemBit(i) / word_bits)),
+            .data_words = @intCast(self.data_bits / word_bits),
+            .ptr_count = self.ptr_count,
+        };
     }
 
     fn elementView(self: ListBuilder, i: u32) ElementView {
-        const byte = @as(usize, self.start) * 8 + self.elemByte(i);
-        const db = self.data_bits / 8;
-        return .{ .msg = self.msg, .seg = self.seg, .data_byte = byte, .data_bytes = db, .ptr_word = @intCast((byte + db) / 8), .ptr_count = self.ptr_count };
+        const elem_byte: usize = @intCast(self.elemBit(i) / 8);
+        const byte = @as(usize, self.start) * word_bytes + elem_byte;
+        const data_bytes = self.data_bits / 8;
+        return .{
+            .msg = self.msg,
+            .seg = self.seg,
+            .data_byte = byte,
+            .data_bytes = data_bytes,
+            .ptr_word = @intCast((byte + data_bytes) / word_bytes),
+            .ptr_count = self.ptr_count,
+        };
     }
 
     pub fn readData(self: ListBuilder, comptime T: type, i: u32) T {
         if (self.data_bits < @bitSizeOf(T)) return 0;
-        return readScalar(T, self.bytes(), @intCast(self.elemByte(i)), 0);
+        return readScalar(T, self.bytes(), self.elemBit(i) / 8, 0);
     }
 
     pub fn writeData(self: ListBuilder, comptime T: type, i: u32, value: T) void {
         if (self.data_bits < @bitSizeOf(T)) return;
-        const U = @Int(.unsigned, @bitSizeOf(T));
-        std.mem.writeInt(U, self.bytes()[self.elemByte(i)..][0..@sizeOf(T)], @bitCast(value), .little);
+        writeScalar(T, self.bytes(), self.elemBit(i) / 8, value, 0);
     }
 
     pub fn readBool(self: ListBuilder, i: u32) bool {
-        std.debug.assert(i < self.len);
-        if (self.data_bits == 0) return false;
-        const bit = @as(usize, i) * self.step_bits;
-        return (self.bytes()[bit / 8] >> @intCast(bit % 8)) & 1 == 1;
+        const bit = self.elemBit(i);
+        return self.data_bits != 0 and readBit(self.bytes(), bit);
     }
 
     pub fn writeBool(self: ListBuilder, i: u32, value: bool) void {
-        std.debug.assert(i < self.len);
-        if (self.data_bits == 0) return;
-        const bit = @as(usize, i) * self.step_bits;
-        const mask: u8 = @as(u8, 1) << @intCast(bit % 8);
-        const b = &self.bytes()[bit / 8];
-        if (value) b.* |= mask else b.* &= ~mask;
+        const bit = self.elemBit(i);
+        if (self.data_bits != 0) writeBit(self.bytes(), bit, value);
     }
 
     pub fn getPointer(self: ListBuilder, i: u32) PointerBuilder {
-        std.debug.assert(self.ptr_count > 0);
-        const byte = @as(usize, self.start) * 8 + self.elemByte(i) + self.data_bits / 8;
-        return .{ .msg = self.msg, .seg = self.seg, .word = @intCast(byte / 8) };
+        assert(self.ptr_count > 0);
+        return self.elementView(i).getPointer(0);
     }
 };

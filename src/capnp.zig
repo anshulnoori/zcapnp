@@ -66,7 +66,10 @@ pub fn List(comptime E: type) type {
 
 fn kindOf(comptime E: type) ?Kind {
     return switch (@typeInfo(E)) {
-        .@"struct" => if (@hasDecl(E, "capnp_kind")) E.capnp_kind else @compileError(@typeName(E) ++ " is not a Cap'n Proto type"),
+        .@"struct" => if (@hasDecl(E, "capnp_kind"))
+            E.capnp_kind
+        else
+            @compileError(@typeName(E) ++ " is not a Cap'n Proto type"),
         else => null,
     };
 }
@@ -97,14 +100,19 @@ pub fn readList(comptime E: type, p: PointerReader, default: ?[]const u8) Error!
 
 /// Starts a list of `n` elements of `E` at `p`.
 pub fn initList(comptime E: type, p: PointerBuilder, n: u32) Error!ListBuilder(E) {
-    if (comptime elementSize(E) == .inline_composite) return .{ .raw = try p.initStructList(n, E.data_words, E.ptr_count) };
-    return .{ .raw = try p.initList(elementSize(E), n) };
+    const es = comptime elementSize(E);
+    if (es == .inline_composite) {
+        return .{ .raw = try p.initStructList(n, E.data_words, E.ptr_count) };
+    }
+    return .{ .raw = try p.initList(es, n) };
 }
 
 /// Returns the list of `E` at `p`, a copy of `default` when `p` is null.
 pub fn getList(comptime E: type, p: PointerBuilder, default: ?[]const u8) Error!ListBuilder(E) {
     const es = comptime elementSize(E);
-    if (es == .inline_composite) return .{ .raw = try p.getList(es, E.data_words, E.ptr_count, default) };
+    if (es == .inline_composite) {
+        return .{ .raw = try p.getList(es, E.data_words, E.ptr_count, default) };
+    }
     return .{ .raw = try p.getList(es, 0, 0, default) };
 }
 
