@@ -204,6 +204,48 @@ pub fn ListBuilder(comptime E: type) type {
     };
 }
 
+/// Reads what `p` points to as `T`: a generated struct, `Text`, `Data`, or a
+/// `List`. This is how to read an `AnyPointer` field.
+pub fn readAs(comptime T: type, p: PointerReader) Error!ReaderOf(T) {
+    return switch (comptime kindOf(T).?) {
+        .@"struct" => .{ ._r = try p.getStruct(null) },
+        .text => p.getText(""),
+        .data => p.getData(""),
+        .list => readList(T.Elem, p, null),
+        .any_pointer => p,
+    };
+}
+
+/// Returns what `p` points to as `T`, as `readAs` does for builders.
+pub fn getAs(comptime T: type, p: PointerBuilder) Error!BuilderOf(T) {
+    return switch (comptime kindOf(T).?) {
+        .@"struct" => .{ ._b = try p.getStruct(T.data_words, T.ptr_count, null) },
+        .text => p.getText(""),
+        .data => p.getData(""),
+        .list => getList(T.Elem, p, null),
+        .any_pointer => p,
+    };
+}
+
+/// Starts a struct of type `T` at `p`.
+pub fn initAs(comptime T: type, p: PointerBuilder) Error!T.Builder {
+    return .{ ._b = try p.initStruct(T.data_words, T.ptr_count) };
+}
+
+fn ReaderOf(comptime T: type) type {
+    return switch (kindOf(T).?) {
+        .text, .data => []const u8,
+        else => T.Reader,
+    };
+}
+
+fn BuilderOf(comptime T: type) type {
+    return switch (kindOf(T).?) {
+        .text, .data => []const u8,
+        else => T.Builder,
+    };
+}
+
 /// Reads a struct constant from its encoding, which the code generator
 /// emitted and is trusted.
 pub fn readConstStruct(comptime T: type, bytes: []const u8) T.Reader {

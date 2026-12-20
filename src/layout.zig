@@ -567,10 +567,55 @@ pub const PointerBuilder = struct {
         return self.get() == 0;
     }
 
-    /// Sets the pointer to null. The object it pointed to stays in the
-    /// message as unused space.
+    /// Sets the pointer to null and zeroes what it pointed to, which stays
+    /// in the message as unused space.
     pub fn clear(self: PointerBuilder) void {
+        self.zeroTarget();
         self.set(0);
+    }
+
+    /// Zeroes the object the pointer points to, its landing pads, and
+    /// everything it points to in turn, so replaced data never reaches the
+    /// output.
+    fn zeroTarget(self: PointerBuilder) void {
+        const w = self.get();
+        if (w == 0 or kindOf(w) == 3) return;
+        const t = self.resolve().?;
+        if (kindOf(w) == 2) {
+            const pad_words: usize = if (w & 4 == 0) 1 else 2;
+            @memset(self.msg.bytes(@intCast(w >> 32))[((w >> 3) & 0x1fff_ffff) * 8 ..][0 .. pad_words * 8], 0);
+        }
+        const b = self.msg.bytes(t.seg);
+        var words: usize = undefined;
+        if (kindOf(t.tag) == 0) {
+            const dw = structDataWords(t.tag);
+            const pc = structPtrCount(t.tag);
+            for (0..pc) |i| (PointerBuilder{ .msg = self.msg, .seg = t.seg, .word = t.start + dw + @as(u32, @intCast(i)) }).zeroTarget();
+            words = @as(usize, dw) + pc;
+        } else {
+            const es: ElementSize = @fromBackingInt(@as(u3, @truncate(t.tag >> 32)));
+            const n: usize = @intCast(t.tag >> 35);
+            switch (es) {
+                .pointer => {
+                    for (0..n) |i| (PointerBuilder{ .msg = self.msg, .seg = t.seg, .word = t.start + @as(u32, @intCast(i)) }).zeroTarget();
+                    words = n;
+                },
+                .inline_composite => {
+                    const tag = wordAt(b, t.start);
+                    const dw = structDataWords(tag);
+                    const pc = structPtrCount(tag);
+                    const count: usize = @intCast((tag >> 2) & 0x3fff_ffff);
+                    for (0..count) |e| for (0..pc) |i| (PointerBuilder{
+                        .msg = self.msg,
+                        .seg = t.seg,
+                        .word = t.start + 1 + @as(u32, @intCast(e * (@as(usize, dw) + pc) + dw + i)),
+                    }).zeroTarget();
+                    words = n + 1;
+                },
+                else => words = (n * dataBitsPerElement(es) + 63) / 64,
+            }
+        }
+        @memset(b[@as(usize, t.start) * 8 ..][0 .. words * 8], 0);
     }
 
     fn writeNear(self: PointerBuilder, target: u32, tag: u64) void {
@@ -583,6 +628,7 @@ pub const PointerBuilder = struct {
     /// When the pointer's segment is full, the object goes elsewhere behind a
     /// landing pad.
     fn alloc(self: PointerBuilder, words: u64, tag: u64) Error!Loc {
+        self.zeroTarget();
         const m = self.msg;
         if (words <= max_segment_words and m.hasRoom(self.seg, words)) {
             const loc = m.bump(self.seg, @intCast(words));
@@ -619,6 +665,7 @@ pub const PointerBuilder = struct {
 
     pub fn initStruct(self: PointerBuilder, data_words: u16, ptr_count: u16) Error!StructBuilder {
         if (data_words == 0 and ptr_count == 0) {
+            self.zeroTarget();
             self.set(zero_sized_struct);
             return .{ .msg = self.msg, .seg = self.seg, .data_word = self.word, .data_words = 0, .ptr_count = 0 };
         }
@@ -647,6 +694,7 @@ pub const PointerBuilder = struct {
             .ptr_count = structPtrCount(t.tag),
         };
         if (old.data_words >= data_words and old.ptr_count >= ptr_count) return old;
+        self.set(0); // detach, so initStruct does not zero the old struct yet
         const new = try self.initStruct(@max(data_words, old.data_words), @max(ptr_count, old.ptr_count));
         try upgradeElement(new, old.view());
         @memset(self.msg.bytes(old.seg)[@as(usize, old.data_word) * 8 ..][0 .. (@as(usize, old.data_words) + old.ptr_count) * 8], 0);
@@ -737,8 +785,11 @@ pub const PointerBuilder = struct {
         // Move each element into a list of structs of the current size.
         const ndw: u16 = @max(data_words, @as(u16, @intCast((lb.data_bits + 63) / 64)));
         const npc: u16 = @max(ptr_count, lb.ptr_count);
+        self.set(0); // detach, so initStructList does not zero the old list yet
         const new = try self.initStructList(lb.len, ndw, npc);
         for (0..lb.len) |i| try upgradeElement(new.getStruct(@intCast(i)), lb.elementView(@intCast(i)));
+        const old_words = if (wire == .inline_composite) @as(usize, @truncate(t.tag >> 35)) + 1 else (@as(usize, lb.len) * lb.step_bits + 63) / 64;
+        @memset(self.msg.bytes(t.seg)[@as(usize, t.start) * 8 ..][0 .. old_words * 8], 0);
         return new;
     }
 
@@ -765,14 +816,26 @@ pub const PointerBuilder = struct {
         return self.msg.bytes(t.seg)[@as(usize, t.start) * 8 ..][0..@intCast(t.tag >> 35)];
     }
 
+    /// Returns the text, first copying a non-empty `default` into the
+    /// message when the pointer is null, as the C++ implementation does.
     pub fn getText(self: PointerBuilder, default: []const u8) Error![]const u8 {
-        const b = (try self.getBytes()) orelse return default;
+        const b = (try self.getBytes()) orelse {
+            if (default.len == 0) return default;
+            try self.setText(default);
+            return self.getText("");
+        };
         if (b.len == 0 or b[b.len - 1] != 0) return error.InvalidText;
         return b[0 .. b.len - 1];
     }
 
+    /// Returns the data, first copying a non-empty `default` into the
+    /// message when the pointer is null.
     pub fn getData(self: PointerBuilder, default: []const u8) Error![]const u8 {
-        return (try self.getBytes()) orelse default;
+        return (try self.getBytes()) orelse {
+            if (default.len == 0) return default;
+            try self.setData(default);
+            return self.getData("");
+        };
     }
 
     /// Sets the pointer to a deep copy of what `src` points to. `src` may be
