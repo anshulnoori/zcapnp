@@ -64,6 +64,11 @@ const Connection = struct {
     /// The slot being read into, and how many bytes of it hold data.
     read_slot: u32 = none,
     read_bytes: u32 = 0,
+    /// The start of the next frame, left in a delivered frame's slot when
+    /// no slot was free to move it to. Reading waits until it moves.
+    tail_slot: u32 = none,
+    tail_start: u32 = 0,
+    tail_bytes: u32 = 0,
     reading: bool = false,
     /// The peer closed, or a read failed.
     read_ended: bool = false,
@@ -136,8 +141,7 @@ pub fn attach(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16
 
 /// Stops the loop once every connection closed. Any task.
 pub fn shutdown(driver: *UringDriver, io: Io) void {
-    driver.vat.inbox.close(io);
-    wake(driver);
+    driver.vat.post_uncancelable(io, .shutdown);
 }
 
 /// The loop: runs the vat until `shutdown` and every connection closed.
@@ -236,7 +240,12 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         .free, .attaching => return,
         .open, .closing => {},
     }
-    if (c.state == .open and !c.reading and !c.read_ended) try driver.queue_read(ring, c, session);
+    if (c.tail_slot != none) {
+        if (c.state == .open) driver.move_tail(c, session) else driver.release_tail(c);
+    }
+    if (c.state == .open and !c.reading and !c.read_ended and c.tail_slot == none) {
+        try driver.queue_read(ring, c, session);
+    }
     if (!c.writing) {
         if (c.write_count > 0) {
             // The rest of a short write.
@@ -408,17 +417,46 @@ fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
         // Part of the next frame came with this one: move it to a new slot,
         // so this one holds exactly one frame.
         const tail = c.read_bytes - size;
+        const slot = c.read_slot;
         var next: u32 = none;
         if (tail > 0) {
-            // Out of slots: keep both in this one, and retry next turn.
-            next = take_slot(vat) orelse return;
+            next = take_slot(vat) orelse {
+                // Out of slots: deliver the frame now, and keep the buffer
+                // until a slot frees up to move the tail to.
+                vat.slot_hold(slot);
+                c.tail_slot = slot;
+                c.tail_start = size;
+                c.tail_bytes = tail;
+                c.read_slot = none;
+                c.read_bytes = 0;
+                return vat.apply(.{ .frame = .{ .session = session, .slot = slot } });
+            };
             @memcpy(vat.slot_bytes(next)[0..tail], bytes[size..][0..tail]);
         }
-        const slot = c.read_slot;
         c.read_slot = next;
         c.read_bytes = tail;
         vat.apply(.{ .frame = .{ .session = session, .slot = slot } });
     }
+}
+
+/// Moves a tail left in a held slot to a fresh slot, once one is free.
+fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
+    const vat = driver.vat;
+    assert(c.read_slot == none);
+    const next = take_slot(vat) orelse return; // Retried next turn.
+    const held = vat.slots[c.tail_slot].bytes;
+    @memcpy(vat.slot_bytes(next)[0..c.tail_bytes], held[c.tail_start..][0..c.tail_bytes]);
+    c.read_slot = next;
+    c.read_bytes = c.tail_bytes;
+    driver.release_tail(c);
+    driver.deliver_frames(c, session);
+}
+
+fn release_tail(driver: *UringDriver, c: *Connection) void {
+    if (c.tail_slot == none) return;
+    driver.vat.apply(.{ .written = c.tail_slot });
+    c.tail_slot = none;
+    c.tail_bytes = 0;
 }
 
 /// The peer sent a frame this vat will not read: ends the connection.
@@ -441,6 +479,7 @@ fn close(driver: *UringDriver, c: *Connection, session: u16) void {
     assert(c.state == .closing);
     assert(c.write_count == 0 and c.carry == none);
     driver.release_read_slot(c);
+    driver.release_tail(c);
     _ = linux.close(c.fd);
     c.* = .{};
     driver.vat.apply(.{ .closed = session });
