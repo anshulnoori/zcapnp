@@ -1885,6 +1885,14 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
         // and its question id stays taken until then.
         @atomicStore(bool, &p.canceled, true, .monotonic);
         p.answer.?.finished = true;
+        // A call forwarded to a peer that nobody else waits on is canceled
+        // there now, as in `rpc.c++`. Its `Return` then finds no promise.
+        if (p.route == .question and p.refs.load(.acquire) == 1) {
+            const q = p.route.question;
+            p.route = .none;
+            vat.question_release(q.session, q.question);
+            vat.complete(index, none, .init(.failed, "canceled"));
+        }
         return;
     }
     if (finish.get_release_result_caps() and p.returned) {
@@ -2131,7 +2139,10 @@ fn write_cap_table(
     const list = try payload.init_cap_table(@intCast(caps.len));
     for (caps, 0..) |c, i| {
         vat.write_descriptor(session, c, list.get(@intCast(i))) catch |err| {
-            // The message will not go out: take back the exports it added.
+            // The message will not go out: take back the exports it added,
+            // unless resolving a pipeline aborted the session, whose
+            // teardown already released them.
+            if (vat.sessions[session].state != .open) return error.Disconnected;
             vat.unexport_descriptors(session, list, @intCast(i));
             return err;
         };
@@ -2152,6 +2163,25 @@ fn unexport_descriptors(vat: *Vat, session: u16, list: anytype, count: u32) void
         };
         vat.export_unref(session, @intCast(id), 1);
     }
+}
+
+/// Whether client `from` is `to` or forwards to it, through embargoes too:
+/// an embargo holds calls but still forwards them once it lifts.
+fn forwards_to(vat: *Vat, from: u32, to: u32) bool {
+    var at = from;
+    var hops: u32 = 0;
+    while (hops <= vat.clients.len) : (hops += 1) {
+        if (at == to) return true;
+        switch (vat.clients[at].kind) {
+            .forward => |next| at = next,
+            .pipeline => |pl| {
+                if (vat.promises[pl.promise].state != .done) return false;
+                vat.resolve_pipeline(at);
+            },
+            else => return false,
+        }
+    }
+    unreachable;
 }
 
 /// The client `index` resolves to, following forwards but stopping at an
@@ -2222,6 +2252,7 @@ fn write_export(
 /// reference to the same id, as the peer expects.
 fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u16 {
     const s = &vat.sessions[session];
+    if (s.state != .open) return error.Disconnected;
     if (s.export_ids.get(index)) |id| {
         s.exports[id].refs += 1;
         return id;
@@ -2417,10 +2448,12 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     }
     // A promise cannot resolve to itself, directly or through others: the
     // forward would loop.
-    if (!resolution.is_null() and vat.final_client(resolution.index) == index) {
+    if (!resolution.is_null() and vat.forwards_to(resolution.index, index)) {
         vat.client_unref(resolution);
         return vat.violate("promise resolved to itself");
     }
+    // Resolving a pipeline on the way may have aborted this session.
+    if (s.state != .open) return vat.client_unref(resolution);
     const e = &vat.clients[index];
     if (failure) |f| {
         e.kind = .{ .broken = f };

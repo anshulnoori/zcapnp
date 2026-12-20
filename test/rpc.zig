@@ -823,7 +823,14 @@ const Raw = struct {
         c.set_question_id(call.question);
         c.set_interface_id(call.interface_id);
         c.set_method_id(call.method_id);
-        (try c.init_target()).set_imported_cap(call.target);
+        const target = try c.init_target();
+        if (call.promised) |question| {
+            const pa = try target.init_promised_answer();
+            pa.set_question_id(question);
+            (try pa.init_transform(1)).get(0).set_get_pointer_field(0);
+        } else {
+            target.set_imported_cap(call.target);
+        }
         if (call.yourself) c.get_send_results_to().set_yourself();
         const params = try c.init_params();
         const content = try params.get_content().init_struct(0, @intCast(call.caps.len));
@@ -841,15 +848,16 @@ const Raw = struct {
         try raw.send_message(io, &msg);
     }
 
-    /// Sends a `Resolve` of promise `id` to the peer's export `to`, or to an
+    /// Sends a `Resolve` of promise `id` to the capability `to`, or to an
     /// exception when `to` is null.
-    fn send_resolve(raw: *Raw, io: Io, id: u32, to: ?u32) !void {
+    fn send_resolve(raw: *Raw, io: Io, id: u32, to: ?Descriptor) !void {
         var msg: capnp.MessageBuilder = .init(testing.allocator);
         defer msg.deinit();
         const r = try (try msg.init_root(rpc.wire.Message)).init_resolve();
         r.set_promise_id(id);
-        if (to) |export_id| {
-            (try r.init_cap()).set_sender_hosted(export_id);
+        if (to) |d| switch (d) {
+            .sender_hosted => |e| (try r.init_cap()).set_sender_hosted(e),
+            .receiver_hosted => |e| (try r.init_cap()).set_receiver_hosted(e),
         } else {
             try (try r.init_exception()).set_reason("broken");
         }
@@ -926,7 +934,11 @@ const CallSpec = struct {
     method_id: u16,
     caps: []const union(enum) { sender_hosted: u32, sender_promise: u32 } = &.{},
     yourself: bool = false,
+    /// Targets field 0 of this question's results instead of `target`.
+    promised: ?u32 = null,
 };
+
+const Descriptor = union(enum) { sender_hosted: u32, receiver_hosted: u32 };
 
 /// A vat no actor runs, for minting a client to put in a hand-built
 /// message: only its cap table's descriptors reach the peer.
@@ -1086,6 +1098,29 @@ const RawMoreStuff = struct {
         r.minter.deinit();
     }
 
+    /// A second hand-driven connection to the same vat. Only its stream
+    /// and reader are used.
+    fn second(r: *RawMoreStuff, io: Io) !*Raw {
+        const b = try testing.allocator.create(Raw);
+        errdefer testing.allocator.destroy(b);
+        b.* = .{
+            .node = undefined,
+            .stream = undefined,
+            .reader = undefined,
+            .session = undefined,
+        };
+        const b_stream, const vat_stream = try loopback(io);
+        b.stream = b_stream;
+        b.reader = b_stream.reader(io, &b.read_buffer);
+        b.session = try r.raw.node.attach(io, &r.raw.connections, vat_stream);
+        return b;
+    }
+
+    fn second_end(_: *RawMoreStuff, io: Io, b: *Raw) void {
+        b.stream.close(io);
+        testing.allocator.destroy(b);
+    }
+
     fn call(r: *RawMoreStuff, io: Io, spec: CallSpec) !void {
         var s = spec;
         s.target = r.bootstrap;
@@ -1111,7 +1146,7 @@ fn test_resolve_to_itself_or_of_a_non_promise(driver: Driver) !void {
         });
         var held = try r.raw.next_return(1);
         held.deinit();
-        try r.raw.send_resolve(io, 5, if (promise) 5 else null);
+        try r.raw.send_resolve(io, 5, if (promise) .{ .sender_hosted = 5 } else null);
         if (promise) {
             // Before the fix, calling the self-forward looped forever.
             try r.call(io, .{
@@ -1308,19 +1343,8 @@ fn test_reexported_promise_resolves_with_its_import(driver: Driver) !void {
     held.deinit();
 
     // B, a second connection, gets the held promise.
-    const b = try testing.allocator.create(Raw);
-    defer testing.allocator.destroy(b);
-    b.* = .{
-        .node = undefined,
-        .stream = undefined,
-        .reader = undefined,
-        .session = undefined,
-    };
-    const b_stream, const vat_stream = try loopback(io);
-    b.stream = b_stream;
-    b.reader = b_stream.reader(io, &b.read_buffer);
-    _ = try a.raw.node.attach(io, &a.raw.connections, vat_stream);
-    defer b.stream.close(io);
+    const b = try a.second(io);
+    defer a.second_end(io, b);
     const bootstrap_b = try b.bootstrap_export(io);
     try b.send_call(io, &a.minter, .{
         .question = 1,
@@ -1359,6 +1383,134 @@ fn test_reexported_promise_resolves_with_its_import(driver: Driver) !void {
         try testing.expectEqual(rpc.wire.Resolve.Which.exception, r.which());
         break;
     }
+}
+
+/// A `Finish` for a call the vat forwarded back to the peer cancels the
+/// forwarded call: the peer gets `Finish` for it and `Return`, `canceled`.
+fn test_finish_cancels_a_forwarded_call(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    // Answer 1 holds the peer's export 7.
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(1);
+    echoed.deinit();
+    // A call on it goes back to the peer.
+    try r.raw.send_call(io, &r.minter, .{
+        .question = 2,
+        .target = 0,
+        .promised = 1,
+        .interface_id = t.TestCallOrder.type_id,
+        .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
+    });
+    const forwarded = try r.raw.next_call();
+    try r.raw.send_finish(io, 2, true);
+    try r.raw.send_bootstrap(io, 9);
+    var finished = false;
+    var canceled = false;
+    while (true) {
+        var m = (try r.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .finish => if ((try root.get_finish()).get_question_id() == forwarded) {
+                finished = true;
+            },
+            .@"return" => {
+                const ret = try root.get_return();
+                if (ret.get_answer_id() == 9) break;
+                if (ret.get_answer_id() == 2) {
+                    try testing.expectEqual(rpc.wire.Return.Which.canceled, ret.which());
+                    canceled = true;
+                }
+            },
+            else => {},
+        }
+    }
+    // Before the fix neither went out until the forwarded call returned.
+    try testing.expect(finished);
+    try testing.expect(canceled);
+}
+
+/// A `Resolve` must not close a cycle through an embargoed promise: A,
+/// promised by the first peer, resolves to the second peer's promise P2
+/// and is embargoed; P2 then resolves to A.
+fn test_resolve_cycle_through_an_embargo(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+    const bootstrap_b = try b.bootstrap_export(io);
+
+    // The vat holds A, promise 5 of the first peer, and exports it to B.
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 5 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+    const a_at_b = try get_held_promise(b, io, &a.minter, bootstrap_b, 1);
+    // Then it holds P2, promise 6 of B, and exports it to the first peer.
+    try b.send_call(io, &a.minter, .{
+        .question = 2,
+        .target = bootstrap_b,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 6 }},
+    });
+    held = try b.next_return(2);
+    held.deinit();
+    const p2_at_a = try get_held_promise(&a.raw, io, &a.minter, a.bootstrap, 2);
+    // B calls A, which the vat forwards to the first peer.
+    try b.send_call(io, &a.minter, .{
+        .question = 3,
+        .target = a_at_b,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    _ = try a.raw.next_call();
+    // A resolves to P2, so calls to A wait behind an embargo.
+    try a.raw.send_resolve(io, 5, .{ .receiver_hosted = p2_at_a });
+    // A round trip, so the vat applied it before B's resolve arrives.
+    try a.raw.send_bootstrap(io, 8);
+    var probe = try a.raw.next_return(8);
+    probe.deinit();
+    // P2 resolves to A before the embargo lifts.
+    try b.send_resolve(io, 6, .{ .receiver_hosted = a_at_b });
+    try b.expect_violation(io, 9);
+}
+
+/// Calls `getHeld` on `bootstrap` as `question` and returns the promise
+/// export it gives.
+fn get_held_promise(raw: *Raw, io: Io, minter: *Minter, bootstrap: u32, question: u32) !u32 {
+    try raw.send_call(io, minter, .{
+        .question = question,
+        .target = bootstrap,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_held.id,
+    });
+    var reply = try raw.next_return(question);
+    defer reply.deinit();
+    const r = try (try reply.get_root(rpc.wire.Message)).get_return();
+    const caps = try (try r.get_results()).get_cap_table();
+    try testing.expectEqual(1, caps.len());
+    const d = caps.get(0);
+    try testing.expectEqual(rpc.wire.CapDescriptor.Which.sender_promise, d.which());
+    return d.get_sender_promise();
 }
 
 /// Review follow-up 5: shutting a std.Io vat down ends its connections'
@@ -1456,6 +1608,14 @@ test "rejected Return fails its promise" {
 
 test "re-exported promise resolves with its import" {
     for (drivers) |driver| try test_reexported_promise_resolves_with_its_import(driver);
+}
+
+test "Finish cancels a forwarded call" {
+    for (drivers) |driver| try test_finish_cancels_a_forwarded_call(driver);
+}
+
+test "Resolve cycle through an embargo" {
+    for (drivers) |driver| try test_resolve_cycle_through_an_embargo(driver);
 }
 
 test "shutdown ends writers" {
