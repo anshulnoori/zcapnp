@@ -1947,6 +1947,24 @@ fn test_pipeline_cycle_freed_on_disconnect(driver: Driver) !void {
     try expect_freed_on_disconnect(io, &r.raw, 1);
 }
 
+/// A call that targets its own answer would wait on itself forever, and
+/// leak with its pipeline once the connection ends. Found by the fuzzer.
+fn test_call_on_its_own_answer(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.raw.send_call(io, &r.minter, .{
+        .question = 1,
+        .target = 0,
+        .promised = 1,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+    });
+    try r.raw.expect_violation(io, 9);
+    try expect_freed_on_disconnect(io, &r.raw, 1);
+}
+
 /// Ends the connection and expects the vat to free everything it held for
 /// it, keeping at most `clients` clients, such as its bootstrap's.
 fn expect_freed_on_disconnect(io: Io, raw: *Raw, clients: u32) !void {
@@ -2153,6 +2171,10 @@ test "pipeline resolved to itself" {
 
 test "pipelines resolved to each other" {
     for (drivers) |driver| try test_pipelines_resolved_to_each_other(driver);
+}
+
+test "call on its own answer" {
+    for (drivers) |driver| try test_call_on_its_own_answer(driver);
 }
 
 test "pipeline cycle freed on disconnect" {

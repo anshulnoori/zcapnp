@@ -1886,6 +1886,14 @@ fn handle_call(
         .yourself => true,
         else => return vat.violate("third-party calls are not supported"),
     };
+    // As in `rpc.c++`, which reads the target before it records the
+    // answer: a call cannot wait on its own result.
+    const target = try call.get_target();
+    if (target.which() == .promised_answer and
+        (try target.get_promised_answer()).get_question_id() == id)
+    {
+        return vat.violate("call targets its own answer");
+    }
     const p = (try vat.answer_start(session, id, elsewhere)) orelse
         return vat.reject_overloaded(session, id);
     const slot = &vat.slots[index];
@@ -1896,7 +1904,7 @@ fn handle_call(
     vat.read_cap_table(session, try call.get_params(), index) catch |err| {
         return vat.reject_call(session, index, err);
     };
-    slot.target = vat.read_target(session, try call.get_target()) catch |err| {
+    slot.target = vat.read_target(session, target) catch |err| {
         return vat.reject_call(session, index, err);
     };
     if (vat.sessions[session].state != .open) {
