@@ -1913,6 +1913,57 @@ const Fuzzer = struct {
     }
 };
 
+/// P10: two answers the peer returned as pipelines on each other must not
+/// keep each other alive once the connection ends.
+fn test_pipeline_cycle_freed_on_disconnect(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(1);
+    echoed.deinit();
+    var forwarded: [2]u32 = undefined;
+    for ([_]u32{ 2, 3 }, 0..) |question, i| {
+        try r.raw.send_call(io, &r.minter, .{
+            .question = question,
+            .target = 0,
+            .promised = 1,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+        });
+        forwarded[i] = try r.raw.next_call();
+    }
+    try r.raw.send_return_cap(io, &r.minter, forwarded[0], .{ .receiver_answer = 3 });
+    try r.raw.send_finish(io, 3, true);
+    try r.raw.send_return_cap(io, &r.minter, forwarded[1], .{ .receiver_answer = 2 });
+    // Before the fix, two clients, two promises, and two slots leaked.
+    try expect_freed_on_disconnect(io, &r.raw, 1);
+}
+
+/// Ends the connection and expects the vat to free everything it held for
+/// it, keeping at most `clients` clients, such as its bootstrap's.
+fn expect_freed_on_disconnect(io: Io, raw: *Raw, clients: u32) !void {
+    // The vat may have closed the connection already.
+    raw.stream.shutdown(io, .both) catch {};
+    const vat = &raw.node.vat;
+    var u: rpc.Vat.Usage = .{};
+    for (0..500) |_| {
+        u = try vat.usage(io);
+        if (u.sessions == 0 and u.promises == 0 and u.big_slots == 0 and
+            u.control_slots == 0 and u.clients <= clients) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    std.debug.print("still held after disconnect: {any}\n", .{u});
+    return error.Leaked;
+}
+
 /// A `Resolve` must not close a cycle through an embargoed promise: A,
 /// promised by the first peer, resolves to the second peer's promise P2
 /// and is embargoed; P2 then resolves to A.
@@ -2102,6 +2153,10 @@ test "pipeline resolved to itself" {
 
 test "pipelines resolved to each other" {
     for (drivers) |driver| try test_pipelines_resolved_to_each_other(driver);
+}
+
+test "pipeline cycle freed on disconnect" {
+    for (drivers) |driver| try test_pipeline_cycle_freed_on_disconnect(driver);
 }
 
 test "Resolve cycle through an embargo" {
