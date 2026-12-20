@@ -289,7 +289,8 @@ test "packed: random corruption never crashes" {
         var r: std.Io.Reader = .fixed(copy);
         var msg = capnp.readPackedMessage(gpa, &r, .{ .traversal_limit_words = 1 << 16 }) catch continue;
         defer msg.deinit();
-        checkTestMessage(msg.getRoot(t.TestAllTypes) catch continue) catch {};
+        // Read everything without checking values, which corruption changes.
+        _ = capnp.totalSize(msg.reader.root()) catch {};
     }
 }
 
@@ -337,4 +338,8 @@ fn refAll(comptime T: type) void {
 
 test {
     _ = @import("encoding.zig");
+}
+
+test {
+    _ = @import("canonical.zig");
 }
