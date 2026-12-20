@@ -707,18 +707,37 @@ const Raw = struct {
     actors: Io.Group = .init,
     connections: Io.Group = .init,
     stream: Io.net.Stream,
+    /// One reader for the stream's life, so bytes it buffers are not lost.
+    reader: Io.net.Stream.Reader,
+    session: u16,
     read_buffer: [4096]u8 = undefined,
     write_buffer: [4096]u8 = undefined,
 
     fn init(raw: *Raw, io: Io, driver: Driver, bootstrap: ?rpc.Server) !void {
+        try raw.init_options(io, driver, bootstrap, Pair.options);
+    }
+
+    fn init_options(
+        raw: *Raw,
+        io: Io,
+        driver: Driver,
+        bootstrap: ?rpc.Server,
+        options: rpc.Options,
+    ) !void {
         raw.actors = .init;
         raw.connections = .init;
-        var options = Pair.options;
-        options.bootstrap = bootstrap;
-        try raw.node.start(io, driver, options, &raw.actors);
+        var o = options;
+        o.bootstrap = bootstrap;
+        try raw.node.start(io, driver, o, &raw.actors);
+        try raw.connect(io);
+    }
+
+    /// Opens a connection to the vat, as the hand-driven peer.
+    fn connect(raw: *Raw, io: Io) !void {
         const a, const b = try loopback(io);
         raw.stream = a;
-        _ = try raw.node.attach(io, &raw.connections, b);
+        raw.reader = a.reader(io, &raw.read_buffer);
+        raw.session = try raw.node.attach(io, &raw.connections, b);
     }
 
     fn deinit(raw: *Raw, io: Io) void {
@@ -742,25 +761,200 @@ const Raw = struct {
     }
 
     /// The next message from the vat, or null once it closed the connection.
-    fn receive(raw: *Raw, io: Io, r: *Io.net.Stream.Reader) !?capnp.Message {
-        _ = raw;
-        _ = io;
-        return capnp.read_message(testing.allocator, &r.interface, .{}) catch |err| switch (err) {
-            error.EndOfStream => null,
-            error.ReadFailed => null,
-            else => err,
+    fn next(raw: *Raw) !?capnp.Message {
+        const options: capnp.ReaderOptions = .{};
+        return capnp.read_message(testing.allocator, &raw.reader.interface, options) catch |err| {
+            return switch (err) {
+                error.EndOfStream, error.ReadFailed => null,
+                else => err,
+            };
         };
+    }
+
+    fn send_bootstrap(raw: *Raw, io: Io, question: u32) !void {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(question);
+        try raw.send_message(io, &msg);
+    }
+
+    /// Bootstraps the vat as question 0 and returns the export id it gives.
+    fn bootstrap_export(raw: *Raw, io: Io) !u32 {
+        try raw.send_bootstrap(io, 0);
+        var reply = try raw.next_return(0);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        const caps = try (try ret.get_results()).get_cap_table();
+        try testing.expectEqual(1, caps.len());
+        return caps.get(0).get_sender_hosted();
+    }
+
+    /// Skips messages up to the `Return` for `answer`.
+    fn next_return(raw: *Raw, answer: u32) !capnp.Message {
+        while (true) {
+            var m = (try raw.next()) orelse return error.ConnectionClosed;
+            const root = try m.get_root(rpc.wire.Message);
+            if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == answer) {
+                return m;
+            }
+            m.deinit();
+        }
+    }
+
+    fn send_finish(raw: *Raw, io: Io, question: u32, release: bool) !void {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const finish = try (try msg.init_root(rpc.wire.Message)).init_finish();
+        finish.set_question_id(question);
+        finish.set_release_result_caps(release);
+        try raw.send_message(io, &msg);
+    }
+
+    /// Sends a call on export `target` whose params are a struct with one
+    /// capability pointer for each of `caps`, in order.
+    fn send_call(raw: *Raw, io: Io, minter: *Minter, call: CallSpec) !void {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        var buffer: [8]rpc.Client = undefined;
+        var table: capnp.CapTable = .{ .clients = &buffer };
+        msg.cap_table = &table;
+        defer for (table.items()) |c| c.release(io);
+        const c = try (try msg.init_root(rpc.wire.Message)).init_call();
+        c.set_question_id(call.question);
+        c.set_interface_id(call.interface_id);
+        c.set_method_id(call.method_id);
+        (try c.init_target()).set_imported_cap(call.target);
+        if (call.yourself) c.get_send_results_to().set_yourself();
+        const params = try c.init_params();
+        const content = try params.get_content().init_struct(0, @intCast(call.caps.len));
+        for (call.caps, 0..) |_, i| {
+            try content.get_pointer(@intCast(i)).set_capability(minter.client);
+        }
+        const descriptors = try params.init_cap_table(@intCast(call.caps.len));
+        for (call.caps, 0..) |cap, i| {
+            const d = descriptors.get(@intCast(i));
+            switch (cap) {
+                .sender_hosted => |id| d.set_sender_hosted(id),
+                .sender_promise => |id| d.set_sender_promise(id),
+            }
+        }
+        try raw.send_message(io, &msg);
+    }
+
+    /// Sends a `Resolve` of promise `id` to the peer's export `to`, or to an
+    /// exception when `to` is null.
+    fn send_resolve(raw: *Raw, io: Io, id: u32, to: ?u32) !void {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const r = try (try msg.init_root(rpc.wire.Message)).init_resolve();
+        r.set_promise_id(id);
+        if (to) |export_id| {
+            (try r.init_cap()).set_sender_hosted(export_id);
+        } else {
+            try (try r.init_exception()).set_reason("broken");
+        }
+        try raw.send_message(io, &msg);
+    }
+
+    /// Answers question `question` with one capability: export `id` of
+    /// this peer.
+    fn send_return_cap(raw: *Raw, io: Io, minter: *Minter, question: u32, id: u32) !void {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        var buffer: [1]rpc.Client = undefined;
+        var table: capnp.CapTable = .{ .clients = &buffer };
+        msg.cap_table = &table;
+        defer for (table.items()) |c| c.release(io);
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(question);
+        const results = try ret.init_results();
+        try results.get_content().set_capability(minter.client);
+        (try results.init_cap_table(1)).get(0).set_sender_hosted(id);
+        try raw.send_message(io, &msg);
+    }
+
+    /// Waits for the vat's next `Call` and returns its question id.
+    fn next_call(raw: *Raw) !u32 {
+        while (true) {
+            var m = (try raw.next()) orelse return error.ConnectionClosed;
+            defer m.deinit();
+            const root = try m.get_root(rpc.wire.Message);
+            if (root.which() == .call) return (try root.get_call()).get_question_id();
+        }
+    }
+
+    /// Waits for the vat's next `Bootstrap` and returns its question id.
+    fn next_bootstrap(raw: *Raw) !u32 {
+        while (true) {
+            var m = (try raw.next()) orelse return error.ConnectionClosed;
+            defer m.deinit();
+            const root = try m.get_root(rpc.wire.Message);
+            if (root.which() == .bootstrap) return (try root.get_bootstrap()).get_question_id();
+        }
+    }
+
+    /// Expects the vat to abort the connection for a protocol violation the
+    /// test just sent. A probe `Bootstrap` behind it would get its `Return`
+    /// if the vat let the violation pass, which fails the test instead of
+    /// hanging it.
+    fn expect_violation(raw: *Raw, io: Io, probe: u32) !void {
+        // The vat may have closed the connection already.
+        raw.send_bootstrap(io, probe) catch {};
+        while (try raw.next()) |m| {
+            var reply = m;
+            defer reply.deinit();
+            const root = try reply.get_root(rpc.wire.Message);
+            switch (root.which()) {
+                .abort => {
+                    try testing.expectEqual(null, try raw.next());
+                    return;
+                },
+                .@"return" => if ((try root.get_return()).get_answer_id() == probe) {
+                    return error.ViolationAccepted;
+                },
+                else => {},
+            }
+        }
+        return error.ClosedWithoutAbort;
+    }
+};
+
+const CallSpec = struct {
+    question: u32,
+    target: u32,
+    interface_id: u64,
+    method_id: u16,
+    caps: []const union(enum) { sender_hosted: u32, sender_promise: u32 } = &.{},
+    yourself: bool = false,
+};
+
+/// A vat no actor runs, for minting a client to put in a hand-built
+/// message: only its cap table's descriptors reach the peer.
+const Minter = struct {
+    vat: rpc.Vat,
+    impl: TestInterfaceImpl,
+    count: Counter = .init(0),
+    client: rpc.Client,
+
+    fn init(m: *Minter, io: Io) !void {
+        try m.vat.init(testing.allocator, io, Pair.options);
+        m.count = .init(0);
+        m.impl = .{ .call_count = &m.count };
+        m.client = try m.vat.local_client(io, rpc.Server.of(TestInterface, &m.impl));
+    }
+
+    fn deinit(m: *Minter) void {
+        m.vat.deinit();
     }
 };
 
 /// The vat answers a protocol violation with `Abort`, then closes.
-fn expect_abort(io: Io, raw: *Raw) !void {
-    var r = raw.stream.reader(io, &raw.read_buffer);
-    var reply = (try raw.receive(io, &r)) orelse return error.TestUnexpectedResult;
+fn expect_abort(raw: *Raw) !void {
+    var reply = (try raw.next()) orelse return error.TestUnexpectedResult;
     defer reply.deinit();
     const root = try reply.get_root(rpc.wire.Message);
     try testing.expectEqual(rpc.wire.Message.Which.abort, root.which());
-    try testing.expectEqual(null, try raw.receive(io, &r));
+    try testing.expectEqual(null, try raw.next());
 }
 
 fn test_abort(driver: Driver) !void {
@@ -776,7 +970,14 @@ fn test_abort(driver: Driver) !void {
     ret.set_answer_id(1234);
     ret.set_canceled();
     try raw.send_message(io, &msg);
-    try expect_abort(io, &raw);
+    try expect_abort(&raw);
+}
+
+fn drain(raw: *Raw) !void {
+    while (try raw.next()) |m| {
+        var reply = m;
+        reply.deinit();
+    }
 }
 
 fn test_untrusted_peer_too_many_segments(driver: Driver) !void {
@@ -789,12 +990,8 @@ fn test_untrusted_peer_too_many_segments(driver: Driver) !void {
     var header: [8]u8 = @splat(0);
     std.mem.writeInt(u32, header[0..4], 999, .little);
     try raw.send(io, &header);
-    var r = raw.stream.reader(io, &raw.read_buffer);
     // The vat drops a connection whose framing it cannot trust.
-    while (try raw.receive(io, &r)) |m| {
-        var reply = m;
-        reply.deinit();
-    }
+    try drain(&raw);
 }
 
 fn test_untrusted_peer_frame_larger_than_a_slot(driver: Driver) !void {
@@ -806,11 +1003,7 @@ fn test_untrusted_peer_frame_larger_than_a_slot(driver: Driver) !void {
     var header: [8]u8 = @splat(0);
     std.mem.writeInt(u32, header[4..8], Pair.options.message_bytes_max / 8 + 1, .little);
     try raw.send(io, &header);
-    var r = raw.stream.reader(io, &raw.read_buffer);
-    while (try raw.receive(io, &r)) |m| {
-        var reply = m;
-        reply.deinit();
-    }
+    try drain(&raw);
 }
 
 /// `Finish` with `releaseResultCaps` drops what the `Return` exported, as
@@ -823,25 +1016,8 @@ fn test_finish_releases_result_caps(driver: Driver) !void {
         var raw: Raw = undefined;
         try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
         defer raw.deinit(io);
-        var r = raw.stream.reader(io, &raw.read_buffer);
-
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
-        defer msg.deinit();
-        (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
-        try raw.send_message(io, &msg);
-        var reply = (try raw.receive(io, &r)) orelse return error.TestUnexpectedResult;
-        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
-        const caps = try (try ret.get_results()).get_cap_table();
-        try testing.expectEqual(1, caps.len());
-        const id = caps.get(0).get_sender_hosted();
-        reply.deinit();
-
-        var finish_msg: capnp.MessageBuilder = .init(testing.allocator);
-        defer finish_msg.deinit();
-        const finish = try (try finish_msg.init_root(rpc.wire.Message)).init_finish();
-        finish.set_question_id(0);
-        finish.set_release_result_caps(release);
-        try raw.send_message(io, &finish_msg);
+        const id = try raw.bootstrap_export(io);
+        try raw.send_finish(io, 0, release);
 
         var release_msg: capnp.MessageBuilder = .init(testing.allocator);
         defer release_msg.deinit();
@@ -852,19 +1028,13 @@ fn test_finish_releases_result_caps(driver: Driver) !void {
 
         if (release) {
             // The export is gone, so releasing it again breaks the protocol.
-            try expect_abort(io, &raw);
+            try raw.expect_violation(io, 1);
         } else {
             // The release was valid: the session survives it and still
             // answers.
-            var again: capnp.MessageBuilder = .init(testing.allocator);
-            defer again.deinit();
-            (try (try again.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(1);
-            try raw.send_message(io, &again);
-            var answer = (try raw.receive(io, &r)) orelse return error.TestUnexpectedResult;
-            defer answer.deinit();
-            const root = try answer.get_root(rpc.wire.Message);
-            try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
-            try testing.expectEqual(1, (try root.get_return()).get_answer_id());
+            try raw.send_bootstrap(io, 1);
+            var answer = try raw.next_return(1);
+            answer.deinit();
         }
     }
 }
@@ -885,7 +1055,331 @@ fn test_untrusted_peer_call_to_an_unknown_import(driver: Driver) !void {
     try raw.send_message(io, &msg);
 
     // An unknown import is a protocol error in C++: the vat aborts.
-    try expect_abort(io, &raw);
+    try expect_abort(&raw);
+}
+
+const MoreStuff = t.TestMoreStuff;
+
+/// A `TestMoreStuff` vat driven by hand: its bootstrap export, and the
+/// minter for capabilities the test sends it.
+const RawMoreStuff = struct {
+    raw: Raw,
+    impl: TestMoreStuffImpl,
+    count: Counter,
+    minter: Minter,
+    bootstrap: u32,
+
+    fn init(r: *RawMoreStuff, io: Io, driver: Driver, options: rpc.Options) !void {
+        r.count = .init(0);
+        r.impl = .{ .io = io, .call_count = &r.count };
+        try r.minter.init(io);
+        errdefer r.minter.deinit();
+        const server = rpc.Server.of(MoreStuff, &r.impl);
+        try r.raw.init_options(io, driver, server, options);
+        r.impl.vat = &r.raw.node.vat;
+        r.bootstrap = try r.raw.bootstrap_export(io);
+    }
+
+    fn deinit(r: *RawMoreStuff, io: Io) void {
+        r.impl.deinit();
+        r.raw.deinit(io);
+        r.minter.deinit();
+    }
+
+    fn call(r: *RawMoreStuff, io: Io, spec: CallSpec) !void {
+        var s = spec;
+        s.target = r.bootstrap;
+        try r.raw.send_call(io, &r.minter, s);
+    }
+};
+
+/// Review blocker 1: a `Resolve` must not resolve a promise to itself, nor
+/// resolve an import that is not a promise (`rpc.c++` aborts on both).
+fn test_resolve_to_itself_or_of_a_non_promise(driver: Driver) !void {
+    const io = testing.io;
+    for ([_]bool{ true, false }) |promise| {
+        var r: RawMoreStuff = undefined;
+        try r.init(io, driver, Pair.options);
+        defer r.deinit(io);
+        // The vat holds import 5, a promise or not.
+        try r.call(io, .{
+            .question = 1,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.hold.id,
+            .caps = &.{if (promise) .{ .sender_promise = 5 } else .{ .sender_hosted = 5 }},
+        });
+        var held = try r.raw.next_return(1);
+        held.deinit();
+        try r.raw.send_resolve(io, 5, if (promise) 5 else null);
+        if (promise) {
+            // Before the fix, calling the self-forward looped forever.
+            try r.call(io, .{
+                .question = 2,
+                .target = 0,
+                .interface_id = MoreStuff.type_id,
+                .method_id = MoreStuff.Methods.call_held.id,
+            });
+        }
+        try r.raw.expect_violation(io, 9);
+    }
+}
+
+/// Review blocker 2: `takeFromOtherQuestion` may only name an answer that
+/// sent its results to its caller and finished.
+fn test_take_from_other_question_needs_a_finished_redirect(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    defer if (r.impl.never) |*d| d.fail(io, .init(.failed, "test over"));
+    // Answer 1 never finishes, and its results would go to its caller.
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.never_return.id,
+        .yourself = true,
+    });
+    const vat = &r.raw.node.vat;
+    const client = try vat.bootstrap(io, r.raw.session);
+    defer client.release(io);
+    const question = try r.raw.next_bootstrap();
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    ret.set_take_from_other_question(1);
+    try r.raw.send_message(io, &msg);
+    try r.raw.expect_violation(io, 9);
+}
+
+/// Waits for a call's result, failing instead of hanging after 5 s.
+fn wait_bounded(io: Io, promise: anytype) !void {
+    const vat = promise.raw.vat;
+    const event = &vat.promises[promise.raw.handle.index].event;
+    const timeout: Io.Timeout = .{ .duration = .{
+        .raw = .fromSeconds(5),
+        .clock = .awake,
+    } };
+    event.waitTimeout(io, timeout) catch |err| switch (err) {
+        error.Timeout => return error.PromiseNeverSettled,
+        else => |e| return e,
+    };
+}
+
+/// Review blocker 3: a question that got its `Return` before the connection
+/// ended must not name a question of the next connection on that session.
+fn test_returned_question_outlives_its_session(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+
+    const client = try raw.node.vat.bootstrap(io, raw.session);
+    const question = try raw.next_bootstrap();
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    _ = try ret.init_results();
+    try raw.send_message(io, &msg);
+    // A round trip, so the vat has the return before the connection ends.
+    try raw.send_bootstrap(io, 0);
+    var probe = try raw.next_return(0);
+    probe.deinit();
+
+    // The next connection reuses the session once the first is gone.
+    raw.stream.close(io);
+    try raw.connect(io);
+    // Dropping the promise of the old question must not touch the new
+    // session's questions.
+    client.release(io);
+    try raw.send_bootstrap(io, 0);
+    var reply = (try raw.next()) orelse return error.ConnectionClosed;
+    defer reply.deinit();
+    const root = try reply.get_root(rpc.wire.Message);
+    try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+}
+
+/// Review blocker 4: a `Finish` that arrives before the result still gets a
+/// `Return` (`canceled`), and the question id stays taken until then.
+fn test_finish_before_return_gets_canceled(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.never_return.id,
+    });
+    try r.raw.send_finish(io, 1, true);
+    // A round trip, so the method ran and the finish arrived.
+    try r.raw.send_bootstrap(io, 8);
+    var probe = try r.raw.next_return(8);
+    probe.deinit();
+    try testing.expect(r.impl.never.?.is_canceled());
+    r.impl.never.?.fail(io, .init(.failed, "canceled"));
+    r.impl.never = null;
+    // Its `Return` comes before the reply to a later probe.
+    try r.raw.send_bootstrap(io, 9);
+    while (true) {
+        var m = (try r.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() != .@"return") continue;
+        const ret = try root.get_return();
+        if (ret.get_answer_id() == 9) return error.NoCanceledReturn;
+        if (ret.get_answer_id() != 1) continue;
+        try testing.expectEqual(rpc.wire.Return.Which.canceled, ret.which());
+        break;
+    }
+    // Now the id is free again.
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = t.TestCallOrder.type_id,
+        .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
+    });
+    var again = try r.raw.next_return(1);
+    defer again.deinit();
+    const ret = try (try again.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+}
+
+/// Review blocker 5: a `Return` the vat rejects must still fail the promise
+/// it answered, once the connection ends.
+fn test_rejected_return_fails_its_promise(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+
+    // The vat bootstraps the hand-driven peer, which hosts export 0.
+    const client: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), 0);
+
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    const question = try raw.next_call();
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    const results = try ret.init_results();
+    // One more capability than a message may carry.
+    const caps = try results.init_cap_table(Pair.options.caps_per_message_max + 1);
+    for (0..caps.len()) |i| caps.get(@intCast(i)).set_sender_hosted(@intCast(i));
+    try raw.send_message(io, &msg);
+    try drain(&raw);
+
+    // Before the fix the question counted as returned, so the abort left
+    // the call waiting forever.
+    try wait_bounded(io, &promise);
+    try testing.expectError(error.Disconnected, promise.wait(io));
+}
+
+/// Review blocker 6: a promise this vat imported and exports to another
+/// peer resolves for that peer only when its own peer resolves it.
+fn test_reexported_promise_resolves_with_its_import(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    // A gives the vat promise 7, which the vat holds.
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 7 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+
+    // B, a second connection, gets the held promise.
+    const b = try testing.allocator.create(Raw);
+    defer testing.allocator.destroy(b);
+    b.* = .{
+        .node = undefined,
+        .stream = undefined,
+        .reader = undefined,
+        .session = undefined,
+    };
+    const b_stream, const vat_stream = try loopback(io);
+    b.stream = b_stream;
+    b.reader = b_stream.reader(io, &b.read_buffer);
+    _ = try a.raw.node.attach(io, &a.raw.connections, vat_stream);
+    defer b.stream.close(io);
+    const bootstrap_b = try b.bootstrap_export(io);
+    try b.send_call(io, &a.minter, .{
+        .question = 1,
+        .target = bootstrap_b,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_held.id,
+    });
+    var reply = try b.next_return(1);
+    const promise_id = blk: {
+        defer reply.deinit();
+        const r = try (try reply.get_root(rpc.wire.Message)).get_return();
+        const caps = try (try r.get_results()).get_cap_table();
+        try testing.expectEqual(1, caps.len());
+        const d = caps.get(0);
+        try testing.expectEqual(rpc.wire.CapDescriptor.Which.sender_promise, d.which());
+        break :blk d.get_sender_promise();
+    };
+    // Calls completing must not resolve it for B early.
+    try b.send_bootstrap(io, 2);
+    while (true) {
+        var m = (try b.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        try testing.expect(root.which() != .resolve);
+        if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == 2) break;
+    }
+    // A resolves it, and B hears of it.
+    try a.raw.send_resolve(io, 7, null);
+    while (true) {
+        var m = (try b.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() != .resolve) continue;
+        const r = try root.get_resolve();
+        try testing.expectEqual(promise_id, r.get_promise_id());
+        try testing.expectEqual(rpc.wire.Resolve.Which.exception, r.which());
+        break;
+    }
+}
+
+/// Review follow-up 5: shutting a std.Io vat down ends its connections'
+/// writers, so its tasks finish without being canceled.
+fn test_shutdown_ends_writers(driver: Driver) !void {
+    if (driver != .io) return;
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    const client = try pair.bootstrap(io, TestInterface);
+    try expect_foo(io, client);
+    client.raw.release(io);
+    rpc.IoDriver.shutdown(&pair.server.vat, io);
+    rpc.IoDriver.shutdown(&pair.client.vat, io);
+    // Before the fix this waited forever on a writer.
+    try pair.actors.await(io);
+    try pair.connections.await(io);
+    pair.server.deinit();
+    pair.client.deinit();
 }
 
 test "Basic" {
@@ -938,4 +1432,32 @@ test "untrusted peer: call to an unknown import" {
 
 test "Finish releases result caps" {
     for (drivers) |driver| try test_finish_releases_result_caps(driver);
+}
+
+test "Resolve to itself or of a non-promise" {
+    for (drivers) |driver| try test_resolve_to_itself_or_of_a_non_promise(driver);
+}
+
+test "takeFromOtherQuestion needs a finished redirect" {
+    for (drivers) |driver| try test_take_from_other_question_needs_a_finished_redirect(driver);
+}
+
+test "returned question outlives its session" {
+    for (drivers) |driver| try test_returned_question_outlives_its_session(driver);
+}
+
+test "Finish before Return gets canceled" {
+    for (drivers) |driver| try test_finish_before_return_gets_canceled(driver);
+}
+
+test "rejected Return fails its promise" {
+    for (drivers) |driver| try test_rejected_return_fails_its_promise(driver);
+}
+
+test "re-exported promise resolves with its import" {
+    for (drivers) |driver| try test_reexported_promise_resolves_with_its_import(driver);
+}
+
+test "shutdown ends writers" {
+    for (drivers) |driver| try test_shutdown_ends_writers(driver);
 }

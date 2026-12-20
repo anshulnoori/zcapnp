@@ -30,9 +30,11 @@ pub fn run(vat: *Vat) Io.Cancelable!void {
     }
 }
 
-/// Stops the actor once it has applied the commands already posted.
+/// Stops the actor once it has applied the commands already posted, and
+/// ends every connection's writer.
 pub fn shutdown(vat: *Vat, io: Io) void {
-    vat.inbox.close(io);
+    // The actor closes the outboxes too, so every writer ends.
+    vat.post_uncancelable(io, .shutdown);
 }
 
 /// Serves the peer on `stream` until the connection ends, in a task of
