@@ -827,7 +827,9 @@ const Raw = struct {
         if (call.promised) |question| {
             const pa = try target.init_promised_answer();
             pa.set_question_id(question);
-            (try pa.init_transform(1)).get(0).set_get_pointer_field(0);
+            if (call.promised_field) |field| {
+                (try pa.init_transform(1)).get(0).set_get_pointer_field(field);
+            }
         } else {
             target.set_imported_cap(call.target);
         }
@@ -941,8 +943,10 @@ const CallSpec = struct {
     method_id: u16,
     caps: []const union(enum) { sender_hosted: u32, sender_promise: u32 } = &.{},
     yourself: bool = false,
-    /// Targets field 0 of this question's results instead of `target`.
+    /// Targets this question's results instead of `target`: their pointer
+    /// field `promised_field`, or the whole content when that is null.
     promised: ?u32 = null,
+    promised_field: ?u16 = 0,
 };
 
 /// A capability in a hand-built message. `receiver_answer` names the
@@ -1482,6 +1486,58 @@ fn test_pipeline_resolved_to_itself(driver: Driver) !void {
     probe.deinit();
 }
 
+/// Two pipelines whose results name each other form a cycle that does not
+/// contain the pipeline being resolved; calls on them must fail, not loop.
+fn test_pipelines_resolved_to_each_other(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(1);
+    echoed.deinit();
+    // Calls 2 and 3 both go back to the peer.
+    var forwarded: [2]u32 = undefined;
+    for ([_]u32{ 2, 3 }, 0..) |question, i| {
+        try r.raw.send_call(io, &r.minter, .{
+            .question = question,
+            .target = 0,
+            .promised = 1,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+        });
+        forwarded[i] = try r.raw.next_call();
+    }
+    // Call 2 returns a pipeline on answer 3, which the peer then finishes;
+    // that pipeline keeps it waiting for its result.
+    try r.raw.send_return_cap(io, &r.minter, forwarded[0], .{ .receiver_answer = 3 });
+    try r.raw.send_finish(io, 3, true);
+    // Call 3 returns a pipeline on answer 2.
+    try r.raw.send_return_cap(io, &r.minter, forwarded[1], .{ .receiver_answer = 2 });
+    // Before the fix, a call on answer 2 crashed the vat.
+    try r.raw.send_call(io, &r.minter, .{
+        .question = 4,
+        .target = 0,
+        .promised = 2,
+        .promised_field = null,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+    });
+    var ret = try r.raw.next_return(4);
+    defer ret.deinit();
+    const root = try (try ret.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.exception, root.which());
+    try r.raw.send_bootstrap(io, 9);
+    var probe = try r.raw.next_return(9);
+    probe.deinit();
+}
+
 /// A `Resolve` must not close a cycle through an embargoed promise: A,
 /// promised by the first peer, resolves to the second peer's promise P2
 /// and is embargoed; P2 then resolves to A.
@@ -1659,6 +1715,10 @@ test "Finish cancels a forwarded call" {
 
 test "pipeline resolved to itself" {
     for (drivers) |driver| try test_pipeline_resolved_to_itself(driver);
+}
+
+test "pipelines resolved to each other" {
+    for (drivers) |driver| try test_pipelines_resolved_to_each_other(driver);
 }
 
 test "Resolve cycle through an embargo" {

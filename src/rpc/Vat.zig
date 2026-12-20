@@ -1274,9 +1274,8 @@ fn start_call(vat: *Vat, index: u32) void {
 fn deliver(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     var at = slot.target.index;
-    var hops: u32 = 0;
-    while (true) : (hops += 1) {
-        assert(hops <= vat.clients.len);
+    // Each client on the way takes at most two steps: one to resolve it.
+    for (0..2 * vat.clients.len) |_| {
         const e = &vat.clients[at];
         if (e.embargo != null) return vat.list_push(&e.queued, index);
         switch (e.kind) {
@@ -1309,6 +1308,8 @@ fn deliver(vat: *Vat, index: u32) void {
             },
         }
     }
+    vat.break_cycle(slot.target.index);
+    vat.fail_call(index, vat.clients[slot.target.index].kind.broken);
 }
 
 /// Fails a call before it ran, and frees its slot.
@@ -2165,37 +2166,65 @@ fn unexport_descriptors(vat: *Vat, session: u16, list: anytype, count: u32) void
     }
 }
 
-/// Whether client `from` is `to` or forwards to it, through embargoes and
-/// done pipelines too: an embargo holds calls but forwards them once it
-/// lifts. Changes nothing, so it can guard the forwards it walks.
+/// Whether client `from` is `to` or leads to it, through forwards,
+/// embargoes, and done pipelines: an embargo holds calls but forwards them
+/// once it lifts, and a done pipeline becomes a forward to its target.
+/// A cycle anywhere on the way counts as leading to `to`, since forwarding
+/// into it would loop. Changes nothing, so it can guard the forwards that
+/// resolving makes; with it, no forward closes a cycle.
 fn forwards_to(vat: *Vat, from: u32, to: u32) bool {
-    var at = from;
-    var hops: u32 = 0;
-    while (hops <= vat.clients.len) : (hops += 1) {
-        if (at == to) return true;
-        switch (vat.clients[at].kind) {
-            .forward => |next| at = next,
-            .pipeline => |pl| {
-                const p = &vat.promises[pl.promise];
-                if (p.state != .done or p.failed) return false;
-                const c = vat.follow_ops(pl.promise, pl.ops) catch return false;
-                // The result slot keeps its own reference.
-                vat.client_unref(c);
-                if (c.is_null()) return false;
-                at = c.index;
-            },
-            else => return false,
+    // Tortoise and hare: `fast` takes two steps for each of `slow`'s, and
+    // meets it only on a cycle.
+    var slow = from;
+    var fast = from;
+    while (true) {
+        inline for (0..2) |_| {
+            if (fast == to) return true;
+            fast = vat.peek_next(fast) orelse return false;
         }
+        slow = vat.peek_next(slow).?;
+        if (slow == fast) return true;
     }
-    unreachable;
+}
+
+/// The client that calls to `at` go to next, without resolving anything:
+/// its forward, or the target of its done pipeline. Null at the end.
+fn peek_next(vat: *Vat, at: u32) ?u32 {
+    switch (vat.clients[at].kind) {
+        .forward => |next| return next,
+        .pipeline => |pl| {
+            const p = &vat.promises[pl.promise];
+            if (p.state != .done or p.failed) return null;
+            const c = vat.follow_ops(pl.promise, pl.ops) catch return null;
+            // The result slot keeps its own reference.
+            vat.client_unref(c);
+            if (c.is_null()) return null;
+            return c.index;
+        },
+        else => return null,
+    }
+}
+
+/// Client `index` is part of a cycle of forwards, which `forwards_to`
+/// keeps from forming: breaks it, so a walk ends there. Defense in depth,
+/// so that no wire input reaches a panic.
+fn break_cycle(vat: *Vat, index: u32) void {
+    const e = &vat.clients[index];
+    const kind = e.kind;
+    e.kind = .{ .broken = .init(.failed, "capability resolves to itself") };
+    switch (kind) {
+        .forward => |next| vat.client_unref_index(next),
+        .pipeline => |pl| vat.promise_unref(pl.promise),
+        else => {},
+    }
 }
 
 /// The client `index` resolves to, following forwards but stopping at an
 /// embargo, which keeps a resolved promise a promise until it lifts.
 fn final_client(vat: *Vat, index: u32) u32 {
     var at = index;
-    var hops: u32 = 0;
-    while (hops <= vat.clients.len) : (hops += 1) {
+    // Each client on the way takes at most two steps: one to resolve it.
+    for (0..2 * vat.clients.len) |_| {
         const e = &vat.clients[at];
         if (e.embargo != null) return at;
         switch (e.kind) {
@@ -2207,7 +2236,8 @@ fn final_client(vat: *Vat, index: u32) u32 {
             else => return at,
         }
     }
-    unreachable;
+    vat.break_cycle(index);
+    return index;
 }
 
 fn write_descriptor(vat: *Vat, session: u16, c: Client, d: wire.CapDescriptor.Builder) Error!void {
