@@ -824,6 +824,7 @@ fn build_control(
     context: anytype,
     comptime build: fn (@TypeOf(context), wire.Message.Builder) layout.Error!void,
 ) ?u32 {
+    if (vat.sessions[session].state != .open) return null;
     const index = vat.take_control(session, false) orelse {
         vat.abort_session(session, .init(.overloaded, "too many unwritten messages"));
         return null;
@@ -1656,6 +1657,8 @@ const FinishControl = struct {
 
 fn question_free(vat: *Vat, session: u16, q: u16) void {
     const s = &vat.sessions[session];
+    // The teardown of a closed session already freed every question.
+    if (s.state != .open) return;
     assert(s.questions[q].state == .returned);
     assert(s.questions[q].promise == none);
     s.questions[q] = .{};
@@ -1805,6 +1808,9 @@ fn handle_call(
     slot.target = vat.read_target(session, try call.get_target()) catch |err| {
         return vat.reject_call(session, index, err);
     };
+    if (vat.sessions[session].state != .open) {
+        return vat.fail_call(index, .init(.disconnected, "connection closed"));
+    }
     vat.deliver(index);
 }
 
@@ -2012,6 +2018,8 @@ fn read_cap_table(
         const c = try vat.read_descriptor(session, list.get(@intCast(i)));
         _ = table.add(c) catch unreachable;
     }
+    // The last descriptor's `Release` may have aborted the session.
+    if (vat.sessions[session].state != .open) return error.Disconnected;
 }
 
 fn read_descriptor(
@@ -2019,6 +2027,9 @@ fn read_descriptor(
     session: u16,
     d: wire.CapDescriptor.Reader,
 ) (Error || Violation)!Client {
+    // Sending a `Release` for an earlier descriptor may have aborted the
+    // session, whose tables are gone.
+    if (vat.sessions[session].state != .open) return error.Disconnected;
     return switch (d.which()) {
         .none => .{},
         .sender_hosted => vat.import_client(session, d.get_sender_hosted(), false),
@@ -2079,8 +2090,9 @@ fn answer_client(
 }
 
 /// A client for a capability the peer hosts, sharing one import per id.
-fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) Violation!Client {
+fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Violation)!Client {
     const s = &vat.sessions[session];
+    if (s.state != .open) return error.Disconnected;
     if (s.import_ids.get(id)) |i| {
         const imp = &s.imports[i];
         imp.remote_refs = std.math.add(u32, imp.remote_refs, 1) catch
@@ -2494,7 +2506,7 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
         vat.client_unref(resolution);
         return vat.violate("promise resolved to itself");
     }
-    // Resolving a pipeline on the way may have aborted this session.
+    // Reading the resolution may have aborted this session.
     if (s.state != .open) return vat.client_unref(resolution);
     const e = &vat.clients[index];
     if (failure) |f| {

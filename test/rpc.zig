@@ -1335,6 +1335,47 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
     try testing.expectError(error.Disconnected, promise.wait(io));
 }
 
+/// P9: the `Release` for an import beyond the vat's table can find no
+/// control slot free and abort the session while the vat still reads the
+/// `Return` that carried it. The vat must stop there instead of touching
+/// the torn-down question and import tables.
+fn test_return_aborts_its_session_midway(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    // Twelve control slots, and room for one import, so the excess
+    // descriptors' releases use them all up within one `Return`.
+    options.questions_max = 2;
+    options.answers_max = 2;
+    options.imports_max = 1;
+    options.exports_max = 2;
+    options.embargoes_max = 1;
+    options.caps_per_message_max = 64;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    const client = try raw.node.vat.bootstrap(io, raw.session);
+    defer client.release(io);
+    const question = try raw.next_bootstrap();
+
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    const caps = try (try ret.init_results()).init_cap_table(options.caps_per_message_max);
+    for (0..caps.len()) |i| caps.get(@intCast(i)).set_sender_hosted(@intCast(i));
+    try raw.send_message(io, &msg);
+    // Before the fix the vat crashed here.
+    while (try raw.next()) |m| {
+        var reply = m;
+        reply.deinit();
+    }
+    // The vat still serves a new connection.
+    try raw.connect(io);
+    try raw.send_bootstrap(io, 0);
+    var probe = try raw.next_return(0);
+    probe.deinit();
+}
+
 /// Review blocker 6: a promise this vat imported and exports to another
 /// peer resolves for that peer only when its own peer resolves it.
 fn test_reexported_promise_resolves_with_its_import(driver: Driver) !void {
@@ -1703,6 +1744,10 @@ test "Finish before Return gets canceled" {
 
 test "rejected Return fails its promise" {
     for (drivers) |driver| try test_rejected_return_fails_its_promise(driver);
+}
+
+test "Return aborts its session midway" {
+    for (drivers) |driver| try test_return_aborts_its_session_midway(driver);
 }
 
 test "re-exported promise resolves with its import" {
