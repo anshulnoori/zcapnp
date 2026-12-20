@@ -44,11 +44,14 @@ directory after the colon.
 ## The generated API
 
 For `struct Change` the plugin writes `Change.Reader`, `Change.Builder`, and
-`Change.Which` for its union. Scalars read with `getX()`; pointers read with
-`getX()` returning an error union, and `hasX()`. Builders add `setX`,
-`initX`, and for structs and lists `setX(reader)`, which deep-copies.
-Groups are `getX()` and `initX()`. Enums are non-exhaustive `enum(u16)`, so
-values from a newer schema read as their number.
+`Change.Which` for its union. Every name the schema writes in camelCase
+becomes snake_case: field `fooBar` reads with `get_foo_bar()`, enumerant
+`fooBar` is `.foo_bar`, and constant `fooBar` is `foo_bar`. Scalars read with
+`get_x()`; pointers read with `get_x()` returning an error union, and
+`has_x()`. Builders add `set_x`, `init_x`, and for structs and lists
+`set_x(reader)`, which deep-copies. Groups are `get_x()` and `init_x()`.
+Enums are non-exhaustive `enum(u16)`, so values from a newer schema read as
+their number.
 
 ```zig
 const capnp = @import("capnp");
@@ -57,37 +60,37 @@ const ani = @import("schema");
 // Write
 var mb = capnp.MessageBuilder.init(allocator);
 defer mb.deinit();
-const req = try mb.initRoot(ani.Request);
-req.setId(1);
-try req.setHello("ani-tui 0.4");
-try capnp.writeMessage(writer, &mb); // then writer.flush()
+const req = try mb.init_root(ani.Request);
+req.set_id(1);
+try req.set_hello("ani-tui 0.4");
+try capnp.write_message(writer, &mb); // then writer.flush()
 
 // Read
-var msg = try capnp.readMessage(allocator, reader, .{});
+var msg = try capnp.read_message(allocator, reader, .{});
 defer msg.deinit();
-const r = try msg.getRoot(ani.Request);
+const r = try msg.get_root(ani.Request);
 switch (r.which()) {
-    .hello => std.debug.print("{s}\n", .{try r.getHello()}),
-    .change => handle(try r.getChange()),
+    .hello => std.debug.print("{s}\n", .{try r.get_hello()}),
+    .change => handle(try r.get_change()),
     else => {}, // includes members added by newer versions
 }
 ```
 
-`readMessage` takes any `*std.Io.Reader` and reads one framed message, however
-the stream delivers it. `writePackedMessage` and `readPackedMessage` do the
-same in the packed encoding, which drops zero bytes. For non-blocking sockets, `frameSize` says how many
-bytes a message needs, and `parseFrame` reads one in place from a buffer.
+`read_message` takes any `*std.Io.Reader` and reads one framed message, however
+the stream delivers it. `write_packed_message` and `read_packed_message` do the
+same in the packed encoding, which drops zero bytes. For non-blocking sockets, `frame_size` says how many
+bytes a message needs, and `parse_frame` reads one in place from a buffer.
 
 `canonicalize` encodes a value in canonical form, the one encoding equal
-values share, for hashing or signing; `MessageReader.isCanonical` checks
-that a message is already in it. `totalSize` gives the words a value takes.
+values share, for hashing or signing; `MessageReader.is_canonical` checks
+that a message is already in it. `total_size` gives the words a value takes.
 
 ## Untrusted input
 
 Readers check every pointer against its segment and fail with an error
 instead of reading out of bounds. `ReaderOptions` sets two limits: the
 traversal limit (default 64 MiB of reads, counting repeated reads of shared
-objects) and the nesting limit (default 64). `readMessage` refuses segment
+objects) and the nesting limit (default 64). `read_message` refuses segment
 tables over 512 segments or larger than the traversal limit before allocating.
 
 ## Testing

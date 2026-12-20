@@ -38,13 +38,13 @@ pub const Message = struct {
         self.* = undefined;
     }
 
-    pub fn getRoot(self: *Message, comptime T: type) layout.Error!T.Reader {
-        return self.reader.getRoot(T);
+    pub fn get_root(self: *Message, comptime T: type) layout.Error!T.Reader {
+        return self.reader.get_root(T);
     }
 };
 
 /// Bytes in the largest segment table.
-const max_header_bytes = headerBytes(max_segments);
+const max_header_bytes = table_bytes(max_segments);
 
 comptime {
     assert(max_header_bytes % word_bytes == 0);
@@ -58,25 +58,25 @@ const ReadAllocError = ReadError || error{OutOfMemory};
 
 /// Bytes in the table of a message with `count` segments: the count, a size
 /// for each segment, and padding to a whole word.
-fn headerBytes(count: u32) usize {
+fn table_bytes(count: u32) usize {
     assert(count > 0);
     return std.mem.alignForward(usize, 4 + 4 * @as(usize, count), word_bytes);
 }
 
-fn segmentWords(header: []const u8, i: usize) u32 {
+fn segment_words(header: []const u8, i: usize) u32 {
     return std.mem.readInt(u32, header[4 + 4 * i ..][0..4], .little);
 }
 
 const Table = struct { count: u32, size_words: u64, header_bytes: usize };
 
-fn checkTable(prefix: []const u8, options: layout.ReaderOptions) ReadError!?Table {
+fn check_table(prefix: []const u8, options: layout.ReaderOptions) ReadError!?Table {
     if (prefix.len < 4) return null;
     const count = std.mem.readInt(u32, prefix[0..4], .little) +% 1;
     if (count == 0 or count > max_segments) return error.TooManySegments;
-    const header_bytes = headerBytes(count);
+    const header_bytes = table_bytes(count);
     if (prefix.len < header_bytes) return null;
     var size_words: u64 = 0;
-    for (0..count) |i| size_words += segmentWords(prefix, i);
+    for (0..count) |i| size_words += segment_words(prefix, i);
     // A message larger than the traversal limit could never be read fully, so
     // refuse it before allocating its buffer.
     if (size_words > options.traversal_limit_words) return error.MessageTooLarge;
@@ -86,31 +86,31 @@ fn checkTable(prefix: []const u8, options: layout.ReaderOptions) ReadError!?Tabl
 /// The full size in bytes of the framed message at the start of `bytes`, or
 /// null when `bytes` does not yet hold the whole segment table. Use it to
 /// collect a message from a non-blocking socket.
-pub fn frameSize(bytes: []const u8, options: layout.ReaderOptions) ReadError!?usize {
-    const t = (try checkTable(bytes, options)) orelse return null;
+pub fn frame_size(bytes: []const u8, options: layout.ReaderOptions) ReadError!?usize {
+    const t = (try check_table(bytes, options)) orelse return null;
     return t.header_bytes + @as(usize, @intCast(t.size_words)) * word_bytes;
 }
 
 /// Reads one framed message from `r`, which may deliver it in pieces.
 /// Returns `error.EndOfStream` when the stream ends, including cleanly
 /// between messages.
-pub fn readMessage(
+pub fn read_message(
     allocator: Allocator,
     r: *Io.Reader,
     options: layout.ReaderOptions,
 ) ReadAllocError!Message {
     var plain: Plain = .{ .r = r };
-    return readFramed(allocator, &plain, options);
+    return read_framed(allocator, &plain, options);
 }
 
 /// Reads one framed message in the packed encoding from `r`.
-pub fn readPackedMessage(
+pub fn read_packed_message(
     allocator: Allocator,
     r: *Io.Reader,
     options: layout.ReaderOptions,
 ) ReadAllocError!Message {
     var unpacker: Unpacker = .{ .r = r };
-    var msg = try readFramed(allocator, &unpacker, options);
+    var msg = try read_framed(allocator, &unpacker, options);
     if (!unpacker.clean()) {
         msg.deinit();
         return error.InvalidPackedInput;
@@ -120,33 +120,33 @@ pub fn readPackedMessage(
 
 const Plain = struct {
     r: *Io.Reader,
-    fn readAll(p: *Plain, dst: []u8) Io.Reader.Error!void {
+    fn read_all(p: *Plain, dst: []u8) Io.Reader.Error!void {
         return p.r.readSliceAll(dst);
     }
 };
 
 /// Reads a message through `src`, a `Plain` or an `Unpacker`.
-fn readFramed(
+fn read_framed(
     allocator: Allocator,
     src: anytype,
     options: layout.ReaderOptions,
 ) ReadAllocError!Message {
     // The table is at least one word, and both encodings read whole words.
     var header: [max_header_bytes]u8 = undefined;
-    try src.readAll(header[0..word_bytes]);
+    try src.read_all(header[0..word_bytes]);
     const count = std.mem.readInt(u32, header[0..4], .little) +% 1;
     if (count == 0 or count > max_segments) return error.TooManySegments;
-    const header_bytes = headerBytes(count);
-    try src.readAll(header[word_bytes..header_bytes]);
-    const t = (try checkTable(header[0..header_bytes], options)).?;
+    const header_bytes = table_bytes(count);
+    try src.read_all(header[word_bytes..header_bytes]);
+    const t = (try check_table(header[0..header_bytes], options)).?;
     assert(t.count == count);
 
     const buffer = try allocator.alignedAlloc(u8, .@"8", @intCast(t.size_words * word_bytes));
     errdefer allocator.free(buffer);
     const segments = try allocator.alloc([]const u8, count);
     errdefer allocator.free(segments);
-    try src.readAll(buffer);
-    splitSegments(header[0..header_bytes], buffer, segments);
+    try src.read_all(buffer);
+    split_segments(header[0..header_bytes], buffer, segments);
     return .{
         .allocator = allocator,
         .buffer = buffer,
@@ -155,10 +155,10 @@ fn readFramed(
     };
 }
 
-fn splitSegments(header: []const u8, body: []const u8, segments: [][]const u8) void {
+fn split_segments(header: []const u8, body: []const u8, segments: [][]const u8) void {
     var offset_bytes: usize = 0;
     for (segments, 0..) |*s, i| {
-        const size_bytes = @as(usize, segmentWords(header, i)) * word_bytes;
+        const size_bytes = @as(usize, segment_words(header, i)) * word_bytes;
         s.* = body[offset_bytes..][0..size_bytes];
         offset_bytes += size_bytes;
     }
@@ -168,25 +168,25 @@ fn splitSegments(header: []const u8, body: []const u8, segments: [][]const u8) v
 /// Reads a framed message in `bytes` in place, without copying segments.
 /// Fills `segments`, which must have room for every segment (at most
 /// `max_segments`), and returns the reader and the frame's length.
-pub fn parseFrame(
+pub fn parse_frame(
     bytes: []const u8,
     segments: [][]const u8,
     options: layout.ReaderOptions,
 ) ReadError!struct { reader: layout.MessageReader, len: usize } {
-    const t = (try checkTable(bytes, options)) orelse return error.EndOfStream;
+    const t = (try check_table(bytes, options)) orelse return error.EndOfStream;
     const len = t.header_bytes + @as(usize, @intCast(t.size_words)) * word_bytes;
     if (bytes.len < len) return error.EndOfStream;
     if (segments.len < t.count) return error.TooManySegments;
-    splitSegments(bytes[0..t.header_bytes], bytes[t.header_bytes..len], segments[0..t.count]);
+    split_segments(bytes[0..t.header_bytes], bytes[t.header_bytes..len], segments[0..t.count]);
     return .{ .reader = try layout.MessageReader.init(segments[0..t.count], options), .len = len };
 }
 
 /// The segment table of `segments`.
-fn encodeHeader(buffer: *[max_header_bytes]u8, segments: []const []const u8) []const u8 {
+fn encode_header(buffer: *[max_header_bytes]u8, segments: []const []const u8) []const u8 {
     assert(segments.len > 0);
     assert(segments.len <= max_segments);
     const count: u32 = @intCast(segments.len);
-    const header = buffer[0..headerBytes(count)];
+    const header = buffer[0..table_bytes(count)];
     @memset(header, 0);
     std.mem.writeInt(u32, header[0..4], count - 1, .little);
     for (segments, 0..) |s, i| {
@@ -197,31 +197,31 @@ fn encodeHeader(buffer: *[max_header_bytes]u8, segments: []const []const u8) []c
 }
 
 /// The written segments of `msg`, which gets a root pointer when it has none.
-fn builtSegments(
+fn built_segments(
     msg: *layout.MessageBuilder,
     buffer: *[max_segments][]const u8,
 ) layout.Error![]const []const u8 {
-    _ = try msg.rootPointer();
-    const n = msg.segmentCount();
+    _ = try msg.root_pointer();
+    const n = msg.segment_count();
     if (n > max_segments) return error.MessageTooLarge;
     for (buffer[0..n], 0..) |*s, i| s.* = msg.segment(i);
     return buffer[0..n];
 }
 
 /// Writes `segments` with their segment table. Does not flush `w`.
-pub fn writeSegments(w: *Io.Writer, segments: []const []const u8) Io.Writer.Error!void {
+pub fn write_segments(w: *Io.Writer, segments: []const []const u8) Io.Writer.Error!void {
     var header: [max_header_bytes]u8 = undefined;
-    try w.writeAll(encodeHeader(&header, segments));
+    try w.writeAll(encode_header(&header, segments));
     for (segments) |s| try w.writeAll(s);
 }
 
 /// Writes a built message with its segment table. Does not flush `w`.
-pub fn writeMessage(
+pub fn write_message(
     w: *Io.Writer,
     msg: *layout.MessageBuilder,
 ) (Io.Writer.Error || layout.Error)!void {
     var buffer: [max_segments][]const u8 = undefined;
-    try writeSegments(w, try builtSegments(msg, &buffer));
+    try write_segments(w, try built_segments(msg, &buffer));
 }
 
 // ---------------------------------------------------------------------------
@@ -240,7 +240,7 @@ const Unpacker = struct {
     /// Verbatim words still to copy from the last 0xff tag's run.
     raw_words: u8 = 0,
 
-    fn readAll(u: *Unpacker, dst: []u8) Io.Reader.Error!void {
+    fn read_all(u: *Unpacker, dst: []u8) Io.Reader.Error!void {
         assert(dst.len % word_bytes == 0);
         var i: usize = 0;
         while (i < dst.len) {
@@ -275,7 +275,7 @@ const Unpacker = struct {
 /// a single segment packed without a segment table.
 pub fn unpack(r: *Io.Reader, dst: []u8) (Io.Reader.Error || error{InvalidPackedInput})!void {
     var u: Unpacker = .{ .r = r };
-    try u.readAll(dst);
+    try u.read_all(dst);
     if (!u.clean()) return error.InvalidPackedInput;
 }
 
@@ -322,13 +322,13 @@ pub fn pack(w: *Io.Writer, bytes: []const u8) Io.Writer.Error!void {
 }
 
 /// Writes a built message in the packed encoding. Does not flush `w`.
-pub fn writePackedMessage(
+pub fn write_packed_message(
     w: *Io.Writer,
     msg: *layout.MessageBuilder,
 ) (Io.Writer.Error || layout.Error)!void {
     var buffer: [max_segments][]const u8 = undefined;
-    const segments = try builtSegments(msg, &buffer);
+    const segments = try built_segments(msg, &buffer);
     var header: [max_header_bytes]u8 = undefined;
-    try pack(w, encodeHeader(&header, segments));
+    try pack(w, encode_header(&header, segments));
     for (segments) |s| try pack(w, s);
 }

@@ -17,28 +17,28 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn hasName(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_name(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getName(self: @This()) capnp.Error![]const u8 {
-                return self._r.getPointer(0).getText("");
+            pub fn get_name(self: @This()) capnp.Error![]const u8 {
+                return self._r.get_pointer(0).get_text("");
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn hasName(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_name(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getName(self: @This()) capnp.Error![]const u8 {
-                return self._b.getPointer(0).getText("");
+            pub fn get_name(self: @This()) capnp.Error![]const u8 {
+                return self._b.get_pointer(0).get_text("");
             }
 
-            pub fn setName(self: @This(), _value: []const u8) capnp.Error!void {
-                return self._b.getPointer(0).setText(_value);
+            pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
+                return self._b.get_pointer(0).set_text(_value);
             }
         };
     };
@@ -51,40 +51,40 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn hasName(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_name(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getName(self: @This()) capnp.Error![]const u8 {
-                return self._r.getPointer(0).getText("");
+            pub fn get_name(self: @This()) capnp.Error![]const u8 {
+                return self._r.get_pointer(0).get_text("");
             }
 
-            pub fn getId(self: @This()) u64 {
-                return self._r.readData(u64, 0, 0);
+            pub fn get_id(self: @This()) u64 {
+                return self._r.read_data(u64, 0, 0);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn hasName(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_name(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getName(self: @This()) capnp.Error![]const u8 {
-                return self._b.getPointer(0).getText("");
+            pub fn get_name(self: @This()) capnp.Error![]const u8 {
+                return self._b.get_pointer(0).get_text("");
             }
 
-            pub fn setName(self: @This(), _value: []const u8) capnp.Error!void {
-                return self._b.getPointer(0).setText(_value);
+            pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
+                return self._b.get_pointer(0).set_text(_value);
             }
 
-            pub fn getId(self: @This()) u64 {
-                return self._b.readData(u64, 0, 0);
+            pub fn get_id(self: @This()) u64 {
+                return self._b.read_data(u64, 0, 0);
             }
 
-            pub fn setId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 0, _value, 0);
+            pub fn set_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 0, _value, 0);
             }
         };
     };
@@ -102,28 +102,28 @@ pub const Node = struct {
             pub const Reader = struct {
                 _r: capnp.StructReader,
 
-                pub fn hasDocComment(self: @This()) bool {
-                    return self._r.hasPointer(0);
+                pub fn has_doc_comment(self: @This()) bool {
+                    return self._r.has_pointer(0);
                 }
 
-                pub fn getDocComment(self: @This()) capnp.Error![]const u8 {
-                    return self._r.getPointer(0).getText("");
+                pub fn get_doc_comment(self: @This()) capnp.Error![]const u8 {
+                    return self._r.get_pointer(0).get_text("");
                 }
             };
 
             pub const Builder = struct {
                 _b: capnp.StructBuilder,
 
-                pub fn hasDocComment(self: @This()) bool {
-                    return !self._b.getPointer(0).isNull();
+                pub fn has_doc_comment(self: @This()) bool {
+                    return !self._b.get_pointer(0).is_null();
                 }
 
-                pub fn getDocComment(self: @This()) capnp.Error![]const u8 {
-                    return self._b.getPointer(0).getText("");
+                pub fn get_doc_comment(self: @This()) capnp.Error![]const u8 {
+                    return self._b.get_pointer(0).get_text("");
                 }
 
-                pub fn setDocComment(self: @This(), _value: []const u8) capnp.Error!void {
-                    return self._b.getPointer(0).setText(_value);
+                pub fn set_doc_comment(self: @This(), _value: []const u8) capnp.Error!void {
+                    return self._b.get_pointer(0).set_text(_value);
                 }
             };
         };
@@ -131,89 +131,89 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getId(self: @This()) u64 {
-                return self._r.readData(u64, 0, 0);
+            pub fn get_id(self: @This()) u64 {
+                return self._r.read_data(u64, 0, 0);
             }
 
-            pub fn hasDocComment(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_doc_comment(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getDocComment(self: @This()) capnp.Error![]const u8 {
-                return self._r.getPointer(0).getText("");
+            pub fn get_doc_comment(self: @This()) capnp.Error![]const u8 {
+                return self._r.get_pointer(0).get_text("");
             }
 
-            pub fn hasMembers(self: @This()) bool {
-                return self._r.hasPointer(1);
+            pub fn has_members(self: @This()) bool {
+                return self._r.has_pointer(1);
             }
 
-            pub fn getMembers(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo.Member).Reader {
-                return capnp.readList(_root.Node.SourceInfo.Member, self._r.getPointer(1), null);
+            pub fn get_members(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo.Member).Reader {
+                return capnp.read_list(_root.Node.SourceInfo.Member, self._r.get_pointer(1), null);
             }
 
-            pub fn getStartByte(self: @This()) u32 {
-                return self._r.readData(u32, 8, 0);
+            pub fn get_start_byte(self: @This()) u32 {
+                return self._r.read_data(u32, 8, 0);
             }
 
-            pub fn getEndByte(self: @This()) u32 {
-                return self._r.readData(u32, 12, 0);
+            pub fn get_end_byte(self: @This()) u32 {
+                return self._r.read_data(u32, 12, 0);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getId(self: @This()) u64 {
-                return self._b.readData(u64, 0, 0);
+            pub fn get_id(self: @This()) u64 {
+                return self._b.read_data(u64, 0, 0);
             }
 
-            pub fn setId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 0, _value, 0);
+            pub fn set_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 0, _value, 0);
             }
 
-            pub fn hasDocComment(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_doc_comment(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getDocComment(self: @This()) capnp.Error![]const u8 {
-                return self._b.getPointer(0).getText("");
+            pub fn get_doc_comment(self: @This()) capnp.Error![]const u8 {
+                return self._b.get_pointer(0).get_text("");
             }
 
-            pub fn setDocComment(self: @This(), _value: []const u8) capnp.Error!void {
-                return self._b.getPointer(0).setText(_value);
+            pub fn set_doc_comment(self: @This(), _value: []const u8) capnp.Error!void {
+                return self._b.get_pointer(0).set_text(_value);
             }
 
-            pub fn hasMembers(self: @This()) bool {
-                return !self._b.getPointer(1).isNull();
+            pub fn has_members(self: @This()) bool {
+                return !self._b.get_pointer(1).is_null();
             }
 
-            pub fn getMembers(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo.Member).Builder {
-                return capnp.getList(_root.Node.SourceInfo.Member, self._b.getPointer(1), null);
+            pub fn get_members(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo.Member).Builder {
+                return capnp.get_list(_root.Node.SourceInfo.Member, self._b.get_pointer(1), null);
             }
 
-            pub fn initMembers(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.SourceInfo.Member).Builder {
-                return capnp.initList(_root.Node.SourceInfo.Member, self._b.getPointer(1), _len);
+            pub fn init_members(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.SourceInfo.Member).Builder {
+                return capnp.init_list(_root.Node.SourceInfo.Member, self._b.get_pointer(1), _len);
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setMembers(self: @This(), _value: capnp.List(_root.Node.SourceInfo.Member).Reader) capnp.Error!void {
-                return self._b.getPointer(1).setList(_value.raw);
+            pub fn set_members(self: @This(), _value: capnp.List(_root.Node.SourceInfo.Member).Reader) capnp.Error!void {
+                return self._b.get_pointer(1).set_list(_value.raw);
             }
 
-            pub fn getStartByte(self: @This()) u32 {
-                return self._b.readData(u32, 8, 0);
+            pub fn get_start_byte(self: @This()) u32 {
+                return self._b.read_data(u32, 8, 0);
             }
 
-            pub fn setStartByte(self: @This(), _value: u32) void {
-                self._b.writeData(u32, 8, _value, 0);
+            pub fn set_start_byte(self: @This(), _value: u32) void {
+                self._b.write_data(u32, 8, _value, 0);
             }
 
-            pub fn getEndByte(self: @This()) u32 {
-                return self._b.readData(u32, 12, 0);
+            pub fn get_end_byte(self: @This()) u32 {
+                return self._b.read_data(u32, 12, 0);
             }
 
-            pub fn setEndByte(self: @This(), _value: u32) void {
-                self._b.writeData(u32, 12, _value, 0);
+            pub fn set_end_byte(self: @This(), _value: u32) void {
+                self._b.write_data(u32, 12, _value, 0);
             }
         };
     };
@@ -226,105 +226,105 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getDataWordCount(self: @This()) u16 {
-                return self._r.readData(u16, 14, 0);
+            pub fn get_data_word_count(self: @This()) u16 {
+                return self._r.read_data(u16, 14, 0);
             }
 
-            pub fn getPointerCount(self: @This()) u16 {
-                return self._r.readData(u16, 24, 0);
+            pub fn get_pointer_count(self: @This()) u16 {
+                return self._r.read_data(u16, 24, 0);
             }
 
-            pub fn getPreferredListEncoding(self: @This()) _root.ElementSize {
-                return @fromBackingInt(self._r.readData(u16, 26, 0));
+            pub fn get_preferred_list_encoding(self: @This()) _root.ElementSize {
+                return @fromBackingInt(self._r.read_data(u16, 26, 0));
             }
 
-            pub fn getIsGroup(self: @This()) bool {
-                return self._r.readBool(224, false);
+            pub fn get_is_group(self: @This()) bool {
+                return self._r.read_bool(224, false);
             }
 
-            pub fn getDiscriminantCount(self: @This()) u16 {
-                return self._r.readData(u16, 30, 0);
+            pub fn get_discriminant_count(self: @This()) u16 {
+                return self._r.read_data(u16, 30, 0);
             }
 
-            pub fn getDiscriminantOffset(self: @This()) u32 {
-                return self._r.readData(u32, 32, 0);
+            pub fn get_discriminant_offset(self: @This()) u32 {
+                return self._r.read_data(u32, 32, 0);
             }
 
-            pub fn hasFields(self: @This()) bool {
-                return self._r.hasPointer(3);
+            pub fn has_fields(self: @This()) bool {
+                return self._r.has_pointer(3);
             }
 
-            pub fn getFields(self: @This()) capnp.Error!capnp.List(_root.Field).Reader {
-                return capnp.readList(_root.Field, self._r.getPointer(3), null);
+            pub fn get_fields(self: @This()) capnp.Error!capnp.List(_root.Field).Reader {
+                return capnp.read_list(_root.Field, self._r.get_pointer(3), null);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getDataWordCount(self: @This()) u16 {
-                return self._b.readData(u16, 14, 0);
+            pub fn get_data_word_count(self: @This()) u16 {
+                return self._b.read_data(u16, 14, 0);
             }
 
-            pub fn setDataWordCount(self: @This(), _value: u16) void {
-                self._b.writeData(u16, 14, _value, 0);
+            pub fn set_data_word_count(self: @This(), _value: u16) void {
+                self._b.write_data(u16, 14, _value, 0);
             }
 
-            pub fn getPointerCount(self: @This()) u16 {
-                return self._b.readData(u16, 24, 0);
+            pub fn get_pointer_count(self: @This()) u16 {
+                return self._b.read_data(u16, 24, 0);
             }
 
-            pub fn setPointerCount(self: @This(), _value: u16) void {
-                self._b.writeData(u16, 24, _value, 0);
+            pub fn set_pointer_count(self: @This(), _value: u16) void {
+                self._b.write_data(u16, 24, _value, 0);
             }
 
-            pub fn getPreferredListEncoding(self: @This()) _root.ElementSize {
-                return @fromBackingInt(self._b.readData(u16, 26, 0));
+            pub fn get_preferred_list_encoding(self: @This()) _root.ElementSize {
+                return @fromBackingInt(self._b.read_data(u16, 26, 0));
             }
 
-            pub fn setPreferredListEncoding(self: @This(), _value: _root.ElementSize) void {
-                self._b.writeData(u16, 26, @backingInt(_value), 0);
+            pub fn set_preferred_list_encoding(self: @This(), _value: _root.ElementSize) void {
+                self._b.write_data(u16, 26, @backingInt(_value), 0);
             }
 
-            pub fn getIsGroup(self: @This()) bool {
-                return self._b.readBool(224, false);
+            pub fn get_is_group(self: @This()) bool {
+                return self._b.read_bool(224, false);
             }
 
-            pub fn setIsGroup(self: @This(), _value: bool) void {
-                self._b.writeBool(224, _value, false);
+            pub fn set_is_group(self: @This(), _value: bool) void {
+                self._b.write_bool(224, _value, false);
             }
 
-            pub fn getDiscriminantCount(self: @This()) u16 {
-                return self._b.readData(u16, 30, 0);
+            pub fn get_discriminant_count(self: @This()) u16 {
+                return self._b.read_data(u16, 30, 0);
             }
 
-            pub fn setDiscriminantCount(self: @This(), _value: u16) void {
-                self._b.writeData(u16, 30, _value, 0);
+            pub fn set_discriminant_count(self: @This(), _value: u16) void {
+                self._b.write_data(u16, 30, _value, 0);
             }
 
-            pub fn getDiscriminantOffset(self: @This()) u32 {
-                return self._b.readData(u32, 32, 0);
+            pub fn get_discriminant_offset(self: @This()) u32 {
+                return self._b.read_data(u32, 32, 0);
             }
 
-            pub fn setDiscriminantOffset(self: @This(), _value: u32) void {
-                self._b.writeData(u32, 32, _value, 0);
+            pub fn set_discriminant_offset(self: @This(), _value: u32) void {
+                self._b.write_data(u32, 32, _value, 0);
             }
 
-            pub fn hasFields(self: @This()) bool {
-                return !self._b.getPointer(3).isNull();
+            pub fn has_fields(self: @This()) bool {
+                return !self._b.get_pointer(3).is_null();
             }
 
-            pub fn getFields(self: @This()) capnp.Error!capnp.List(_root.Field).Builder {
-                return capnp.getList(_root.Field, self._b.getPointer(3), null);
+            pub fn get_fields(self: @This()) capnp.Error!capnp.List(_root.Field).Builder {
+                return capnp.get_list(_root.Field, self._b.get_pointer(3), null);
             }
 
-            pub fn initFields(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Field).Builder {
-                return capnp.initList(_root.Field, self._b.getPointer(3), _len);
+            pub fn init_fields(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Field).Builder {
+                return capnp.init_list(_root.Field, self._b.get_pointer(3), _len);
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setFields(self: @This(), _value: capnp.List(_root.Field).Reader) capnp.Error!void {
-                return self._b.getPointer(3).setList(_value.raw);
+            pub fn set_fields(self: @This(), _value: capnp.List(_root.Field).Reader) capnp.Error!void {
+                return self._b.get_pointer(3).set_list(_value.raw);
             }
         };
     };
@@ -337,33 +337,33 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn hasEnumerants(self: @This()) bool {
-                return self._r.hasPointer(3);
+            pub fn has_enumerants(self: @This()) bool {
+                return self._r.has_pointer(3);
             }
 
-            pub fn getEnumerants(self: @This()) capnp.Error!capnp.List(_root.Enumerant).Reader {
-                return capnp.readList(_root.Enumerant, self._r.getPointer(3), null);
+            pub fn get_enumerants(self: @This()) capnp.Error!capnp.List(_root.Enumerant).Reader {
+                return capnp.read_list(_root.Enumerant, self._r.get_pointer(3), null);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn hasEnumerants(self: @This()) bool {
-                return !self._b.getPointer(3).isNull();
+            pub fn has_enumerants(self: @This()) bool {
+                return !self._b.get_pointer(3).is_null();
             }
 
-            pub fn getEnumerants(self: @This()) capnp.Error!capnp.List(_root.Enumerant).Builder {
-                return capnp.getList(_root.Enumerant, self._b.getPointer(3), null);
+            pub fn get_enumerants(self: @This()) capnp.Error!capnp.List(_root.Enumerant).Builder {
+                return capnp.get_list(_root.Enumerant, self._b.get_pointer(3), null);
             }
 
-            pub fn initEnumerants(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Enumerant).Builder {
-                return capnp.initList(_root.Enumerant, self._b.getPointer(3), _len);
+            pub fn init_enumerants(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Enumerant).Builder {
+                return capnp.init_list(_root.Enumerant, self._b.get_pointer(3), _len);
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setEnumerants(self: @This(), _value: capnp.List(_root.Enumerant).Reader) capnp.Error!void {
-                return self._b.getPointer(3).setList(_value.raw);
+            pub fn set_enumerants(self: @This(), _value: capnp.List(_root.Enumerant).Reader) capnp.Error!void {
+                return self._b.get_pointer(3).set_list(_value.raw);
             }
         };
     };
@@ -376,58 +376,58 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn hasMethods(self: @This()) bool {
-                return self._r.hasPointer(3);
+            pub fn has_methods(self: @This()) bool {
+                return self._r.has_pointer(3);
             }
 
-            pub fn getMethods(self: @This()) capnp.Error!capnp.List(_root.Method).Reader {
-                return capnp.readList(_root.Method, self._r.getPointer(3), null);
+            pub fn get_methods(self: @This()) capnp.Error!capnp.List(_root.Method).Reader {
+                return capnp.read_list(_root.Method, self._r.get_pointer(3), null);
             }
 
-            pub fn hasSuperclasses(self: @This()) bool {
-                return self._r.hasPointer(4);
+            pub fn has_superclasses(self: @This()) bool {
+                return self._r.has_pointer(4);
             }
 
-            pub fn getSuperclasses(self: @This()) capnp.Error!capnp.List(_root.Superclass).Reader {
-                return capnp.readList(_root.Superclass, self._r.getPointer(4), null);
+            pub fn get_superclasses(self: @This()) capnp.Error!capnp.List(_root.Superclass).Reader {
+                return capnp.read_list(_root.Superclass, self._r.get_pointer(4), null);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn hasMethods(self: @This()) bool {
-                return !self._b.getPointer(3).isNull();
+            pub fn has_methods(self: @This()) bool {
+                return !self._b.get_pointer(3).is_null();
             }
 
-            pub fn getMethods(self: @This()) capnp.Error!capnp.List(_root.Method).Builder {
-                return capnp.getList(_root.Method, self._b.getPointer(3), null);
+            pub fn get_methods(self: @This()) capnp.Error!capnp.List(_root.Method).Builder {
+                return capnp.get_list(_root.Method, self._b.get_pointer(3), null);
             }
 
-            pub fn initMethods(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Method).Builder {
-                return capnp.initList(_root.Method, self._b.getPointer(3), _len);
-            }
-
-            /// Sets the field to a deep copy of `value`.
-            pub fn setMethods(self: @This(), _value: capnp.List(_root.Method).Reader) capnp.Error!void {
-                return self._b.getPointer(3).setList(_value.raw);
-            }
-
-            pub fn hasSuperclasses(self: @This()) bool {
-                return !self._b.getPointer(4).isNull();
-            }
-
-            pub fn getSuperclasses(self: @This()) capnp.Error!capnp.List(_root.Superclass).Builder {
-                return capnp.getList(_root.Superclass, self._b.getPointer(4), null);
-            }
-
-            pub fn initSuperclasses(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Superclass).Builder {
-                return capnp.initList(_root.Superclass, self._b.getPointer(4), _len);
+            pub fn init_methods(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Method).Builder {
+                return capnp.init_list(_root.Method, self._b.get_pointer(3), _len);
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setSuperclasses(self: @This(), _value: capnp.List(_root.Superclass).Reader) capnp.Error!void {
-                return self._b.getPointer(4).setList(_value.raw);
+            pub fn set_methods(self: @This(), _value: capnp.List(_root.Method).Reader) capnp.Error!void {
+                return self._b.get_pointer(3).set_list(_value.raw);
+            }
+
+            pub fn has_superclasses(self: @This()) bool {
+                return !self._b.get_pointer(4).is_null();
+            }
+
+            pub fn get_superclasses(self: @This()) capnp.Error!capnp.List(_root.Superclass).Builder {
+                return capnp.get_list(_root.Superclass, self._b.get_pointer(4), null);
+            }
+
+            pub fn init_superclasses(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Superclass).Builder {
+                return capnp.init_list(_root.Superclass, self._b.get_pointer(4), _len);
+            }
+
+            /// Sets the field to a deep copy of `value`.
+            pub fn set_superclasses(self: @This(), _value: capnp.List(_root.Superclass).Reader) capnp.Error!void {
+                return self._b.get_pointer(4).set_list(_value.raw);
             }
         };
     };
@@ -440,58 +440,58 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn hasType(self: @This()) bool {
-                return self._r.hasPointer(3);
+            pub fn has_type(self: @This()) bool {
+                return self._r.has_pointer(3);
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Reader {
-                return .{ ._r = try self._r.getStruct(3, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Reader {
+                return .{ ._r = try self._r.get_struct(3, null) };
             }
 
-            pub fn hasValue(self: @This()) bool {
-                return self._r.hasPointer(4);
+            pub fn has_value(self: @This()) bool {
+                return self._r.has_pointer(4);
             }
 
-            pub fn getValue(self: @This()) capnp.Error!_root.Value.Reader {
-                return .{ ._r = try self._r.getStruct(4, null) };
+            pub fn get_value(self: @This()) capnp.Error!_root.Value.Reader {
+                return .{ ._r = try self._r.get_struct(4, null) };
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn hasType(self: @This()) bool {
-                return !self._b.getPointer(3).isNull();
+            pub fn has_type(self: @This()) bool {
+                return !self._b.get_pointer(3).is_null();
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(3).getStruct(_root.Type.data_words, _root.Type.ptr_count, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(3).get_struct(_root.Type.data_words, _root.Type.ptr_count, null) };
             }
 
-            pub fn initType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(3).initStruct(_root.Type.data_words, _root.Type.ptr_count) };
-            }
-
-            /// Sets the field to a deep copy of `value`.
-            pub fn setType(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
-                return self._b.getPointer(3).setStruct(_value._r);
-            }
-
-            pub fn hasValue(self: @This()) bool {
-                return !self._b.getPointer(4).isNull();
-            }
-
-            pub fn getValue(self: @This()) capnp.Error!_root.Value.Builder {
-                return .{ ._b = try self._b.getPointer(4).getStruct(_root.Value.data_words, _root.Value.ptr_count, null) };
-            }
-
-            pub fn initValue(self: @This()) capnp.Error!_root.Value.Builder {
-                return .{ ._b = try self._b.getPointer(4).initStruct(_root.Value.data_words, _root.Value.ptr_count) };
+            pub fn init_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setValue(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
-                return self._b.getPointer(4).setStruct(_value._r);
+            pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
+                return self._b.get_pointer(3).set_struct(_value._r);
+            }
+
+            pub fn has_value(self: @This()) bool {
+                return !self._b.get_pointer(4).is_null();
+            }
+
+            pub fn get_value(self: @This()) capnp.Error!_root.Value.Builder {
+                return .{ ._b = try self._b.get_pointer(4).get_struct(_root.Value.data_words, _root.Value.ptr_count, null) };
+            }
+
+            pub fn init_value(self: @This()) capnp.Error!_root.Value.Builder {
+                return .{ ._b = try self._b.get_pointer(4).init_struct(_root.Value.data_words, _root.Value.ptr_count) };
+            }
+
+            /// Sets the field to a deep copy of `value`.
+            pub fn set_value(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
+                return self._b.get_pointer(4).set_struct(_value._r);
             }
         };
     };
@@ -504,177 +504,177 @@ pub const Node = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn hasType(self: @This()) bool {
-                return self._r.hasPointer(3);
+            pub fn has_type(self: @This()) bool {
+                return self._r.has_pointer(3);
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Reader {
-                return .{ ._r = try self._r.getStruct(3, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Reader {
+                return .{ ._r = try self._r.get_struct(3, null) };
             }
 
-            pub fn getTargetsFile(self: @This()) bool {
-                return self._r.readBool(112, false);
+            pub fn get_targets_file(self: @This()) bool {
+                return self._r.read_bool(112, false);
             }
 
-            pub fn getTargetsConst(self: @This()) bool {
-                return self._r.readBool(113, false);
+            pub fn get_targets_const(self: @This()) bool {
+                return self._r.read_bool(113, false);
             }
 
-            pub fn getTargetsEnum(self: @This()) bool {
-                return self._r.readBool(114, false);
+            pub fn get_targets_enum(self: @This()) bool {
+                return self._r.read_bool(114, false);
             }
 
-            pub fn getTargetsEnumerant(self: @This()) bool {
-                return self._r.readBool(115, false);
+            pub fn get_targets_enumerant(self: @This()) bool {
+                return self._r.read_bool(115, false);
             }
 
-            pub fn getTargetsStruct(self: @This()) bool {
-                return self._r.readBool(116, false);
+            pub fn get_targets_struct(self: @This()) bool {
+                return self._r.read_bool(116, false);
             }
 
-            pub fn getTargetsField(self: @This()) bool {
-                return self._r.readBool(117, false);
+            pub fn get_targets_field(self: @This()) bool {
+                return self._r.read_bool(117, false);
             }
 
-            pub fn getTargetsUnion(self: @This()) bool {
-                return self._r.readBool(118, false);
+            pub fn get_targets_union(self: @This()) bool {
+                return self._r.read_bool(118, false);
             }
 
-            pub fn getTargetsGroup(self: @This()) bool {
-                return self._r.readBool(119, false);
+            pub fn get_targets_group(self: @This()) bool {
+                return self._r.read_bool(119, false);
             }
 
-            pub fn getTargetsInterface(self: @This()) bool {
-                return self._r.readBool(120, false);
+            pub fn get_targets_interface(self: @This()) bool {
+                return self._r.read_bool(120, false);
             }
 
-            pub fn getTargetsMethod(self: @This()) bool {
-                return self._r.readBool(121, false);
+            pub fn get_targets_method(self: @This()) bool {
+                return self._r.read_bool(121, false);
             }
 
-            pub fn getTargetsParam(self: @This()) bool {
-                return self._r.readBool(122, false);
+            pub fn get_targets_param(self: @This()) bool {
+                return self._r.read_bool(122, false);
             }
 
-            pub fn getTargetsAnnotation(self: @This()) bool {
-                return self._r.readBool(123, false);
+            pub fn get_targets_annotation(self: @This()) bool {
+                return self._r.read_bool(123, false);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn hasType(self: @This()) bool {
-                return !self._b.getPointer(3).isNull();
+            pub fn has_type(self: @This()) bool {
+                return !self._b.get_pointer(3).is_null();
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(3).getStruct(_root.Type.data_words, _root.Type.ptr_count, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(3).get_struct(_root.Type.data_words, _root.Type.ptr_count, null) };
             }
 
-            pub fn initType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(3).initStruct(_root.Type.data_words, _root.Type.ptr_count) };
+            pub fn init_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setType(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
-                return self._b.getPointer(3).setStruct(_value._r);
+            pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
+                return self._b.get_pointer(3).set_struct(_value._r);
             }
 
-            pub fn getTargetsFile(self: @This()) bool {
-                return self._b.readBool(112, false);
+            pub fn get_targets_file(self: @This()) bool {
+                return self._b.read_bool(112, false);
             }
 
-            pub fn setTargetsFile(self: @This(), _value: bool) void {
-                self._b.writeBool(112, _value, false);
+            pub fn set_targets_file(self: @This(), _value: bool) void {
+                self._b.write_bool(112, _value, false);
             }
 
-            pub fn getTargetsConst(self: @This()) bool {
-                return self._b.readBool(113, false);
+            pub fn get_targets_const(self: @This()) bool {
+                return self._b.read_bool(113, false);
             }
 
-            pub fn setTargetsConst(self: @This(), _value: bool) void {
-                self._b.writeBool(113, _value, false);
+            pub fn set_targets_const(self: @This(), _value: bool) void {
+                self._b.write_bool(113, _value, false);
             }
 
-            pub fn getTargetsEnum(self: @This()) bool {
-                return self._b.readBool(114, false);
+            pub fn get_targets_enum(self: @This()) bool {
+                return self._b.read_bool(114, false);
             }
 
-            pub fn setTargetsEnum(self: @This(), _value: bool) void {
-                self._b.writeBool(114, _value, false);
+            pub fn set_targets_enum(self: @This(), _value: bool) void {
+                self._b.write_bool(114, _value, false);
             }
 
-            pub fn getTargetsEnumerant(self: @This()) bool {
-                return self._b.readBool(115, false);
+            pub fn get_targets_enumerant(self: @This()) bool {
+                return self._b.read_bool(115, false);
             }
 
-            pub fn setTargetsEnumerant(self: @This(), _value: bool) void {
-                self._b.writeBool(115, _value, false);
+            pub fn set_targets_enumerant(self: @This(), _value: bool) void {
+                self._b.write_bool(115, _value, false);
             }
 
-            pub fn getTargetsStruct(self: @This()) bool {
-                return self._b.readBool(116, false);
+            pub fn get_targets_struct(self: @This()) bool {
+                return self._b.read_bool(116, false);
             }
 
-            pub fn setTargetsStruct(self: @This(), _value: bool) void {
-                self._b.writeBool(116, _value, false);
+            pub fn set_targets_struct(self: @This(), _value: bool) void {
+                self._b.write_bool(116, _value, false);
             }
 
-            pub fn getTargetsField(self: @This()) bool {
-                return self._b.readBool(117, false);
+            pub fn get_targets_field(self: @This()) bool {
+                return self._b.read_bool(117, false);
             }
 
-            pub fn setTargetsField(self: @This(), _value: bool) void {
-                self._b.writeBool(117, _value, false);
+            pub fn set_targets_field(self: @This(), _value: bool) void {
+                self._b.write_bool(117, _value, false);
             }
 
-            pub fn getTargetsUnion(self: @This()) bool {
-                return self._b.readBool(118, false);
+            pub fn get_targets_union(self: @This()) bool {
+                return self._b.read_bool(118, false);
             }
 
-            pub fn setTargetsUnion(self: @This(), _value: bool) void {
-                self._b.writeBool(118, _value, false);
+            pub fn set_targets_union(self: @This(), _value: bool) void {
+                self._b.write_bool(118, _value, false);
             }
 
-            pub fn getTargetsGroup(self: @This()) bool {
-                return self._b.readBool(119, false);
+            pub fn get_targets_group(self: @This()) bool {
+                return self._b.read_bool(119, false);
             }
 
-            pub fn setTargetsGroup(self: @This(), _value: bool) void {
-                self._b.writeBool(119, _value, false);
+            pub fn set_targets_group(self: @This(), _value: bool) void {
+                self._b.write_bool(119, _value, false);
             }
 
-            pub fn getTargetsInterface(self: @This()) bool {
-                return self._b.readBool(120, false);
+            pub fn get_targets_interface(self: @This()) bool {
+                return self._b.read_bool(120, false);
             }
 
-            pub fn setTargetsInterface(self: @This(), _value: bool) void {
-                self._b.writeBool(120, _value, false);
+            pub fn set_targets_interface(self: @This(), _value: bool) void {
+                self._b.write_bool(120, _value, false);
             }
 
-            pub fn getTargetsMethod(self: @This()) bool {
-                return self._b.readBool(121, false);
+            pub fn get_targets_method(self: @This()) bool {
+                return self._b.read_bool(121, false);
             }
 
-            pub fn setTargetsMethod(self: @This(), _value: bool) void {
-                self._b.writeBool(121, _value, false);
+            pub fn set_targets_method(self: @This(), _value: bool) void {
+                self._b.write_bool(121, _value, false);
             }
 
-            pub fn getTargetsParam(self: @This()) bool {
-                return self._b.readBool(122, false);
+            pub fn get_targets_param(self: @This()) bool {
+                return self._b.read_bool(122, false);
             }
 
-            pub fn setTargetsParam(self: @This(), _value: bool) void {
-                self._b.writeBool(122, _value, false);
+            pub fn set_targets_param(self: @This(), _value: bool) void {
+                self._b.write_bool(122, _value, false);
             }
 
-            pub fn getTargetsAnnotation(self: @This()) bool {
-                return self._b.readBool(123, false);
+            pub fn get_targets_annotation(self: @This()) bool {
+                return self._b.read_bool(123, false);
             }
 
-            pub fn setTargetsAnnotation(self: @This(), _value: bool) void {
-                self._b.writeBool(123, _value, false);
+            pub fn set_targets_annotation(self: @This(), _value: bool) void {
+                self._b.write_bool(123, _value, false);
             }
         };
     };
@@ -692,85 +692,85 @@ pub const Node = struct {
         _r: capnp.StructReader,
 
         pub fn which(self: @This()) _root.Node.Which {
-            return @fromBackingInt(self._r.readData(u16, 12, 0));
+            return @fromBackingInt(self._r.read_data(u16, 12, 0));
         }
 
-        pub fn getId(self: @This()) u64 {
-            return self._r.readData(u64, 0, 0);
+        pub fn get_id(self: @This()) u64 {
+            return self._r.read_data(u64, 0, 0);
         }
 
-        pub fn hasDisplayName(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_display_name(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getDisplayName(self: @This()) capnp.Error![]const u8 {
-            return self._r.getPointer(0).getText("");
+        pub fn get_display_name(self: @This()) capnp.Error![]const u8 {
+            return self._r.get_pointer(0).get_text("");
         }
 
-        pub fn getDisplayNamePrefixLength(self: @This()) u32 {
-            return self._r.readData(u32, 8, 0);
+        pub fn get_display_name_prefix_length(self: @This()) u32 {
+            return self._r.read_data(u32, 8, 0);
         }
 
-        pub fn getScopeId(self: @This()) u64 {
-            return self._r.readData(u64, 16, 0);
+        pub fn get_scope_id(self: @This()) u64 {
+            return self._r.read_data(u64, 16, 0);
         }
 
-        pub fn hasNestedNodes(self: @This()) bool {
-            return self._r.hasPointer(1);
+        pub fn has_nested_nodes(self: @This()) bool {
+            return self._r.has_pointer(1);
         }
 
-        pub fn getNestedNodes(self: @This()) capnp.Error!capnp.List(_root.Node.NestedNode).Reader {
-            return capnp.readList(_root.Node.NestedNode, self._r.getPointer(1), null);
+        pub fn get_nested_nodes(self: @This()) capnp.Error!capnp.List(_root.Node.NestedNode).Reader {
+            return capnp.read_list(_root.Node.NestedNode, self._r.get_pointer(1), null);
         }
 
-        pub fn hasAnnotations(self: @This()) bool {
-            return self._r.hasPointer(2);
+        pub fn has_annotations(self: @This()) bool {
+            return self._r.has_pointer(2);
         }
 
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
-            return capnp.readList(_root.Annotation, self._r.getPointer(2), null);
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
+            return capnp.read_list(_root.Annotation, self._r.get_pointer(2), null);
         }
 
-        pub fn getFile(_: @This()) void {}
+        pub fn get_file(_: @This()) void {}
 
-        pub fn getStruct(self: @This()) _root.Node.Struct.Reader {
+        pub fn get_struct(self: @This()) _root.Node.Struct.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getEnum(self: @This()) _root.Node.Enum.Reader {
+        pub fn get_enum(self: @This()) _root.Node.Enum.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getInterface(self: @This()) _root.Node.Interface.Reader {
+        pub fn get_interface(self: @This()) _root.Node.Interface.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getConst(self: @This()) _root.Node.Const.Reader {
+        pub fn get_const(self: @This()) _root.Node.Const.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getAnnotation(self: @This()) _root.Node.Annotation.Reader {
+        pub fn get_annotation(self: @This()) _root.Node.Annotation.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn hasParameters(self: @This()) bool {
-            return self._r.hasPointer(5);
+        pub fn has_parameters(self: @This()) bool {
+            return self._r.has_pointer(5);
         }
 
-        pub fn getParameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Reader {
-            return capnp.readList(_root.Node.Parameter, self._r.getPointer(5), null);
+        pub fn get_parameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Reader {
+            return capnp.read_list(_root.Node.Parameter, self._r.get_pointer(5), null);
         }
 
-        pub fn getIsGeneric(self: @This()) bool {
-            return self._r.readBool(288, false);
+        pub fn get_is_generic(self: @This()) bool {
+            return self._r.read_bool(288, false);
         }
 
-        pub fn getStartByte(self: @This()) u32 {
-            return self._r.readData(u32, 40, 0);
+        pub fn get_start_byte(self: @This()) u32 {
+            return self._r.read_data(u32, 40, 0);
         }
 
-        pub fn getEndByte(self: @This()) u32 {
-            return self._r.readData(u32, 44, 0);
+        pub fn get_end_byte(self: @This()) u32 {
+            return self._r.read_data(u32, 44, 0);
         }
     };
 
@@ -778,192 +778,192 @@ pub const Node = struct {
         _b: capnp.StructBuilder,
 
         pub fn which(self: @This()) _root.Node.Which {
-            return @fromBackingInt(self._b.readData(u16, 12, 0));
+            return @fromBackingInt(self._b.read_data(u16, 12, 0));
         }
 
-        pub fn getId(self: @This()) u64 {
-            return self._b.readData(u64, 0, 0);
+        pub fn get_id(self: @This()) u64 {
+            return self._b.read_data(u64, 0, 0);
         }
 
-        pub fn setId(self: @This(), _value: u64) void {
-            self._b.writeData(u64, 0, _value, 0);
+        pub fn set_id(self: @This(), _value: u64) void {
+            self._b.write_data(u64, 0, _value, 0);
         }
 
-        pub fn hasDisplayName(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_display_name(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getDisplayName(self: @This()) capnp.Error![]const u8 {
-            return self._b.getPointer(0).getText("");
+        pub fn get_display_name(self: @This()) capnp.Error![]const u8 {
+            return self._b.get_pointer(0).get_text("");
         }
 
-        pub fn setDisplayName(self: @This(), _value: []const u8) capnp.Error!void {
-            return self._b.getPointer(0).setText(_value);
+        pub fn set_display_name(self: @This(), _value: []const u8) capnp.Error!void {
+            return self._b.get_pointer(0).set_text(_value);
         }
 
-        pub fn getDisplayNamePrefixLength(self: @This()) u32 {
-            return self._b.readData(u32, 8, 0);
+        pub fn get_display_name_prefix_length(self: @This()) u32 {
+            return self._b.read_data(u32, 8, 0);
         }
 
-        pub fn setDisplayNamePrefixLength(self: @This(), _value: u32) void {
-            self._b.writeData(u32, 8, _value, 0);
+        pub fn set_display_name_prefix_length(self: @This(), _value: u32) void {
+            self._b.write_data(u32, 8, _value, 0);
         }
 
-        pub fn getScopeId(self: @This()) u64 {
-            return self._b.readData(u64, 16, 0);
+        pub fn get_scope_id(self: @This()) u64 {
+            return self._b.read_data(u64, 16, 0);
         }
 
-        pub fn setScopeId(self: @This(), _value: u64) void {
-            self._b.writeData(u64, 16, _value, 0);
+        pub fn set_scope_id(self: @This(), _value: u64) void {
+            self._b.write_data(u64, 16, _value, 0);
         }
 
-        pub fn hasNestedNodes(self: @This()) bool {
-            return !self._b.getPointer(1).isNull();
+        pub fn has_nested_nodes(self: @This()) bool {
+            return !self._b.get_pointer(1).is_null();
         }
 
-        pub fn getNestedNodes(self: @This()) capnp.Error!capnp.List(_root.Node.NestedNode).Builder {
-            return capnp.getList(_root.Node.NestedNode, self._b.getPointer(1), null);
+        pub fn get_nested_nodes(self: @This()) capnp.Error!capnp.List(_root.Node.NestedNode).Builder {
+            return capnp.get_list(_root.Node.NestedNode, self._b.get_pointer(1), null);
         }
 
-        pub fn initNestedNodes(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.NestedNode).Builder {
-            return capnp.initList(_root.Node.NestedNode, self._b.getPointer(1), _len);
-        }
-
-        /// Sets the field to a deep copy of `value`.
-        pub fn setNestedNodes(self: @This(), _value: capnp.List(_root.Node.NestedNode).Reader) capnp.Error!void {
-            return self._b.getPointer(1).setList(_value.raw);
-        }
-
-        pub fn hasAnnotations(self: @This()) bool {
-            return !self._b.getPointer(2).isNull();
-        }
-
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.getList(_root.Annotation, self._b.getPointer(2), null);
-        }
-
-        pub fn initAnnotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.initList(_root.Annotation, self._b.getPointer(2), _len);
+        pub fn init_nested_nodes(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.NestedNode).Builder {
+            return capnp.init_list(_root.Node.NestedNode, self._b.get_pointer(1), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setAnnotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
-            return self._b.getPointer(2).setList(_value.raw);
+        pub fn set_nested_nodes(self: @This(), _value: capnp.List(_root.Node.NestedNode).Reader) capnp.Error!void {
+            return self._b.get_pointer(1).set_list(_value.raw);
         }
 
-        pub fn setFile(self: @This()) void {
-            self._b.writeData(u16, 12, 0, 0);
+        pub fn has_annotations(self: @This()) bool {
+            return !self._b.get_pointer(2).is_null();
         }
 
-        pub fn getStruct(self: @This()) _root.Node.Struct.Builder {
-            return .{ ._b = self._b };
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.get_list(_root.Annotation, self._b.get_pointer(2), null);
         }
 
-        pub fn initStruct(self: @This()) _root.Node.Struct.Builder {
-            self._b.writeData(u16, 12, 1, 0);
-            self._b.writeData(u16, 14, 0, 0);
-            self._b.writeData(u16, 24, 0, 0);
-            self._b.writeData(u16, 26, 0, 0);
-            self._b.writeBool(224, false, false);
-            self._b.writeData(u16, 30, 0, 0);
-            self._b.writeData(u32, 32, 0, 0);
-            self._b.getPointer(3).clear();
-            return .{ ._b = self._b };
-        }
-
-        pub fn getEnum(self: @This()) _root.Node.Enum.Builder {
-            return .{ ._b = self._b };
-        }
-
-        pub fn initEnum(self: @This()) _root.Node.Enum.Builder {
-            self._b.writeData(u16, 12, 2, 0);
-            self._b.getPointer(3).clear();
-            return .{ ._b = self._b };
-        }
-
-        pub fn getInterface(self: @This()) _root.Node.Interface.Builder {
-            return .{ ._b = self._b };
-        }
-
-        pub fn initInterface(self: @This()) _root.Node.Interface.Builder {
-            self._b.writeData(u16, 12, 3, 0);
-            self._b.getPointer(3).clear();
-            self._b.getPointer(4).clear();
-            return .{ ._b = self._b };
-        }
-
-        pub fn getConst(self: @This()) _root.Node.Const.Builder {
-            return .{ ._b = self._b };
-        }
-
-        pub fn initConst(self: @This()) _root.Node.Const.Builder {
-            self._b.writeData(u16, 12, 4, 0);
-            self._b.getPointer(3).clear();
-            self._b.getPointer(4).clear();
-            return .{ ._b = self._b };
-        }
-
-        pub fn getAnnotation(self: @This()) _root.Node.Annotation.Builder {
-            return .{ ._b = self._b };
-        }
-
-        pub fn initAnnotation(self: @This()) _root.Node.Annotation.Builder {
-            self._b.writeData(u16, 12, 5, 0);
-            self._b.getPointer(3).clear();
-            self._b.writeBool(112, false, false);
-            self._b.writeBool(113, false, false);
-            self._b.writeBool(114, false, false);
-            self._b.writeBool(115, false, false);
-            self._b.writeBool(116, false, false);
-            self._b.writeBool(117, false, false);
-            self._b.writeBool(118, false, false);
-            self._b.writeBool(119, false, false);
-            self._b.writeBool(120, false, false);
-            self._b.writeBool(121, false, false);
-            self._b.writeBool(122, false, false);
-            self._b.writeBool(123, false, false);
-            return .{ ._b = self._b };
-        }
-
-        pub fn hasParameters(self: @This()) bool {
-            return !self._b.getPointer(5).isNull();
-        }
-
-        pub fn getParameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
-            return capnp.getList(_root.Node.Parameter, self._b.getPointer(5), null);
-        }
-
-        pub fn initParameters(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
-            return capnp.initList(_root.Node.Parameter, self._b.getPointer(5), _len);
+        pub fn init_annotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.init_list(_root.Annotation, self._b.get_pointer(2), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setParameters(self: @This(), _value: capnp.List(_root.Node.Parameter).Reader) capnp.Error!void {
-            return self._b.getPointer(5).setList(_value.raw);
+        pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
+            return self._b.get_pointer(2).set_list(_value.raw);
         }
 
-        pub fn getIsGeneric(self: @This()) bool {
-            return self._b.readBool(288, false);
+        pub fn set_file(self: @This()) void {
+            self._b.write_data(u16, 12, 0, 0);
         }
 
-        pub fn setIsGeneric(self: @This(), _value: bool) void {
-            self._b.writeBool(288, _value, false);
+        pub fn get_struct(self: @This()) _root.Node.Struct.Builder {
+            return .{ ._b = self._b };
         }
 
-        pub fn getStartByte(self: @This()) u32 {
-            return self._b.readData(u32, 40, 0);
+        pub fn init_struct(self: @This()) _root.Node.Struct.Builder {
+            self._b.write_data(u16, 12, 1, 0);
+            self._b.write_data(u16, 14, 0, 0);
+            self._b.write_data(u16, 24, 0, 0);
+            self._b.write_data(u16, 26, 0, 0);
+            self._b.write_bool(224, false, false);
+            self._b.write_data(u16, 30, 0, 0);
+            self._b.write_data(u32, 32, 0, 0);
+            self._b.get_pointer(3).clear();
+            return .{ ._b = self._b };
         }
 
-        pub fn setStartByte(self: @This(), _value: u32) void {
-            self._b.writeData(u32, 40, _value, 0);
+        pub fn get_enum(self: @This()) _root.Node.Enum.Builder {
+            return .{ ._b = self._b };
         }
 
-        pub fn getEndByte(self: @This()) u32 {
-            return self._b.readData(u32, 44, 0);
+        pub fn init_enum(self: @This()) _root.Node.Enum.Builder {
+            self._b.write_data(u16, 12, 2, 0);
+            self._b.get_pointer(3).clear();
+            return .{ ._b = self._b };
         }
 
-        pub fn setEndByte(self: @This(), _value: u32) void {
-            self._b.writeData(u32, 44, _value, 0);
+        pub fn get_interface(self: @This()) _root.Node.Interface.Builder {
+            return .{ ._b = self._b };
+        }
+
+        pub fn init_interface(self: @This()) _root.Node.Interface.Builder {
+            self._b.write_data(u16, 12, 3, 0);
+            self._b.get_pointer(3).clear();
+            self._b.get_pointer(4).clear();
+            return .{ ._b = self._b };
+        }
+
+        pub fn get_const(self: @This()) _root.Node.Const.Builder {
+            return .{ ._b = self._b };
+        }
+
+        pub fn init_const(self: @This()) _root.Node.Const.Builder {
+            self._b.write_data(u16, 12, 4, 0);
+            self._b.get_pointer(3).clear();
+            self._b.get_pointer(4).clear();
+            return .{ ._b = self._b };
+        }
+
+        pub fn get_annotation(self: @This()) _root.Node.Annotation.Builder {
+            return .{ ._b = self._b };
+        }
+
+        pub fn init_annotation(self: @This()) _root.Node.Annotation.Builder {
+            self._b.write_data(u16, 12, 5, 0);
+            self._b.get_pointer(3).clear();
+            self._b.write_bool(112, false, false);
+            self._b.write_bool(113, false, false);
+            self._b.write_bool(114, false, false);
+            self._b.write_bool(115, false, false);
+            self._b.write_bool(116, false, false);
+            self._b.write_bool(117, false, false);
+            self._b.write_bool(118, false, false);
+            self._b.write_bool(119, false, false);
+            self._b.write_bool(120, false, false);
+            self._b.write_bool(121, false, false);
+            self._b.write_bool(122, false, false);
+            self._b.write_bool(123, false, false);
+            return .{ ._b = self._b };
+        }
+
+        pub fn has_parameters(self: @This()) bool {
+            return !self._b.get_pointer(5).is_null();
+        }
+
+        pub fn get_parameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
+            return capnp.get_list(_root.Node.Parameter, self._b.get_pointer(5), null);
+        }
+
+        pub fn init_parameters(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
+            return capnp.init_list(_root.Node.Parameter, self._b.get_pointer(5), _len);
+        }
+
+        /// Sets the field to a deep copy of `value`.
+        pub fn set_parameters(self: @This(), _value: capnp.List(_root.Node.Parameter).Reader) capnp.Error!void {
+            return self._b.get_pointer(5).set_list(_value.raw);
+        }
+
+        pub fn get_is_generic(self: @This()) bool {
+            return self._b.read_bool(288, false);
+        }
+
+        pub fn set_is_generic(self: @This(), _value: bool) void {
+            self._b.write_bool(288, _value, false);
+        }
+
+        pub fn get_start_byte(self: @This()) u32 {
+            return self._b.read_data(u32, 40, 0);
+        }
+
+        pub fn set_start_byte(self: @This(), _value: u32) void {
+            self._b.write_data(u32, 40, _value, 0);
+        }
+
+        pub fn get_end_byte(self: @This()) u32 {
+            return self._b.read_data(u32, 44, 0);
+        }
+
+        pub fn set_end_byte(self: @This(), _value: u32) void {
+            self._b.write_data(u32, 44, _value, 0);
         }
     };
 };
@@ -972,7 +972,7 @@ pub const Field = struct {
     pub const type_id: u64 = 0x9aad50a41f4af45f;
     pub const data_words: u16 = 3;
     pub const ptr_count: u16 = 4;
-    pub const noDiscriminant: u16 = 65535;
+    pub const no_discriminant: u16 = 65535;
     pub const Slot = struct {
         pub const capnp_kind: capnp.Kind = .@"struct";
         pub const type_id: u64 = 0xc42305476bb4746f;
@@ -982,82 +982,82 @@ pub const Field = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getOffset(self: @This()) u32 {
-                return self._r.readData(u32, 4, 0);
+            pub fn get_offset(self: @This()) u32 {
+                return self._r.read_data(u32, 4, 0);
             }
 
-            pub fn hasType(self: @This()) bool {
-                return self._r.hasPointer(2);
+            pub fn has_type(self: @This()) bool {
+                return self._r.has_pointer(2);
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Reader {
-                return .{ ._r = try self._r.getStruct(2, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Reader {
+                return .{ ._r = try self._r.get_struct(2, null) };
             }
 
-            pub fn hasDefaultValue(self: @This()) bool {
-                return self._r.hasPointer(3);
+            pub fn has_default_value(self: @This()) bool {
+                return self._r.has_pointer(3);
             }
 
-            pub fn getDefaultValue(self: @This()) capnp.Error!_root.Value.Reader {
-                return .{ ._r = try self._r.getStruct(3, null) };
+            pub fn get_default_value(self: @This()) capnp.Error!_root.Value.Reader {
+                return .{ ._r = try self._r.get_struct(3, null) };
             }
 
-            pub fn getHadExplicitDefault(self: @This()) bool {
-                return self._r.readBool(128, false);
+            pub fn get_had_explicit_default(self: @This()) bool {
+                return self._r.read_bool(128, false);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getOffset(self: @This()) u32 {
-                return self._b.readData(u32, 4, 0);
+            pub fn get_offset(self: @This()) u32 {
+                return self._b.read_data(u32, 4, 0);
             }
 
-            pub fn setOffset(self: @This(), _value: u32) void {
-                self._b.writeData(u32, 4, _value, 0);
+            pub fn set_offset(self: @This(), _value: u32) void {
+                self._b.write_data(u32, 4, _value, 0);
             }
 
-            pub fn hasType(self: @This()) bool {
-                return !self._b.getPointer(2).isNull();
+            pub fn has_type(self: @This()) bool {
+                return !self._b.get_pointer(2).is_null();
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(2).getStruct(_root.Type.data_words, _root.Type.ptr_count, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(2).get_struct(_root.Type.data_words, _root.Type.ptr_count, null) };
             }
 
-            pub fn initType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(2).initStruct(_root.Type.data_words, _root.Type.ptr_count) };
-            }
-
-            /// Sets the field to a deep copy of `value`.
-            pub fn setType(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
-                return self._b.getPointer(2).setStruct(_value._r);
-            }
-
-            pub fn hasDefaultValue(self: @This()) bool {
-                return !self._b.getPointer(3).isNull();
-            }
-
-            pub fn getDefaultValue(self: @This()) capnp.Error!_root.Value.Builder {
-                return .{ ._b = try self._b.getPointer(3).getStruct(_root.Value.data_words, _root.Value.ptr_count, null) };
-            }
-
-            pub fn initDefaultValue(self: @This()) capnp.Error!_root.Value.Builder {
-                return .{ ._b = try self._b.getPointer(3).initStruct(_root.Value.data_words, _root.Value.ptr_count) };
+            pub fn init_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(2).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setDefaultValue(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
-                return self._b.getPointer(3).setStruct(_value._r);
+            pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
+                return self._b.get_pointer(2).set_struct(_value._r);
             }
 
-            pub fn getHadExplicitDefault(self: @This()) bool {
-                return self._b.readBool(128, false);
+            pub fn has_default_value(self: @This()) bool {
+                return !self._b.get_pointer(3).is_null();
             }
 
-            pub fn setHadExplicitDefault(self: @This(), _value: bool) void {
-                self._b.writeBool(128, _value, false);
+            pub fn get_default_value(self: @This()) capnp.Error!_root.Value.Builder {
+                return .{ ._b = try self._b.get_pointer(3).get_struct(_root.Value.data_words, _root.Value.ptr_count, null) };
+            }
+
+            pub fn init_default_value(self: @This()) capnp.Error!_root.Value.Builder {
+                return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Value.data_words, _root.Value.ptr_count) };
+            }
+
+            /// Sets the field to a deep copy of `value`.
+            pub fn set_default_value(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
+                return self._b.get_pointer(3).set_struct(_value._r);
+            }
+
+            pub fn get_had_explicit_default(self: @This()) bool {
+                return self._b.read_bool(128, false);
+            }
+
+            pub fn set_had_explicit_default(self: @This(), _value: bool) void {
+                self._b.write_bool(128, _value, false);
             }
         };
     };
@@ -1070,20 +1070,20 @@ pub const Field = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._r.readData(u64, 16, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._r.read_data(u64, 16, 0);
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._b.readData(u64, 16, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._b.read_data(u64, 16, 0);
             }
 
-            pub fn setTypeId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 16, _value, 0);
+            pub fn set_type_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 16, _value, 0);
             }
         };
     };
@@ -1102,13 +1102,13 @@ pub const Field = struct {
             _r: capnp.StructReader,
 
             pub fn which(self: @This()) _root.Field.Ordinal.Which {
-                return @fromBackingInt(self._r.readData(u16, 10, 0));
+                return @fromBackingInt(self._r.read_data(u16, 10, 0));
             }
 
-            pub fn getImplicit(_: @This()) void {}
+            pub fn get_implicit(_: @This()) void {}
 
-            pub fn getExplicit(self: @This()) u16 {
-                return self._r.readData(u16, 12, 0);
+            pub fn get_explicit(self: @This()) u16 {
+                return self._r.read_data(u16, 12, 0);
             }
         };
 
@@ -1116,20 +1116,20 @@ pub const Field = struct {
             _b: capnp.StructBuilder,
 
             pub fn which(self: @This()) _root.Field.Ordinal.Which {
-                return @fromBackingInt(self._b.readData(u16, 10, 0));
+                return @fromBackingInt(self._b.read_data(u16, 10, 0));
             }
 
-            pub fn setImplicit(self: @This()) void {
-                self._b.writeData(u16, 10, 0, 0);
+            pub fn set_implicit(self: @This()) void {
+                self._b.write_data(u16, 10, 0, 0);
             }
 
-            pub fn getExplicit(self: @This()) u16 {
-                return self._b.readData(u16, 12, 0);
+            pub fn get_explicit(self: @This()) u16 {
+                return self._b.read_data(u16, 12, 0);
             }
 
-            pub fn setExplicit(self: @This(), _value: u16) void {
-                self._b.writeData(u16, 10, 1, 0);
-                self._b.writeData(u16, 12, _value, 0);
+            pub fn set_explicit(self: @This(), _value: u16) void {
+                self._b.write_data(u16, 10, 1, 0);
+                self._b.write_data(u16, 12, _value, 0);
             }
         };
     };
@@ -1143,42 +1143,42 @@ pub const Field = struct {
         _r: capnp.StructReader,
 
         pub fn which(self: @This()) _root.Field.Which {
-            return @fromBackingInt(self._r.readData(u16, 8, 0));
+            return @fromBackingInt(self._r.read_data(u16, 8, 0));
         }
 
-        pub fn hasName(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_name(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getName(self: @This()) capnp.Error![]const u8 {
-            return self._r.getPointer(0).getText("");
+        pub fn get_name(self: @This()) capnp.Error![]const u8 {
+            return self._r.get_pointer(0).get_text("");
         }
 
-        pub fn getCodeOrder(self: @This()) u16 {
-            return self._r.readData(u16, 0, 0);
+        pub fn get_code_order(self: @This()) u16 {
+            return self._r.read_data(u16, 0, 0);
         }
 
-        pub fn hasAnnotations(self: @This()) bool {
-            return self._r.hasPointer(1);
+        pub fn has_annotations(self: @This()) bool {
+            return self._r.has_pointer(1);
         }
 
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
-            return capnp.readList(_root.Annotation, self._r.getPointer(1), null);
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
+            return capnp.read_list(_root.Annotation, self._r.get_pointer(1), null);
         }
 
-        pub fn getDiscriminantValue(self: @This()) u16 {
-            return self._r.readData(u16, 2, 65535);
+        pub fn get_discriminant_value(self: @This()) u16 {
+            return self._r.read_data(u16, 2, 65535);
         }
 
-        pub fn getSlot(self: @This()) _root.Field.Slot.Reader {
+        pub fn get_slot(self: @This()) _root.Field.Slot.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getGroup(self: @This()) _root.Field.Group.Reader {
+        pub fn get_group(self: @This()) _root.Field.Group.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getOrdinal(self: @This()) _root.Field.Ordinal.Reader {
+        pub fn get_ordinal(self: @This()) _root.Field.Ordinal.Reader {
             return .{ ._r = self._r };
         }
     };
@@ -1187,83 +1187,83 @@ pub const Field = struct {
         _b: capnp.StructBuilder,
 
         pub fn which(self: @This()) _root.Field.Which {
-            return @fromBackingInt(self._b.readData(u16, 8, 0));
+            return @fromBackingInt(self._b.read_data(u16, 8, 0));
         }
 
-        pub fn hasName(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_name(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getName(self: @This()) capnp.Error![]const u8 {
-            return self._b.getPointer(0).getText("");
+        pub fn get_name(self: @This()) capnp.Error![]const u8 {
+            return self._b.get_pointer(0).get_text("");
         }
 
-        pub fn setName(self: @This(), _value: []const u8) capnp.Error!void {
-            return self._b.getPointer(0).setText(_value);
+        pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
+            return self._b.get_pointer(0).set_text(_value);
         }
 
-        pub fn getCodeOrder(self: @This()) u16 {
-            return self._b.readData(u16, 0, 0);
+        pub fn get_code_order(self: @This()) u16 {
+            return self._b.read_data(u16, 0, 0);
         }
 
-        pub fn setCodeOrder(self: @This(), _value: u16) void {
-            self._b.writeData(u16, 0, _value, 0);
+        pub fn set_code_order(self: @This(), _value: u16) void {
+            self._b.write_data(u16, 0, _value, 0);
         }
 
-        pub fn hasAnnotations(self: @This()) bool {
-            return !self._b.getPointer(1).isNull();
+        pub fn has_annotations(self: @This()) bool {
+            return !self._b.get_pointer(1).is_null();
         }
 
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.getList(_root.Annotation, self._b.getPointer(1), null);
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.get_list(_root.Annotation, self._b.get_pointer(1), null);
         }
 
-        pub fn initAnnotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.initList(_root.Annotation, self._b.getPointer(1), _len);
+        pub fn init_annotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.init_list(_root.Annotation, self._b.get_pointer(1), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setAnnotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
-            return self._b.getPointer(1).setList(_value.raw);
+        pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
+            return self._b.get_pointer(1).set_list(_value.raw);
         }
 
-        pub fn getDiscriminantValue(self: @This()) u16 {
-            return self._b.readData(u16, 2, 65535);
+        pub fn get_discriminant_value(self: @This()) u16 {
+            return self._b.read_data(u16, 2, 65535);
         }
 
-        pub fn setDiscriminantValue(self: @This(), _value: u16) void {
-            self._b.writeData(u16, 2, _value, 65535);
+        pub fn set_discriminant_value(self: @This(), _value: u16) void {
+            self._b.write_data(u16, 2, _value, 65535);
         }
 
-        pub fn getSlot(self: @This()) _root.Field.Slot.Builder {
+        pub fn get_slot(self: @This()) _root.Field.Slot.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initSlot(self: @This()) _root.Field.Slot.Builder {
-            self._b.writeData(u16, 8, 0, 0);
-            self._b.writeData(u32, 4, 0, 0);
-            self._b.getPointer(2).clear();
-            self._b.getPointer(3).clear();
-            self._b.writeBool(128, false, false);
+        pub fn init_slot(self: @This()) _root.Field.Slot.Builder {
+            self._b.write_data(u16, 8, 0, 0);
+            self._b.write_data(u32, 4, 0, 0);
+            self._b.get_pointer(2).clear();
+            self._b.get_pointer(3).clear();
+            self._b.write_bool(128, false, false);
             return .{ ._b = self._b };
         }
 
-        pub fn getGroup(self: @This()) _root.Field.Group.Builder {
+        pub fn get_group(self: @This()) _root.Field.Group.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initGroup(self: @This()) _root.Field.Group.Builder {
-            self._b.writeData(u16, 8, 1, 0);
-            self._b.writeData(u64, 16, 0, 0);
+        pub fn init_group(self: @This()) _root.Field.Group.Builder {
+            self._b.write_data(u16, 8, 1, 0);
+            self._b.write_data(u64, 16, 0, 0);
             return .{ ._b = self._b };
         }
 
-        pub fn getOrdinal(self: @This()) _root.Field.Ordinal.Builder {
+        pub fn get_ordinal(self: @This()) _root.Field.Ordinal.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initOrdinal(self: @This()) _root.Field.Ordinal.Builder {
-            self._b.writeData(u16, 12, 0, 0);
+        pub fn init_ordinal(self: @This()) _root.Field.Ordinal.Builder {
+            self._b.write_data(u16, 12, 0, 0);
             return .{ ._b = self._b };
         }
     };
@@ -1277,65 +1277,65 @@ pub const Enumerant = struct {
     pub const Reader = struct {
         _r: capnp.StructReader,
 
-        pub fn hasName(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_name(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getName(self: @This()) capnp.Error![]const u8 {
-            return self._r.getPointer(0).getText("");
+        pub fn get_name(self: @This()) capnp.Error![]const u8 {
+            return self._r.get_pointer(0).get_text("");
         }
 
-        pub fn getCodeOrder(self: @This()) u16 {
-            return self._r.readData(u16, 0, 0);
+        pub fn get_code_order(self: @This()) u16 {
+            return self._r.read_data(u16, 0, 0);
         }
 
-        pub fn hasAnnotations(self: @This()) bool {
-            return self._r.hasPointer(1);
+        pub fn has_annotations(self: @This()) bool {
+            return self._r.has_pointer(1);
         }
 
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
-            return capnp.readList(_root.Annotation, self._r.getPointer(1), null);
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
+            return capnp.read_list(_root.Annotation, self._r.get_pointer(1), null);
         }
     };
 
     pub const Builder = struct {
         _b: capnp.StructBuilder,
 
-        pub fn hasName(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_name(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getName(self: @This()) capnp.Error![]const u8 {
-            return self._b.getPointer(0).getText("");
+        pub fn get_name(self: @This()) capnp.Error![]const u8 {
+            return self._b.get_pointer(0).get_text("");
         }
 
-        pub fn setName(self: @This(), _value: []const u8) capnp.Error!void {
-            return self._b.getPointer(0).setText(_value);
+        pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
+            return self._b.get_pointer(0).set_text(_value);
         }
 
-        pub fn getCodeOrder(self: @This()) u16 {
-            return self._b.readData(u16, 0, 0);
+        pub fn get_code_order(self: @This()) u16 {
+            return self._b.read_data(u16, 0, 0);
         }
 
-        pub fn setCodeOrder(self: @This(), _value: u16) void {
-            self._b.writeData(u16, 0, _value, 0);
+        pub fn set_code_order(self: @This(), _value: u16) void {
+            self._b.write_data(u16, 0, _value, 0);
         }
 
-        pub fn hasAnnotations(self: @This()) bool {
-            return !self._b.getPointer(1).isNull();
+        pub fn has_annotations(self: @This()) bool {
+            return !self._b.get_pointer(1).is_null();
         }
 
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.getList(_root.Annotation, self._b.getPointer(1), null);
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.get_list(_root.Annotation, self._b.get_pointer(1), null);
         }
 
-        pub fn initAnnotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.initList(_root.Annotation, self._b.getPointer(1), _len);
+        pub fn init_annotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.init_list(_root.Annotation, self._b.get_pointer(1), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setAnnotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
-            return self._b.getPointer(1).setList(_value.raw);
+        pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
+            return self._b.get_pointer(1).set_list(_value.raw);
         }
     };
 };
@@ -1348,45 +1348,45 @@ pub const Superclass = struct {
     pub const Reader = struct {
         _r: capnp.StructReader,
 
-        pub fn getId(self: @This()) u64 {
-            return self._r.readData(u64, 0, 0);
+        pub fn get_id(self: @This()) u64 {
+            return self._r.read_data(u64, 0, 0);
         }
 
-        pub fn hasBrand(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_brand(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Reader {
-            return .{ ._r = try self._r.getStruct(0, null) };
+        pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Reader {
+            return .{ ._r = try self._r.get_struct(0, null) };
         }
     };
 
     pub const Builder = struct {
         _b: capnp.StructBuilder,
 
-        pub fn getId(self: @This()) u64 {
-            return self._b.readData(u64, 0, 0);
+        pub fn get_id(self: @This()) u64 {
+            return self._b.read_data(u64, 0, 0);
         }
 
-        pub fn setId(self: @This(), _value: u64) void {
-            self._b.writeData(u64, 0, _value, 0);
+        pub fn set_id(self: @This(), _value: u64) void {
+            self._b.write_data(u64, 0, _value, 0);
         }
 
-        pub fn hasBrand(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_brand(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(0).getStruct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
+        pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(0).get_struct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
         }
 
-        pub fn initBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(0).initStruct(_root.Brand.data_words, _root.Brand.ptr_count) };
+        pub fn init_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setBrand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
-            return self._b.getPointer(0).setStruct(_value._r);
+        pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
+            return self._b.get_pointer(0).set_struct(_value._r);
         }
     };
 };
@@ -1399,164 +1399,164 @@ pub const Method = struct {
     pub const Reader = struct {
         _r: capnp.StructReader,
 
-        pub fn hasName(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_name(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getName(self: @This()) capnp.Error![]const u8 {
-            return self._r.getPointer(0).getText("");
+        pub fn get_name(self: @This()) capnp.Error![]const u8 {
+            return self._r.get_pointer(0).get_text("");
         }
 
-        pub fn getCodeOrder(self: @This()) u16 {
-            return self._r.readData(u16, 0, 0);
+        pub fn get_code_order(self: @This()) u16 {
+            return self._r.read_data(u16, 0, 0);
         }
 
-        pub fn getParamStructType(self: @This()) u64 {
-            return self._r.readData(u64, 8, 0);
+        pub fn get_param_struct_type(self: @This()) u64 {
+            return self._r.read_data(u64, 8, 0);
         }
 
-        pub fn getResultStructType(self: @This()) u64 {
-            return self._r.readData(u64, 16, 0);
+        pub fn get_result_struct_type(self: @This()) u64 {
+            return self._r.read_data(u64, 16, 0);
         }
 
-        pub fn hasAnnotations(self: @This()) bool {
-            return self._r.hasPointer(1);
+        pub fn has_annotations(self: @This()) bool {
+            return self._r.has_pointer(1);
         }
 
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
-            return capnp.readList(_root.Annotation, self._r.getPointer(1), null);
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Reader {
+            return capnp.read_list(_root.Annotation, self._r.get_pointer(1), null);
         }
 
-        pub fn hasParamBrand(self: @This()) bool {
-            return self._r.hasPointer(2);
+        pub fn has_param_brand(self: @This()) bool {
+            return self._r.has_pointer(2);
         }
 
-        pub fn getParamBrand(self: @This()) capnp.Error!_root.Brand.Reader {
-            return .{ ._r = try self._r.getStruct(2, null) };
+        pub fn get_param_brand(self: @This()) capnp.Error!_root.Brand.Reader {
+            return .{ ._r = try self._r.get_struct(2, null) };
         }
 
-        pub fn hasResultBrand(self: @This()) bool {
-            return self._r.hasPointer(3);
+        pub fn has_result_brand(self: @This()) bool {
+            return self._r.has_pointer(3);
         }
 
-        pub fn getResultBrand(self: @This()) capnp.Error!_root.Brand.Reader {
-            return .{ ._r = try self._r.getStruct(3, null) };
+        pub fn get_result_brand(self: @This()) capnp.Error!_root.Brand.Reader {
+            return .{ ._r = try self._r.get_struct(3, null) };
         }
 
-        pub fn hasImplicitParameters(self: @This()) bool {
-            return self._r.hasPointer(4);
+        pub fn has_implicit_parameters(self: @This()) bool {
+            return self._r.has_pointer(4);
         }
 
-        pub fn getImplicitParameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Reader {
-            return capnp.readList(_root.Node.Parameter, self._r.getPointer(4), null);
+        pub fn get_implicit_parameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Reader {
+            return capnp.read_list(_root.Node.Parameter, self._r.get_pointer(4), null);
         }
     };
 
     pub const Builder = struct {
         _b: capnp.StructBuilder,
 
-        pub fn hasName(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_name(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getName(self: @This()) capnp.Error![]const u8 {
-            return self._b.getPointer(0).getText("");
+        pub fn get_name(self: @This()) capnp.Error![]const u8 {
+            return self._b.get_pointer(0).get_text("");
         }
 
-        pub fn setName(self: @This(), _value: []const u8) capnp.Error!void {
-            return self._b.getPointer(0).setText(_value);
+        pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
+            return self._b.get_pointer(0).set_text(_value);
         }
 
-        pub fn getCodeOrder(self: @This()) u16 {
-            return self._b.readData(u16, 0, 0);
+        pub fn get_code_order(self: @This()) u16 {
+            return self._b.read_data(u16, 0, 0);
         }
 
-        pub fn setCodeOrder(self: @This(), _value: u16) void {
-            self._b.writeData(u16, 0, _value, 0);
+        pub fn set_code_order(self: @This(), _value: u16) void {
+            self._b.write_data(u16, 0, _value, 0);
         }
 
-        pub fn getParamStructType(self: @This()) u64 {
-            return self._b.readData(u64, 8, 0);
+        pub fn get_param_struct_type(self: @This()) u64 {
+            return self._b.read_data(u64, 8, 0);
         }
 
-        pub fn setParamStructType(self: @This(), _value: u64) void {
-            self._b.writeData(u64, 8, _value, 0);
+        pub fn set_param_struct_type(self: @This(), _value: u64) void {
+            self._b.write_data(u64, 8, _value, 0);
         }
 
-        pub fn getResultStructType(self: @This()) u64 {
-            return self._b.readData(u64, 16, 0);
+        pub fn get_result_struct_type(self: @This()) u64 {
+            return self._b.read_data(u64, 16, 0);
         }
 
-        pub fn setResultStructType(self: @This(), _value: u64) void {
-            self._b.writeData(u64, 16, _value, 0);
+        pub fn set_result_struct_type(self: @This(), _value: u64) void {
+            self._b.write_data(u64, 16, _value, 0);
         }
 
-        pub fn hasAnnotations(self: @This()) bool {
-            return !self._b.getPointer(1).isNull();
+        pub fn has_annotations(self: @This()) bool {
+            return !self._b.get_pointer(1).is_null();
         }
 
-        pub fn getAnnotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.getList(_root.Annotation, self._b.getPointer(1), null);
+        pub fn get_annotations(self: @This()) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.get_list(_root.Annotation, self._b.get_pointer(1), null);
         }
 
-        pub fn initAnnotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
-            return capnp.initList(_root.Annotation, self._b.getPointer(1), _len);
-        }
-
-        /// Sets the field to a deep copy of `value`.
-        pub fn setAnnotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
-            return self._b.getPointer(1).setList(_value.raw);
-        }
-
-        pub fn hasParamBrand(self: @This()) bool {
-            return !self._b.getPointer(2).isNull();
-        }
-
-        pub fn getParamBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(2).getStruct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
-        }
-
-        pub fn initParamBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(2).initStruct(_root.Brand.data_words, _root.Brand.ptr_count) };
+        pub fn init_annotations(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Annotation).Builder {
+            return capnp.init_list(_root.Annotation, self._b.get_pointer(1), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setParamBrand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
-            return self._b.getPointer(2).setStruct(_value._r);
+        pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
+            return self._b.get_pointer(1).set_list(_value.raw);
         }
 
-        pub fn hasResultBrand(self: @This()) bool {
-            return !self._b.getPointer(3).isNull();
+        pub fn has_param_brand(self: @This()) bool {
+            return !self._b.get_pointer(2).is_null();
         }
 
-        pub fn getResultBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(3).getStruct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
+        pub fn get_param_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(2).get_struct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
         }
 
-        pub fn initResultBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(3).initStruct(_root.Brand.data_words, _root.Brand.ptr_count) };
-        }
-
-        /// Sets the field to a deep copy of `value`.
-        pub fn setResultBrand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
-            return self._b.getPointer(3).setStruct(_value._r);
-        }
-
-        pub fn hasImplicitParameters(self: @This()) bool {
-            return !self._b.getPointer(4).isNull();
-        }
-
-        pub fn getImplicitParameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
-            return capnp.getList(_root.Node.Parameter, self._b.getPointer(4), null);
-        }
-
-        pub fn initImplicitParameters(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
-            return capnp.initList(_root.Node.Parameter, self._b.getPointer(4), _len);
+        pub fn init_param_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(2).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setImplicitParameters(self: @This(), _value: capnp.List(_root.Node.Parameter).Reader) capnp.Error!void {
-            return self._b.getPointer(4).setList(_value.raw);
+        pub fn set_param_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
+            return self._b.get_pointer(2).set_struct(_value._r);
+        }
+
+        pub fn has_result_brand(self: @This()) bool {
+            return !self._b.get_pointer(3).is_null();
+        }
+
+        pub fn get_result_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(3).get_struct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
+        }
+
+        pub fn init_result_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
+        }
+
+        /// Sets the field to a deep copy of `value`.
+        pub fn set_result_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
+            return self._b.get_pointer(3).set_struct(_value._r);
+        }
+
+        pub fn has_implicit_parameters(self: @This()) bool {
+            return !self._b.get_pointer(4).is_null();
+        }
+
+        pub fn get_implicit_parameters(self: @This()) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
+            return capnp.get_list(_root.Node.Parameter, self._b.get_pointer(4), null);
+        }
+
+        pub fn init_implicit_parameters(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.Parameter).Builder {
+            return capnp.init_list(_root.Node.Parameter, self._b.get_pointer(4), _len);
+        }
+
+        /// Sets the field to a deep copy of `value`.
+        pub fn set_implicit_parameters(self: @This(), _value: capnp.List(_root.Node.Parameter).Reader) capnp.Error!void {
+            return self._b.get_pointer(4).set_list(_value.raw);
         }
     };
 };
@@ -1574,33 +1574,33 @@ pub const Type = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn hasElementType(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_element_type(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getElementType(self: @This()) capnp.Error!_root.Type.Reader {
-                return .{ ._r = try self._r.getStruct(0, null) };
+            pub fn get_element_type(self: @This()) capnp.Error!_root.Type.Reader {
+                return .{ ._r = try self._r.get_struct(0, null) };
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn hasElementType(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_element_type(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getElementType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(0).getStruct(_root.Type.data_words, _root.Type.ptr_count, null) };
+            pub fn get_element_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(0).get_struct(_root.Type.data_words, _root.Type.ptr_count, null) };
             }
 
-            pub fn initElementType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(0).initStruct(_root.Type.data_words, _root.Type.ptr_count) };
+            pub fn init_element_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setElementType(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
-                return self._b.getPointer(0).setStruct(_value._r);
+            pub fn set_element_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
+                return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
     };
@@ -1613,45 +1613,45 @@ pub const Type = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._r.readData(u64, 8, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._r.read_data(u64, 8, 0);
             }
 
-            pub fn hasBrand(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_brand(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Reader {
-                return .{ ._r = try self._r.getStruct(0, null) };
+            pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Reader {
+                return .{ ._r = try self._r.get_struct(0, null) };
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._b.readData(u64, 8, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._b.read_data(u64, 8, 0);
             }
 
-            pub fn setTypeId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 8, _value, 0);
+            pub fn set_type_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 8, _value, 0);
             }
 
-            pub fn hasBrand(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_brand(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-                return .{ ._b = try self._b.getPointer(0).getStruct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
+            pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+                return .{ ._b = try self._b.get_pointer(0).get_struct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
             }
 
-            pub fn initBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-                return .{ ._b = try self._b.getPointer(0).initStruct(_root.Brand.data_words, _root.Brand.ptr_count) };
+            pub fn init_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+                return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setBrand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
-                return self._b.getPointer(0).setStruct(_value._r);
+            pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
+                return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
     };
@@ -1664,45 +1664,45 @@ pub const Type = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._r.readData(u64, 8, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._r.read_data(u64, 8, 0);
             }
 
-            pub fn hasBrand(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_brand(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Reader {
-                return .{ ._r = try self._r.getStruct(0, null) };
+            pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Reader {
+                return .{ ._r = try self._r.get_struct(0, null) };
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._b.readData(u64, 8, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._b.read_data(u64, 8, 0);
             }
 
-            pub fn setTypeId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 8, _value, 0);
+            pub fn set_type_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 8, _value, 0);
             }
 
-            pub fn hasBrand(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_brand(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-                return .{ ._b = try self._b.getPointer(0).getStruct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
+            pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+                return .{ ._b = try self._b.get_pointer(0).get_struct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
             }
 
-            pub fn initBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-                return .{ ._b = try self._b.getPointer(0).initStruct(_root.Brand.data_words, _root.Brand.ptr_count) };
+            pub fn init_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+                return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setBrand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
-                return self._b.getPointer(0).setStruct(_value._r);
+            pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
+                return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
     };
@@ -1715,45 +1715,45 @@ pub const Type = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._r.readData(u64, 8, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._r.read_data(u64, 8, 0);
             }
 
-            pub fn hasBrand(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_brand(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Reader {
-                return .{ ._r = try self._r.getStruct(0, null) };
+            pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Reader {
+                return .{ ._r = try self._r.get_struct(0, null) };
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getTypeId(self: @This()) u64 {
-                return self._b.readData(u64, 8, 0);
+            pub fn get_type_id(self: @This()) u64 {
+                return self._b.read_data(u64, 8, 0);
             }
 
-            pub fn setTypeId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 8, _value, 0);
+            pub fn set_type_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 8, _value, 0);
             }
 
-            pub fn hasBrand(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_brand(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-                return .{ ._b = try self._b.getPointer(0).getStruct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
+            pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+                return .{ ._b = try self._b.get_pointer(0).get_struct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
             }
 
-            pub fn initBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-                return .{ ._b = try self._b.getPointer(0).initStruct(_root.Brand.data_words, _root.Brand.ptr_count) };
+            pub fn init_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+                return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setBrand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
-                return self._b.getPointer(0).setStruct(_value._r);
+            pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
+                return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
     };
@@ -1768,7 +1768,7 @@ pub const Type = struct {
             pub const data_words: u16 = 3;
             pub const ptr_count: u16 = 1;
             pub const Which = enum(u16) {
-                anyKind = 0,
+                any_kind = 0,
                 @"struct" = 1,
                 list = 2,
                 capability = 3,
@@ -1779,39 +1779,39 @@ pub const Type = struct {
                 _r: capnp.StructReader,
 
                 pub fn which(self: @This()) _root.Type.AnyPointer.Unconstrained.Which {
-                    return @fromBackingInt(self._r.readData(u16, 10, 0));
+                    return @fromBackingInt(self._r.read_data(u16, 10, 0));
                 }
 
-                pub fn getAnyKind(_: @This()) void {}
+                pub fn get_any_kind(_: @This()) void {}
 
-                pub fn getStruct(_: @This()) void {}
+                pub fn get_struct(_: @This()) void {}
 
-                pub fn getList(_: @This()) void {}
+                pub fn get_list(_: @This()) void {}
 
-                pub fn getCapability(_: @This()) void {}
+                pub fn get_capability(_: @This()) void {}
             };
 
             pub const Builder = struct {
                 _b: capnp.StructBuilder,
 
                 pub fn which(self: @This()) _root.Type.AnyPointer.Unconstrained.Which {
-                    return @fromBackingInt(self._b.readData(u16, 10, 0));
+                    return @fromBackingInt(self._b.read_data(u16, 10, 0));
                 }
 
-                pub fn setAnyKind(self: @This()) void {
-                    self._b.writeData(u16, 10, 0, 0);
+                pub fn set_any_kind(self: @This()) void {
+                    self._b.write_data(u16, 10, 0, 0);
                 }
 
-                pub fn setStruct(self: @This()) void {
-                    self._b.writeData(u16, 10, 1, 0);
+                pub fn set_struct(self: @This()) void {
+                    self._b.write_data(u16, 10, 1, 0);
                 }
 
-                pub fn setList(self: @This()) void {
-                    self._b.writeData(u16, 10, 2, 0);
+                pub fn set_list(self: @This()) void {
+                    self._b.write_data(u16, 10, 2, 0);
                 }
 
-                pub fn setCapability(self: @This()) void {
-                    self._b.writeData(u16, 10, 3, 0);
+                pub fn set_capability(self: @This()) void {
+                    self._b.write_data(u16, 10, 3, 0);
                 }
             };
         };
@@ -1824,32 +1824,32 @@ pub const Type = struct {
             pub const Reader = struct {
                 _r: capnp.StructReader,
 
-                pub fn getScopeId(self: @This()) u64 {
-                    return self._r.readData(u64, 16, 0);
+                pub fn get_scope_id(self: @This()) u64 {
+                    return self._r.read_data(u64, 16, 0);
                 }
 
-                pub fn getParameterIndex(self: @This()) u16 {
-                    return self._r.readData(u16, 10, 0);
+                pub fn get_parameter_index(self: @This()) u16 {
+                    return self._r.read_data(u16, 10, 0);
                 }
             };
 
             pub const Builder = struct {
                 _b: capnp.StructBuilder,
 
-                pub fn getScopeId(self: @This()) u64 {
-                    return self._b.readData(u64, 16, 0);
+                pub fn get_scope_id(self: @This()) u64 {
+                    return self._b.read_data(u64, 16, 0);
                 }
 
-                pub fn setScopeId(self: @This(), _value: u64) void {
-                    self._b.writeData(u64, 16, _value, 0);
+                pub fn set_scope_id(self: @This(), _value: u64) void {
+                    self._b.write_data(u64, 16, _value, 0);
                 }
 
-                pub fn getParameterIndex(self: @This()) u16 {
-                    return self._b.readData(u16, 10, 0);
+                pub fn get_parameter_index(self: @This()) u16 {
+                    return self._b.read_data(u16, 10, 0);
                 }
 
-                pub fn setParameterIndex(self: @This(), _value: u16) void {
-                    self._b.writeData(u16, 10, _value, 0);
+                pub fn set_parameter_index(self: @This(), _value: u16) void {
+                    self._b.write_data(u16, 10, _value, 0);
                 }
             };
         };
@@ -1862,27 +1862,27 @@ pub const Type = struct {
             pub const Reader = struct {
                 _r: capnp.StructReader,
 
-                pub fn getParameterIndex(self: @This()) u16 {
-                    return self._r.readData(u16, 10, 0);
+                pub fn get_parameter_index(self: @This()) u16 {
+                    return self._r.read_data(u16, 10, 0);
                 }
             };
 
             pub const Builder = struct {
                 _b: capnp.StructBuilder,
 
-                pub fn getParameterIndex(self: @This()) u16 {
-                    return self._b.readData(u16, 10, 0);
+                pub fn get_parameter_index(self: @This()) u16 {
+                    return self._b.read_data(u16, 10, 0);
                 }
 
-                pub fn setParameterIndex(self: @This(), _value: u16) void {
-                    self._b.writeData(u16, 10, _value, 0);
+                pub fn set_parameter_index(self: @This(), _value: u16) void {
+                    self._b.write_data(u16, 10, _value, 0);
                 }
             };
         };
         pub const Which = enum(u16) {
             unconstrained = 0,
             parameter = 1,
-            implicitMethodParameter = 2,
+            implicit_method_parameter = 2,
             _,
         };
 
@@ -1890,18 +1890,18 @@ pub const Type = struct {
             _r: capnp.StructReader,
 
             pub fn which(self: @This()) _root.Type.AnyPointer.Which {
-                return @fromBackingInt(self._r.readData(u16, 8, 0));
+                return @fromBackingInt(self._r.read_data(u16, 8, 0));
             }
 
-            pub fn getUnconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Reader {
+            pub fn get_unconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Reader {
                 return .{ ._r = self._r };
             }
 
-            pub fn getParameter(self: @This()) _root.Type.AnyPointer.Parameter.Reader {
+            pub fn get_parameter(self: @This()) _root.Type.AnyPointer.Parameter.Reader {
                 return .{ ._r = self._r };
             }
 
-            pub fn getImplicitMethodParameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Reader {
+            pub fn get_implicit_method_parameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Reader {
                 return .{ ._r = self._r };
             }
         };
@@ -1910,36 +1910,36 @@ pub const Type = struct {
             _b: capnp.StructBuilder,
 
             pub fn which(self: @This()) _root.Type.AnyPointer.Which {
-                return @fromBackingInt(self._b.readData(u16, 8, 0));
+                return @fromBackingInt(self._b.read_data(u16, 8, 0));
             }
 
-            pub fn getUnconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Builder {
+            pub fn get_unconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Builder {
                 return .{ ._b = self._b };
             }
 
-            pub fn initUnconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Builder {
-                self._b.writeData(u16, 8, 0, 0);
+            pub fn init_unconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Builder {
+                self._b.write_data(u16, 8, 0, 0);
                 return .{ ._b = self._b };
             }
 
-            pub fn getParameter(self: @This()) _root.Type.AnyPointer.Parameter.Builder {
+            pub fn get_parameter(self: @This()) _root.Type.AnyPointer.Parameter.Builder {
                 return .{ ._b = self._b };
             }
 
-            pub fn initParameter(self: @This()) _root.Type.AnyPointer.Parameter.Builder {
-                self._b.writeData(u16, 8, 1, 0);
-                self._b.writeData(u64, 16, 0, 0);
-                self._b.writeData(u16, 10, 0, 0);
+            pub fn init_parameter(self: @This()) _root.Type.AnyPointer.Parameter.Builder {
+                self._b.write_data(u16, 8, 1, 0);
+                self._b.write_data(u64, 16, 0, 0);
+                self._b.write_data(u16, 10, 0, 0);
                 return .{ ._b = self._b };
             }
 
-            pub fn getImplicitMethodParameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Builder {
+            pub fn get_implicit_method_parameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Builder {
                 return .{ ._b = self._b };
             }
 
-            pub fn initImplicitMethodParameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Builder {
-                self._b.writeData(u16, 8, 2, 0);
-                self._b.writeData(u16, 10, 0, 0);
+            pub fn init_implicit_method_parameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Builder {
+                self._b.write_data(u16, 8, 2, 0);
+                self._b.write_data(u16, 10, 0, 0);
                 return .{ ._b = self._b };
             }
         };
@@ -1963,7 +1963,7 @@ pub const Type = struct {
         @"enum" = 15,
         @"struct" = 16,
         interface = 17,
-        anyPointer = 18,
+        any_pointer = 18,
         _,
     };
 
@@ -1971,54 +1971,54 @@ pub const Type = struct {
         _r: capnp.StructReader,
 
         pub fn which(self: @This()) _root.Type.Which {
-            return @fromBackingInt(self._r.readData(u16, 0, 0));
+            return @fromBackingInt(self._r.read_data(u16, 0, 0));
         }
 
-        pub fn getVoid(_: @This()) void {}
+        pub fn get_void(_: @This()) void {}
 
-        pub fn getBool(_: @This()) void {}
+        pub fn get_bool(_: @This()) void {}
 
-        pub fn getInt8(_: @This()) void {}
+        pub fn get_int8(_: @This()) void {}
 
-        pub fn getInt16(_: @This()) void {}
+        pub fn get_int16(_: @This()) void {}
 
-        pub fn getInt32(_: @This()) void {}
+        pub fn get_int32(_: @This()) void {}
 
-        pub fn getInt64(_: @This()) void {}
+        pub fn get_int64(_: @This()) void {}
 
-        pub fn getUint8(_: @This()) void {}
+        pub fn get_uint8(_: @This()) void {}
 
-        pub fn getUint16(_: @This()) void {}
+        pub fn get_uint16(_: @This()) void {}
 
-        pub fn getUint32(_: @This()) void {}
+        pub fn get_uint32(_: @This()) void {}
 
-        pub fn getUint64(_: @This()) void {}
+        pub fn get_uint64(_: @This()) void {}
 
-        pub fn getFloat32(_: @This()) void {}
+        pub fn get_float32(_: @This()) void {}
 
-        pub fn getFloat64(_: @This()) void {}
+        pub fn get_float64(_: @This()) void {}
 
-        pub fn getText(_: @This()) void {}
+        pub fn get_text(_: @This()) void {}
 
-        pub fn getData(_: @This()) void {}
+        pub fn get_data(_: @This()) void {}
 
-        pub fn getList(self: @This()) _root.Type.List.Reader {
+        pub fn get_list(self: @This()) _root.Type.List.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getEnum(self: @This()) _root.Type.Enum.Reader {
+        pub fn get_enum(self: @This()) _root.Type.Enum.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getStruct(self: @This()) _root.Type.Struct.Reader {
+        pub fn get_struct(self: @This()) _root.Type.Struct.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getInterface(self: @This()) _root.Type.Interface.Reader {
+        pub fn get_interface(self: @This()) _root.Type.Interface.Reader {
             return .{ ._r = self._r };
         }
 
-        pub fn getAnyPointer(self: @This()) _root.Type.AnyPointer.Reader {
+        pub fn get_any_pointer(self: @This()) _root.Type.AnyPointer.Reader {
             return .{ ._r = self._r };
         }
     };
@@ -2027,117 +2027,117 @@ pub const Type = struct {
         _b: capnp.StructBuilder,
 
         pub fn which(self: @This()) _root.Type.Which {
-            return @fromBackingInt(self._b.readData(u16, 0, 0));
+            return @fromBackingInt(self._b.read_data(u16, 0, 0));
         }
 
-        pub fn setVoid(self: @This()) void {
-            self._b.writeData(u16, 0, 0, 0);
+        pub fn set_void(self: @This()) void {
+            self._b.write_data(u16, 0, 0, 0);
         }
 
-        pub fn setBool(self: @This()) void {
-            self._b.writeData(u16, 0, 1, 0);
+        pub fn set_bool(self: @This()) void {
+            self._b.write_data(u16, 0, 1, 0);
         }
 
-        pub fn setInt8(self: @This()) void {
-            self._b.writeData(u16, 0, 2, 0);
+        pub fn set_int8(self: @This()) void {
+            self._b.write_data(u16, 0, 2, 0);
         }
 
-        pub fn setInt16(self: @This()) void {
-            self._b.writeData(u16, 0, 3, 0);
+        pub fn set_int16(self: @This()) void {
+            self._b.write_data(u16, 0, 3, 0);
         }
 
-        pub fn setInt32(self: @This()) void {
-            self._b.writeData(u16, 0, 4, 0);
+        pub fn set_int32(self: @This()) void {
+            self._b.write_data(u16, 0, 4, 0);
         }
 
-        pub fn setInt64(self: @This()) void {
-            self._b.writeData(u16, 0, 5, 0);
+        pub fn set_int64(self: @This()) void {
+            self._b.write_data(u16, 0, 5, 0);
         }
 
-        pub fn setUint8(self: @This()) void {
-            self._b.writeData(u16, 0, 6, 0);
+        pub fn set_uint8(self: @This()) void {
+            self._b.write_data(u16, 0, 6, 0);
         }
 
-        pub fn setUint16(self: @This()) void {
-            self._b.writeData(u16, 0, 7, 0);
+        pub fn set_uint16(self: @This()) void {
+            self._b.write_data(u16, 0, 7, 0);
         }
 
-        pub fn setUint32(self: @This()) void {
-            self._b.writeData(u16, 0, 8, 0);
+        pub fn set_uint32(self: @This()) void {
+            self._b.write_data(u16, 0, 8, 0);
         }
 
-        pub fn setUint64(self: @This()) void {
-            self._b.writeData(u16, 0, 9, 0);
+        pub fn set_uint64(self: @This()) void {
+            self._b.write_data(u16, 0, 9, 0);
         }
 
-        pub fn setFloat32(self: @This()) void {
-            self._b.writeData(u16, 0, 10, 0);
+        pub fn set_float32(self: @This()) void {
+            self._b.write_data(u16, 0, 10, 0);
         }
 
-        pub fn setFloat64(self: @This()) void {
-            self._b.writeData(u16, 0, 11, 0);
+        pub fn set_float64(self: @This()) void {
+            self._b.write_data(u16, 0, 11, 0);
         }
 
-        pub fn setText(self: @This()) void {
-            self._b.writeData(u16, 0, 12, 0);
+        pub fn set_text(self: @This()) void {
+            self._b.write_data(u16, 0, 12, 0);
         }
 
-        pub fn setData(self: @This()) void {
-            self._b.writeData(u16, 0, 13, 0);
+        pub fn set_data(self: @This()) void {
+            self._b.write_data(u16, 0, 13, 0);
         }
 
-        pub fn getList(self: @This()) _root.Type.List.Builder {
+        pub fn get_list(self: @This()) _root.Type.List.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initList(self: @This()) _root.Type.List.Builder {
-            self._b.writeData(u16, 0, 14, 0);
-            self._b.getPointer(0).clear();
+        pub fn init_list(self: @This()) _root.Type.List.Builder {
+            self._b.write_data(u16, 0, 14, 0);
+            self._b.get_pointer(0).clear();
             return .{ ._b = self._b };
         }
 
-        pub fn getEnum(self: @This()) _root.Type.Enum.Builder {
+        pub fn get_enum(self: @This()) _root.Type.Enum.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initEnum(self: @This()) _root.Type.Enum.Builder {
-            self._b.writeData(u16, 0, 15, 0);
-            self._b.writeData(u64, 8, 0, 0);
-            self._b.getPointer(0).clear();
+        pub fn init_enum(self: @This()) _root.Type.Enum.Builder {
+            self._b.write_data(u16, 0, 15, 0);
+            self._b.write_data(u64, 8, 0, 0);
+            self._b.get_pointer(0).clear();
             return .{ ._b = self._b };
         }
 
-        pub fn getStruct(self: @This()) _root.Type.Struct.Builder {
+        pub fn get_struct(self: @This()) _root.Type.Struct.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initStruct(self: @This()) _root.Type.Struct.Builder {
-            self._b.writeData(u16, 0, 16, 0);
-            self._b.writeData(u64, 8, 0, 0);
-            self._b.getPointer(0).clear();
+        pub fn init_struct(self: @This()) _root.Type.Struct.Builder {
+            self._b.write_data(u16, 0, 16, 0);
+            self._b.write_data(u64, 8, 0, 0);
+            self._b.get_pointer(0).clear();
             return .{ ._b = self._b };
         }
 
-        pub fn getInterface(self: @This()) _root.Type.Interface.Builder {
+        pub fn get_interface(self: @This()) _root.Type.Interface.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initInterface(self: @This()) _root.Type.Interface.Builder {
-            self._b.writeData(u16, 0, 17, 0);
-            self._b.writeData(u64, 8, 0, 0);
-            self._b.getPointer(0).clear();
+        pub fn init_interface(self: @This()) _root.Type.Interface.Builder {
+            self._b.write_data(u16, 0, 17, 0);
+            self._b.write_data(u64, 8, 0, 0);
+            self._b.get_pointer(0).clear();
             return .{ ._b = self._b };
         }
 
-        pub fn getAnyPointer(self: @This()) _root.Type.AnyPointer.Builder {
+        pub fn get_any_pointer(self: @This()) _root.Type.AnyPointer.Builder {
             return .{ ._b = self._b };
         }
 
-        pub fn initAnyPointer(self: @This()) _root.Type.AnyPointer.Builder {
-            self._b.writeData(u16, 0, 18, 0);
-            self._b.writeData(u64, 16, 0, 0);
-            self._b.writeData(u16, 10, 0, 0);
-            self._b.writeData(u16, 10, 0, 0);
+        pub fn init_any_pointer(self: @This()) _root.Type.AnyPointer.Builder {
+            self._b.write_data(u16, 0, 18, 0);
+            self._b.write_data(u64, 16, 0, 0);
+            self._b.write_data(u16, 10, 0, 0);
+            self._b.write_data(u16, 10, 0, 0);
             return .{ ._b = self._b };
         }
     };
@@ -2162,60 +2162,60 @@ pub const Brand = struct {
             _r: capnp.StructReader,
 
             pub fn which(self: @This()) _root.Brand.Scope.Which {
-                return @fromBackingInt(self._r.readData(u16, 8, 0));
+                return @fromBackingInt(self._r.read_data(u16, 8, 0));
             }
 
-            pub fn getScopeId(self: @This()) u64 {
-                return self._r.readData(u64, 0, 0);
+            pub fn get_scope_id(self: @This()) u64 {
+                return self._r.read_data(u64, 0, 0);
             }
 
-            pub fn hasBind(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_bind(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getBind(self: @This()) capnp.Error!capnp.List(_root.Brand.Binding).Reader {
-                return capnp.readList(_root.Brand.Binding, self._r.getPointer(0), null);
+            pub fn get_bind(self: @This()) capnp.Error!capnp.List(_root.Brand.Binding).Reader {
+                return capnp.read_list(_root.Brand.Binding, self._r.get_pointer(0), null);
             }
 
-            pub fn getInherit(_: @This()) void {}
+            pub fn get_inherit(_: @This()) void {}
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
             pub fn which(self: @This()) _root.Brand.Scope.Which {
-                return @fromBackingInt(self._b.readData(u16, 8, 0));
+                return @fromBackingInt(self._b.read_data(u16, 8, 0));
             }
 
-            pub fn getScopeId(self: @This()) u64 {
-                return self._b.readData(u64, 0, 0);
+            pub fn get_scope_id(self: @This()) u64 {
+                return self._b.read_data(u64, 0, 0);
             }
 
-            pub fn setScopeId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 0, _value, 0);
+            pub fn set_scope_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 0, _value, 0);
             }
 
-            pub fn hasBind(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_bind(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getBind(self: @This()) capnp.Error!capnp.List(_root.Brand.Binding).Builder {
-                return capnp.getList(_root.Brand.Binding, self._b.getPointer(0), null);
+            pub fn get_bind(self: @This()) capnp.Error!capnp.List(_root.Brand.Binding).Builder {
+                return capnp.get_list(_root.Brand.Binding, self._b.get_pointer(0), null);
             }
 
-            pub fn initBind(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Brand.Binding).Builder {
-                self._b.writeData(u16, 8, 0, 0);
-                return capnp.initList(_root.Brand.Binding, self._b.getPointer(0), _len);
+            pub fn init_bind(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Brand.Binding).Builder {
+                self._b.write_data(u16, 8, 0, 0);
+                return capnp.init_list(_root.Brand.Binding, self._b.get_pointer(0), _len);
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setBind(self: @This(), _value: capnp.List(_root.Brand.Binding).Reader) capnp.Error!void {
-                self._b.writeData(u16, 8, 0, 0);
-                return self._b.getPointer(0).setList(_value.raw);
+            pub fn set_bind(self: @This(), _value: capnp.List(_root.Brand.Binding).Reader) capnp.Error!void {
+                self._b.write_data(u16, 8, 0, 0);
+                return self._b.get_pointer(0).set_list(_value.raw);
             }
 
-            pub fn setInherit(self: @This()) void {
-                self._b.writeData(u16, 8, 1, 0);
+            pub fn set_inherit(self: @This()) void {
+                self._b.write_data(u16, 8, 1, 0);
             }
         };
     };
@@ -2234,17 +2234,17 @@ pub const Brand = struct {
             _r: capnp.StructReader,
 
             pub fn which(self: @This()) _root.Brand.Binding.Which {
-                return @fromBackingInt(self._r.readData(u16, 0, 0));
+                return @fromBackingInt(self._r.read_data(u16, 0, 0));
             }
 
-            pub fn getUnbound(_: @This()) void {}
+            pub fn get_unbound(_: @This()) void {}
 
-            pub fn hasType(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_type(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Reader {
-                return .{ ._r = try self._r.getStruct(0, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Reader {
+                return .{ ._r = try self._r.get_struct(0, null) };
             }
         };
 
@@ -2252,30 +2252,30 @@ pub const Brand = struct {
             _b: capnp.StructBuilder,
 
             pub fn which(self: @This()) _root.Brand.Binding.Which {
-                return @fromBackingInt(self._b.readData(u16, 0, 0));
+                return @fromBackingInt(self._b.read_data(u16, 0, 0));
             }
 
-            pub fn setUnbound(self: @This()) void {
-                self._b.writeData(u16, 0, 0, 0);
+            pub fn set_unbound(self: @This()) void {
+                self._b.write_data(u16, 0, 0, 0);
             }
 
-            pub fn hasType(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_type(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getType(self: @This()) capnp.Error!_root.Type.Builder {
-                return .{ ._b = try self._b.getPointer(0).getStruct(_root.Type.data_words, _root.Type.ptr_count, null) };
+            pub fn get_type(self: @This()) capnp.Error!_root.Type.Builder {
+                return .{ ._b = try self._b.get_pointer(0).get_struct(_root.Type.data_words, _root.Type.ptr_count, null) };
             }
 
-            pub fn initType(self: @This()) capnp.Error!_root.Type.Builder {
-                self._b.writeData(u16, 0, 1, 0);
-                return .{ ._b = try self._b.getPointer(0).initStruct(_root.Type.data_words, _root.Type.ptr_count) };
+            pub fn init_type(self: @This()) capnp.Error!_root.Type.Builder {
+                self._b.write_data(u16, 0, 1, 0);
+                return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setType(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
-                self._b.writeData(u16, 0, 1, 0);
-                return self._b.getPointer(0).setStruct(_value._r);
+            pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
+                self._b.write_data(u16, 0, 1, 0);
+                return self._b.get_pointer(0).set_struct(_value._r);
             }
         };
     };
@@ -2283,33 +2283,33 @@ pub const Brand = struct {
     pub const Reader = struct {
         _r: capnp.StructReader,
 
-        pub fn hasScopes(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_scopes(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getScopes(self: @This()) capnp.Error!capnp.List(_root.Brand.Scope).Reader {
-            return capnp.readList(_root.Brand.Scope, self._r.getPointer(0), null);
+        pub fn get_scopes(self: @This()) capnp.Error!capnp.List(_root.Brand.Scope).Reader {
+            return capnp.read_list(_root.Brand.Scope, self._r.get_pointer(0), null);
         }
     };
 
     pub const Builder = struct {
         _b: capnp.StructBuilder,
 
-        pub fn hasScopes(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_scopes(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getScopes(self: @This()) capnp.Error!capnp.List(_root.Brand.Scope).Builder {
-            return capnp.getList(_root.Brand.Scope, self._b.getPointer(0), null);
+        pub fn get_scopes(self: @This()) capnp.Error!capnp.List(_root.Brand.Scope).Builder {
+            return capnp.get_list(_root.Brand.Scope, self._b.get_pointer(0), null);
         }
 
-        pub fn initScopes(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Brand.Scope).Builder {
-            return capnp.initList(_root.Brand.Scope, self._b.getPointer(0), _len);
+        pub fn init_scopes(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Brand.Scope).Builder {
+            return capnp.init_list(_root.Brand.Scope, self._b.get_pointer(0), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setScopes(self: @This(), _value: capnp.List(_root.Brand.Scope).Reader) capnp.Error!void {
-            return self._b.getPointer(0).setList(_value.raw);
+        pub fn set_scopes(self: @This(), _value: capnp.List(_root.Brand.Scope).Reader) capnp.Error!void {
+            return self._b.get_pointer(0).set_list(_value.raw);
         }
     };
 };
@@ -2337,7 +2337,7 @@ pub const Value = struct {
         @"enum" = 15,
         @"struct" = 16,
         interface = 17,
-        anyPointer = 18,
+        any_pointer = 18,
         _,
     };
 
@@ -2345,99 +2345,99 @@ pub const Value = struct {
         _r: capnp.StructReader,
 
         pub fn which(self: @This()) _root.Value.Which {
-            return @fromBackingInt(self._r.readData(u16, 0, 0));
+            return @fromBackingInt(self._r.read_data(u16, 0, 0));
         }
 
-        pub fn getVoid(_: @This()) void {}
+        pub fn get_void(_: @This()) void {}
 
-        pub fn getBool(self: @This()) bool {
-            return self._r.readBool(16, false);
+        pub fn get_bool(self: @This()) bool {
+            return self._r.read_bool(16, false);
         }
 
-        pub fn getInt8(self: @This()) i8 {
-            return self._r.readData(i8, 2, 0);
+        pub fn get_int8(self: @This()) i8 {
+            return self._r.read_data(i8, 2, 0);
         }
 
-        pub fn getInt16(self: @This()) i16 {
-            return self._r.readData(i16, 2, 0);
+        pub fn get_int16(self: @This()) i16 {
+            return self._r.read_data(i16, 2, 0);
         }
 
-        pub fn getInt32(self: @This()) i32 {
-            return self._r.readData(i32, 4, 0);
+        pub fn get_int32(self: @This()) i32 {
+            return self._r.read_data(i32, 4, 0);
         }
 
-        pub fn getInt64(self: @This()) i64 {
-            return self._r.readData(i64, 8, 0);
+        pub fn get_int64(self: @This()) i64 {
+            return self._r.read_data(i64, 8, 0);
         }
 
-        pub fn getUint8(self: @This()) u8 {
-            return self._r.readData(u8, 2, 0);
+        pub fn get_uint8(self: @This()) u8 {
+            return self._r.read_data(u8, 2, 0);
         }
 
-        pub fn getUint16(self: @This()) u16 {
-            return self._r.readData(u16, 2, 0);
+        pub fn get_uint16(self: @This()) u16 {
+            return self._r.read_data(u16, 2, 0);
         }
 
-        pub fn getUint32(self: @This()) u32 {
-            return self._r.readData(u32, 4, 0);
+        pub fn get_uint32(self: @This()) u32 {
+            return self._r.read_data(u32, 4, 0);
         }
 
-        pub fn getUint64(self: @This()) u64 {
-            return self._r.readData(u64, 8, 0);
+        pub fn get_uint64(self: @This()) u64 {
+            return self._r.read_data(u64, 8, 0);
         }
 
-        pub fn getFloat32(self: @This()) f32 {
-            return self._r.readData(f32, 4, 0);
+        pub fn get_float32(self: @This()) f32 {
+            return self._r.read_data(f32, 4, 0);
         }
 
-        pub fn getFloat64(self: @This()) f64 {
-            return self._r.readData(f64, 8, 0);
+        pub fn get_float64(self: @This()) f64 {
+            return self._r.read_data(f64, 8, 0);
         }
 
-        pub fn hasText(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_text(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getText(self: @This()) capnp.Error![]const u8 {
-            return self._r.getPointer(0).getText("");
+        pub fn get_text(self: @This()) capnp.Error![]const u8 {
+            return self._r.get_pointer(0).get_text("");
         }
 
-        pub fn hasData(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_data(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getData(self: @This()) capnp.Error![]const u8 {
-            return self._r.getPointer(0).getData("");
+        pub fn get_data(self: @This()) capnp.Error![]const u8 {
+            return self._r.get_pointer(0).get_data("");
         }
 
-        pub fn hasList(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_list(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getList(self: @This()) capnp.PointerReader {
-            return self._r.getPointer(0);
+        pub fn get_list(self: @This()) capnp.PointerReader {
+            return self._r.get_pointer(0);
         }
 
-        pub fn getEnum(self: @This()) u16 {
-            return self._r.readData(u16, 2, 0);
+        pub fn get_enum(self: @This()) u16 {
+            return self._r.read_data(u16, 2, 0);
         }
 
-        pub fn hasStruct(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_struct(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getStruct(self: @This()) capnp.PointerReader {
-            return self._r.getPointer(0);
+        pub fn get_struct(self: @This()) capnp.PointerReader {
+            return self._r.get_pointer(0);
         }
 
-        pub fn getInterface(_: @This()) void {}
+        pub fn get_interface(_: @This()) void {}
 
-        pub fn hasAnyPointer(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_any_pointer(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getAnyPointer(self: @This()) capnp.PointerReader {
-            return self._r.getPointer(0);
+        pub fn get_any_pointer(self: @This()) capnp.PointerReader {
+            return self._r.get_pointer(0);
         }
     };
 
@@ -2445,181 +2445,181 @@ pub const Value = struct {
         _b: capnp.StructBuilder,
 
         pub fn which(self: @This()) _root.Value.Which {
-            return @fromBackingInt(self._b.readData(u16, 0, 0));
+            return @fromBackingInt(self._b.read_data(u16, 0, 0));
         }
 
-        pub fn setVoid(self: @This()) void {
-            self._b.writeData(u16, 0, 0, 0);
+        pub fn set_void(self: @This()) void {
+            self._b.write_data(u16, 0, 0, 0);
         }
 
-        pub fn getBool(self: @This()) bool {
-            return self._b.readBool(16, false);
+        pub fn get_bool(self: @This()) bool {
+            return self._b.read_bool(16, false);
         }
 
-        pub fn setBool(self: @This(), _value: bool) void {
-            self._b.writeData(u16, 0, 1, 0);
-            self._b.writeBool(16, _value, false);
+        pub fn set_bool(self: @This(), _value: bool) void {
+            self._b.write_data(u16, 0, 1, 0);
+            self._b.write_bool(16, _value, false);
         }
 
-        pub fn getInt8(self: @This()) i8 {
-            return self._b.readData(i8, 2, 0);
+        pub fn get_int8(self: @This()) i8 {
+            return self._b.read_data(i8, 2, 0);
         }
 
-        pub fn setInt8(self: @This(), _value: i8) void {
-            self._b.writeData(u16, 0, 2, 0);
-            self._b.writeData(i8, 2, _value, 0);
+        pub fn set_int8(self: @This(), _value: i8) void {
+            self._b.write_data(u16, 0, 2, 0);
+            self._b.write_data(i8, 2, _value, 0);
         }
 
-        pub fn getInt16(self: @This()) i16 {
-            return self._b.readData(i16, 2, 0);
+        pub fn get_int16(self: @This()) i16 {
+            return self._b.read_data(i16, 2, 0);
         }
 
-        pub fn setInt16(self: @This(), _value: i16) void {
-            self._b.writeData(u16, 0, 3, 0);
-            self._b.writeData(i16, 2, _value, 0);
+        pub fn set_int16(self: @This(), _value: i16) void {
+            self._b.write_data(u16, 0, 3, 0);
+            self._b.write_data(i16, 2, _value, 0);
         }
 
-        pub fn getInt32(self: @This()) i32 {
-            return self._b.readData(i32, 4, 0);
+        pub fn get_int32(self: @This()) i32 {
+            return self._b.read_data(i32, 4, 0);
         }
 
-        pub fn setInt32(self: @This(), _value: i32) void {
-            self._b.writeData(u16, 0, 4, 0);
-            self._b.writeData(i32, 4, _value, 0);
+        pub fn set_int32(self: @This(), _value: i32) void {
+            self._b.write_data(u16, 0, 4, 0);
+            self._b.write_data(i32, 4, _value, 0);
         }
 
-        pub fn getInt64(self: @This()) i64 {
-            return self._b.readData(i64, 8, 0);
+        pub fn get_int64(self: @This()) i64 {
+            return self._b.read_data(i64, 8, 0);
         }
 
-        pub fn setInt64(self: @This(), _value: i64) void {
-            self._b.writeData(u16, 0, 5, 0);
-            self._b.writeData(i64, 8, _value, 0);
+        pub fn set_int64(self: @This(), _value: i64) void {
+            self._b.write_data(u16, 0, 5, 0);
+            self._b.write_data(i64, 8, _value, 0);
         }
 
-        pub fn getUint8(self: @This()) u8 {
-            return self._b.readData(u8, 2, 0);
+        pub fn get_uint8(self: @This()) u8 {
+            return self._b.read_data(u8, 2, 0);
         }
 
-        pub fn setUint8(self: @This(), _value: u8) void {
-            self._b.writeData(u16, 0, 6, 0);
-            self._b.writeData(u8, 2, _value, 0);
+        pub fn set_uint8(self: @This(), _value: u8) void {
+            self._b.write_data(u16, 0, 6, 0);
+            self._b.write_data(u8, 2, _value, 0);
         }
 
-        pub fn getUint16(self: @This()) u16 {
-            return self._b.readData(u16, 2, 0);
+        pub fn get_uint16(self: @This()) u16 {
+            return self._b.read_data(u16, 2, 0);
         }
 
-        pub fn setUint16(self: @This(), _value: u16) void {
-            self._b.writeData(u16, 0, 7, 0);
-            self._b.writeData(u16, 2, _value, 0);
+        pub fn set_uint16(self: @This(), _value: u16) void {
+            self._b.write_data(u16, 0, 7, 0);
+            self._b.write_data(u16, 2, _value, 0);
         }
 
-        pub fn getUint32(self: @This()) u32 {
-            return self._b.readData(u32, 4, 0);
+        pub fn get_uint32(self: @This()) u32 {
+            return self._b.read_data(u32, 4, 0);
         }
 
-        pub fn setUint32(self: @This(), _value: u32) void {
-            self._b.writeData(u16, 0, 8, 0);
-            self._b.writeData(u32, 4, _value, 0);
+        pub fn set_uint32(self: @This(), _value: u32) void {
+            self._b.write_data(u16, 0, 8, 0);
+            self._b.write_data(u32, 4, _value, 0);
         }
 
-        pub fn getUint64(self: @This()) u64 {
-            return self._b.readData(u64, 8, 0);
+        pub fn get_uint64(self: @This()) u64 {
+            return self._b.read_data(u64, 8, 0);
         }
 
-        pub fn setUint64(self: @This(), _value: u64) void {
-            self._b.writeData(u16, 0, 9, 0);
-            self._b.writeData(u64, 8, _value, 0);
+        pub fn set_uint64(self: @This(), _value: u64) void {
+            self._b.write_data(u16, 0, 9, 0);
+            self._b.write_data(u64, 8, _value, 0);
         }
 
-        pub fn getFloat32(self: @This()) f32 {
-            return self._b.readData(f32, 4, 0);
+        pub fn get_float32(self: @This()) f32 {
+            return self._b.read_data(f32, 4, 0);
         }
 
-        pub fn setFloat32(self: @This(), _value: f32) void {
-            self._b.writeData(u16, 0, 10, 0);
-            self._b.writeData(f32, 4, _value, 0);
+        pub fn set_float32(self: @This(), _value: f32) void {
+            self._b.write_data(u16, 0, 10, 0);
+            self._b.write_data(f32, 4, _value, 0);
         }
 
-        pub fn getFloat64(self: @This()) f64 {
-            return self._b.readData(f64, 8, 0);
+        pub fn get_float64(self: @This()) f64 {
+            return self._b.read_data(f64, 8, 0);
         }
 
-        pub fn setFloat64(self: @This(), _value: f64) void {
-            self._b.writeData(u16, 0, 11, 0);
-            self._b.writeData(f64, 8, _value, 0);
+        pub fn set_float64(self: @This(), _value: f64) void {
+            self._b.write_data(u16, 0, 11, 0);
+            self._b.write_data(f64, 8, _value, 0);
         }
 
-        pub fn hasText(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_text(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getText(self: @This()) capnp.Error![]const u8 {
-            return self._b.getPointer(0).getText("");
+        pub fn get_text(self: @This()) capnp.Error![]const u8 {
+            return self._b.get_pointer(0).get_text("");
         }
 
-        pub fn setText(self: @This(), _value: []const u8) capnp.Error!void {
-            self._b.writeData(u16, 0, 12, 0);
-            return self._b.getPointer(0).setText(_value);
+        pub fn set_text(self: @This(), _value: []const u8) capnp.Error!void {
+            self._b.write_data(u16, 0, 12, 0);
+            return self._b.get_pointer(0).set_text(_value);
         }
 
-        pub fn hasData(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_data(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getData(self: @This()) capnp.Error![]const u8 {
-            return self._b.getPointer(0).getData("");
+        pub fn get_data(self: @This()) capnp.Error![]const u8 {
+            return self._b.get_pointer(0).get_data("");
         }
 
-        pub fn setData(self: @This(), _value: []const u8) capnp.Error!void {
-            self._b.writeData(u16, 0, 13, 0);
-            return self._b.getPointer(0).setData(_value);
+        pub fn set_data(self: @This(), _value: []const u8) capnp.Error!void {
+            self._b.write_data(u16, 0, 13, 0);
+            return self._b.get_pointer(0).set_data(_value);
         }
 
-        pub fn initData(self: @This(), _len: u32) capnp.Error![]u8 {
-            self._b.writeData(u16, 0, 13, 0);
-            return self._b.getPointer(0).initData(_len);
+        pub fn init_data(self: @This(), _len: u32) capnp.Error![]u8 {
+            self._b.write_data(u16, 0, 13, 0);
+            return self._b.get_pointer(0).init_data(_len);
         }
 
-        pub fn hasList(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_list(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getList(self: @This()) capnp.PointerBuilder {
-            self._b.writeData(u16, 0, 14, 0);
-            return self._b.getPointer(0);
+        pub fn get_list(self: @This()) capnp.PointerBuilder {
+            self._b.write_data(u16, 0, 14, 0);
+            return self._b.get_pointer(0);
         }
 
-        pub fn getEnum(self: @This()) u16 {
-            return self._b.readData(u16, 2, 0);
+        pub fn get_enum(self: @This()) u16 {
+            return self._b.read_data(u16, 2, 0);
         }
 
-        pub fn setEnum(self: @This(), _value: u16) void {
-            self._b.writeData(u16, 0, 15, 0);
-            self._b.writeData(u16, 2, _value, 0);
+        pub fn set_enum(self: @This(), _value: u16) void {
+            self._b.write_data(u16, 0, 15, 0);
+            self._b.write_data(u16, 2, _value, 0);
         }
 
-        pub fn hasStruct(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_struct(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getStruct(self: @This()) capnp.PointerBuilder {
-            self._b.writeData(u16, 0, 16, 0);
-            return self._b.getPointer(0);
+        pub fn get_struct(self: @This()) capnp.PointerBuilder {
+            self._b.write_data(u16, 0, 16, 0);
+            return self._b.get_pointer(0);
         }
 
-        pub fn setInterface(self: @This()) void {
-            self._b.writeData(u16, 0, 17, 0);
+        pub fn set_interface(self: @This()) void {
+            self._b.write_data(u16, 0, 17, 0);
         }
 
-        pub fn hasAnyPointer(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_any_pointer(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getAnyPointer(self: @This()) capnp.PointerBuilder {
-            self._b.writeData(u16, 0, 18, 0);
-            return self._b.getPointer(0);
+        pub fn get_any_pointer(self: @This()) capnp.PointerBuilder {
+            self._b.write_data(u16, 0, 18, 0);
+            return self._b.get_pointer(0);
         }
     };
 };
@@ -2632,70 +2632,70 @@ pub const Annotation = struct {
     pub const Reader = struct {
         _r: capnp.StructReader,
 
-        pub fn getId(self: @This()) u64 {
-            return self._r.readData(u64, 0, 0);
+        pub fn get_id(self: @This()) u64 {
+            return self._r.read_data(u64, 0, 0);
         }
 
-        pub fn hasValue(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_value(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getValue(self: @This()) capnp.Error!_root.Value.Reader {
-            return .{ ._r = try self._r.getStruct(0, null) };
+        pub fn get_value(self: @This()) capnp.Error!_root.Value.Reader {
+            return .{ ._r = try self._r.get_struct(0, null) };
         }
 
-        pub fn hasBrand(self: @This()) bool {
-            return self._r.hasPointer(1);
+        pub fn has_brand(self: @This()) bool {
+            return self._r.has_pointer(1);
         }
 
-        pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Reader {
-            return .{ ._r = try self._r.getStruct(1, null) };
+        pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Reader {
+            return .{ ._r = try self._r.get_struct(1, null) };
         }
     };
 
     pub const Builder = struct {
         _b: capnp.StructBuilder,
 
-        pub fn getId(self: @This()) u64 {
-            return self._b.readData(u64, 0, 0);
+        pub fn get_id(self: @This()) u64 {
+            return self._b.read_data(u64, 0, 0);
         }
 
-        pub fn setId(self: @This(), _value: u64) void {
-            self._b.writeData(u64, 0, _value, 0);
+        pub fn set_id(self: @This(), _value: u64) void {
+            self._b.write_data(u64, 0, _value, 0);
         }
 
-        pub fn hasValue(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_value(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getValue(self: @This()) capnp.Error!_root.Value.Builder {
-            return .{ ._b = try self._b.getPointer(0).getStruct(_root.Value.data_words, _root.Value.ptr_count, null) };
+        pub fn get_value(self: @This()) capnp.Error!_root.Value.Builder {
+            return .{ ._b = try self._b.get_pointer(0).get_struct(_root.Value.data_words, _root.Value.ptr_count, null) };
         }
 
-        pub fn initValue(self: @This()) capnp.Error!_root.Value.Builder {
-            return .{ ._b = try self._b.getPointer(0).initStruct(_root.Value.data_words, _root.Value.ptr_count) };
-        }
-
-        /// Sets the field to a deep copy of `value`.
-        pub fn setValue(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
-            return self._b.getPointer(0).setStruct(_value._r);
-        }
-
-        pub fn hasBrand(self: @This()) bool {
-            return !self._b.getPointer(1).isNull();
-        }
-
-        pub fn getBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(1).getStruct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
-        }
-
-        pub fn initBrand(self: @This()) capnp.Error!_root.Brand.Builder {
-            return .{ ._b = try self._b.getPointer(1).initStruct(_root.Brand.data_words, _root.Brand.ptr_count) };
+        pub fn init_value(self: @This()) capnp.Error!_root.Value.Builder {
+            return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Value.data_words, _root.Value.ptr_count) };
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setBrand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
-            return self._b.getPointer(1).setStruct(_value._r);
+        pub fn set_value(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
+            return self._b.get_pointer(0).set_struct(_value._r);
+        }
+
+        pub fn has_brand(self: @This()) bool {
+            return !self._b.get_pointer(1).is_null();
+        }
+
+        pub fn get_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(1).get_struct(_root.Brand.data_words, _root.Brand.ptr_count, null) };
+        }
+
+        pub fn init_brand(self: @This()) capnp.Error!_root.Brand.Builder {
+            return .{ ._b = try self._b.get_pointer(1).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
+        }
+
+        /// Sets the field to a deep copy of `value`.
+        pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
+            return self._b.get_pointer(1).set_struct(_value._r);
         }
     };
 };
@@ -2703,11 +2703,11 @@ pub const ElementSize = enum(u16) {
     empty = 0,
     bit = 1,
     byte = 2,
-    twoBytes = 3,
-    fourBytes = 4,
-    eightBytes = 5,
+    two_bytes = 3,
+    four_bytes = 4,
+    eight_bytes = 5,
     pointer = 6,
-    inlineComposite = 7,
+    inline_composite = 7,
     _,
 
     pub const type_id: u64 = 0xd1958f7dba521926;
@@ -2721,44 +2721,44 @@ pub const CapnpVersion = struct {
     pub const Reader = struct {
         _r: capnp.StructReader,
 
-        pub fn getMajor(self: @This()) u16 {
-            return self._r.readData(u16, 0, 0);
+        pub fn get_major(self: @This()) u16 {
+            return self._r.read_data(u16, 0, 0);
         }
 
-        pub fn getMinor(self: @This()) u8 {
-            return self._r.readData(u8, 2, 0);
+        pub fn get_minor(self: @This()) u8 {
+            return self._r.read_data(u8, 2, 0);
         }
 
-        pub fn getMicro(self: @This()) u8 {
-            return self._r.readData(u8, 3, 0);
+        pub fn get_micro(self: @This()) u8 {
+            return self._r.read_data(u8, 3, 0);
         }
     };
 
     pub const Builder = struct {
         _b: capnp.StructBuilder,
 
-        pub fn getMajor(self: @This()) u16 {
-            return self._b.readData(u16, 0, 0);
+        pub fn get_major(self: @This()) u16 {
+            return self._b.read_data(u16, 0, 0);
         }
 
-        pub fn setMajor(self: @This(), _value: u16) void {
-            self._b.writeData(u16, 0, _value, 0);
+        pub fn set_major(self: @This(), _value: u16) void {
+            self._b.write_data(u16, 0, _value, 0);
         }
 
-        pub fn getMinor(self: @This()) u8 {
-            return self._b.readData(u8, 2, 0);
+        pub fn get_minor(self: @This()) u8 {
+            return self._b.read_data(u8, 2, 0);
         }
 
-        pub fn setMinor(self: @This(), _value: u8) void {
-            self._b.writeData(u8, 2, _value, 0);
+        pub fn set_minor(self: @This(), _value: u8) void {
+            self._b.write_data(u8, 2, _value, 0);
         }
 
-        pub fn getMicro(self: @This()) u8 {
-            return self._b.readData(u8, 3, 0);
+        pub fn get_micro(self: @This()) u8 {
+            return self._b.read_data(u8, 3, 0);
         }
 
-        pub fn setMicro(self: @This(), _value: u8) void {
-            self._b.writeData(u8, 3, _value, 0);
+        pub fn set_micro(self: @This(), _value: u8) void {
+            self._b.write_data(u8, 3, _value, 0);
         }
     };
 };
@@ -2781,40 +2781,40 @@ pub const CodeGeneratorRequest = struct {
             pub const Reader = struct {
                 _r: capnp.StructReader,
 
-                pub fn getId(self: @This()) u64 {
-                    return self._r.readData(u64, 0, 0);
+                pub fn get_id(self: @This()) u64 {
+                    return self._r.read_data(u64, 0, 0);
                 }
 
-                pub fn hasName(self: @This()) bool {
-                    return self._r.hasPointer(0);
+                pub fn has_name(self: @This()) bool {
+                    return self._r.has_pointer(0);
                 }
 
-                pub fn getName(self: @This()) capnp.Error![]const u8 {
-                    return self._r.getPointer(0).getText("");
+                pub fn get_name(self: @This()) capnp.Error![]const u8 {
+                    return self._r.get_pointer(0).get_text("");
                 }
             };
 
             pub const Builder = struct {
                 _b: capnp.StructBuilder,
 
-                pub fn getId(self: @This()) u64 {
-                    return self._b.readData(u64, 0, 0);
+                pub fn get_id(self: @This()) u64 {
+                    return self._b.read_data(u64, 0, 0);
                 }
 
-                pub fn setId(self: @This(), _value: u64) void {
-                    self._b.writeData(u64, 0, _value, 0);
+                pub fn set_id(self: @This(), _value: u64) void {
+                    self._b.write_data(u64, 0, _value, 0);
                 }
 
-                pub fn hasName(self: @This()) bool {
-                    return !self._b.getPointer(0).isNull();
+                pub fn has_name(self: @This()) bool {
+                    return !self._b.get_pointer(0).is_null();
                 }
 
-                pub fn getName(self: @This()) capnp.Error![]const u8 {
-                    return self._b.getPointer(0).getText("");
+                pub fn get_name(self: @This()) capnp.Error![]const u8 {
+                    return self._b.get_pointer(0).get_text("");
                 }
 
-                pub fn setName(self: @This(), _value: []const u8) capnp.Error!void {
-                    return self._b.getPointer(0).setText(_value);
+                pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
+                    return self._b.get_pointer(0).set_text(_value);
                 }
             };
         };
@@ -2837,37 +2837,37 @@ pub const CodeGeneratorRequest = struct {
                     pub const Reader = struct {
                         _r: capnp.StructReader,
 
-                        pub fn getParentTypeId(self: @This()) u64 {
-                            return self._r.readData(u64, 8, 0);
+                        pub fn get_parent_type_id(self: @This()) u64 {
+                            return self._r.read_data(u64, 8, 0);
                         }
 
-                        pub fn getOrdinal(self: @This()) u16 {
-                            return self._r.readData(u16, 18, 0);
+                        pub fn get_ordinal(self: @This()) u16 {
+                            return self._r.read_data(u16, 18, 0);
                         }
                     };
 
                     pub const Builder = struct {
                         _b: capnp.StructBuilder,
 
-                        pub fn getParentTypeId(self: @This()) u64 {
-                            return self._b.readData(u64, 8, 0);
+                        pub fn get_parent_type_id(self: @This()) u64 {
+                            return self._b.read_data(u64, 8, 0);
                         }
 
-                        pub fn setParentTypeId(self: @This(), _value: u64) void {
-                            self._b.writeData(u64, 8, _value, 0);
+                        pub fn set_parent_type_id(self: @This(), _value: u64) void {
+                            self._b.write_data(u64, 8, _value, 0);
                         }
 
-                        pub fn getOrdinal(self: @This()) u16 {
-                            return self._b.readData(u16, 18, 0);
+                        pub fn get_ordinal(self: @This()) u16 {
+                            return self._b.read_data(u16, 18, 0);
                         }
 
-                        pub fn setOrdinal(self: @This(), _value: u16) void {
-                            self._b.writeData(u16, 18, _value, 0);
+                        pub fn set_ordinal(self: @This(), _value: u16) void {
+                            self._b.write_data(u16, 18, _value, 0);
                         }
                     };
                 };
                 pub const Which = enum(u16) {
-                    typeId = 0,
+                    type_id = 0,
                     member = 1,
                     _,
                 };
@@ -2876,22 +2876,22 @@ pub const CodeGeneratorRequest = struct {
                     _r: capnp.StructReader,
 
                     pub fn which(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Which {
-                        return @fromBackingInt(self._r.readData(u16, 16, 0));
+                        return @fromBackingInt(self._r.read_data(u16, 16, 0));
                     }
 
-                    pub fn getStartByte(self: @This()) u32 {
-                        return self._r.readData(u32, 0, 0);
+                    pub fn get_start_byte(self: @This()) u32 {
+                        return self._r.read_data(u32, 0, 0);
                     }
 
-                    pub fn getEndByte(self: @This()) u32 {
-                        return self._r.readData(u32, 4, 0);
+                    pub fn get_end_byte(self: @This()) u32 {
+                        return self._r.read_data(u32, 4, 0);
                     }
 
-                    pub fn getTypeId(self: @This()) u64 {
-                        return self._r.readData(u64, 8, 0);
+                    pub fn get_type_id(self: @This()) u64 {
+                        return self._r.read_data(u64, 8, 0);
                     }
 
-                    pub fn getMember(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Reader {
+                    pub fn get_member(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Reader {
                         return .{ ._r = self._r };
                     }
                 };
@@ -2900,42 +2900,42 @@ pub const CodeGeneratorRequest = struct {
                     _b: capnp.StructBuilder,
 
                     pub fn which(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Which {
-                        return @fromBackingInt(self._b.readData(u16, 16, 0));
+                        return @fromBackingInt(self._b.read_data(u16, 16, 0));
                     }
 
-                    pub fn getStartByte(self: @This()) u32 {
-                        return self._b.readData(u32, 0, 0);
+                    pub fn get_start_byte(self: @This()) u32 {
+                        return self._b.read_data(u32, 0, 0);
                     }
 
-                    pub fn setStartByte(self: @This(), _value: u32) void {
-                        self._b.writeData(u32, 0, _value, 0);
+                    pub fn set_start_byte(self: @This(), _value: u32) void {
+                        self._b.write_data(u32, 0, _value, 0);
                     }
 
-                    pub fn getEndByte(self: @This()) u32 {
-                        return self._b.readData(u32, 4, 0);
+                    pub fn get_end_byte(self: @This()) u32 {
+                        return self._b.read_data(u32, 4, 0);
                     }
 
-                    pub fn setEndByte(self: @This(), _value: u32) void {
-                        self._b.writeData(u32, 4, _value, 0);
+                    pub fn set_end_byte(self: @This(), _value: u32) void {
+                        self._b.write_data(u32, 4, _value, 0);
                     }
 
-                    pub fn getTypeId(self: @This()) u64 {
-                        return self._b.readData(u64, 8, 0);
+                    pub fn get_type_id(self: @This()) u64 {
+                        return self._b.read_data(u64, 8, 0);
                     }
 
-                    pub fn setTypeId(self: @This(), _value: u64) void {
-                        self._b.writeData(u16, 16, 0, 0);
-                        self._b.writeData(u64, 8, _value, 0);
+                    pub fn set_type_id(self: @This(), _value: u64) void {
+                        self._b.write_data(u16, 16, 0, 0);
+                        self._b.write_data(u64, 8, _value, 0);
                     }
 
-                    pub fn getMember(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Builder {
+                    pub fn get_member(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Builder {
                         return .{ ._b = self._b };
                     }
 
-                    pub fn initMember(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Builder {
-                        self._b.writeData(u16, 16, 1, 0);
-                        self._b.writeData(u64, 8, 0, 0);
-                        self._b.writeData(u16, 18, 0, 0);
+                    pub fn init_member(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Builder {
+                        self._b.write_data(u16, 16, 1, 0);
+                        self._b.write_data(u64, 8, 0, 0);
+                        self._b.write_data(u16, 18, 0, 0);
                         return .{ ._b = self._b };
                     }
                 };
@@ -2944,33 +2944,33 @@ pub const CodeGeneratorRequest = struct {
             pub const Reader = struct {
                 _r: capnp.StructReader,
 
-                pub fn hasIdentifiers(self: @This()) bool {
-                    return self._r.hasPointer(0);
+                pub fn has_identifiers(self: @This()) bool {
+                    return self._r.has_pointer(0);
                 }
 
-                pub fn getIdentifiers(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Reader {
-                    return capnp.readList(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier, self._r.getPointer(0), null);
+                pub fn get_identifiers(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Reader {
+                    return capnp.read_list(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier, self._r.get_pointer(0), null);
                 }
             };
 
             pub const Builder = struct {
                 _b: capnp.StructBuilder,
 
-                pub fn hasIdentifiers(self: @This()) bool {
-                    return !self._b.getPointer(0).isNull();
+                pub fn has_identifiers(self: @This()) bool {
+                    return !self._b.get_pointer(0).is_null();
                 }
 
-                pub fn getIdentifiers(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Builder {
-                    return capnp.getList(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier, self._b.getPointer(0), null);
+                pub fn get_identifiers(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Builder {
+                    return capnp.get_list(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier, self._b.get_pointer(0), null);
                 }
 
-                pub fn initIdentifiers(self: @This(), _len: u32) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Builder {
-                    return capnp.initList(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier, self._b.getPointer(0), _len);
+                pub fn init_identifiers(self: @This(), _len: u32) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Builder {
+                    return capnp.init_list(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier, self._b.get_pointer(0), _len);
                 }
 
                 /// Sets the field to a deep copy of `value`.
-                pub fn setIdentifiers(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Reader) capnp.Error!void {
-                    return self._b.getPointer(0).setList(_value.raw);
+                pub fn set_identifiers(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Reader) capnp.Error!void {
+                    return self._b.get_pointer(0).set_list(_value.raw);
                 }
             };
         };
@@ -2978,90 +2978,90 @@ pub const CodeGeneratorRequest = struct {
         pub const Reader = struct {
             _r: capnp.StructReader,
 
-            pub fn getId(self: @This()) u64 {
-                return self._r.readData(u64, 0, 0);
+            pub fn get_id(self: @This()) u64 {
+                return self._r.read_data(u64, 0, 0);
             }
 
-            pub fn hasFilename(self: @This()) bool {
-                return self._r.hasPointer(0);
+            pub fn has_filename(self: @This()) bool {
+                return self._r.has_pointer(0);
             }
 
-            pub fn getFilename(self: @This()) capnp.Error![]const u8 {
-                return self._r.getPointer(0).getText("");
+            pub fn get_filename(self: @This()) capnp.Error![]const u8 {
+                return self._r.get_pointer(0).get_text("");
             }
 
-            pub fn hasImports(self: @This()) bool {
-                return self._r.hasPointer(1);
+            pub fn has_imports(self: @This()) bool {
+                return self._r.has_pointer(1);
             }
 
-            pub fn getImports(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Reader {
-                return capnp.readList(_root.CodeGeneratorRequest.RequestedFile.Import, self._r.getPointer(1), null);
+            pub fn get_imports(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Reader {
+                return capnp.read_list(_root.CodeGeneratorRequest.RequestedFile.Import, self._r.get_pointer(1), null);
             }
 
-            pub fn hasFileSourceInfo(self: @This()) bool {
-                return self._r.hasPointer(2);
+            pub fn has_file_source_info(self: @This()) bool {
+                return self._r.has_pointer(2);
             }
 
-            pub fn getFileSourceInfo(self: @This()) capnp.Error!_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Reader {
-                return .{ ._r = try self._r.getStruct(2, null) };
+            pub fn get_file_source_info(self: @This()) capnp.Error!_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Reader {
+                return .{ ._r = try self._r.get_struct(2, null) };
             }
         };
 
         pub const Builder = struct {
             _b: capnp.StructBuilder,
 
-            pub fn getId(self: @This()) u64 {
-                return self._b.readData(u64, 0, 0);
+            pub fn get_id(self: @This()) u64 {
+                return self._b.read_data(u64, 0, 0);
             }
 
-            pub fn setId(self: @This(), _value: u64) void {
-                self._b.writeData(u64, 0, _value, 0);
+            pub fn set_id(self: @This(), _value: u64) void {
+                self._b.write_data(u64, 0, _value, 0);
             }
 
-            pub fn hasFilename(self: @This()) bool {
-                return !self._b.getPointer(0).isNull();
+            pub fn has_filename(self: @This()) bool {
+                return !self._b.get_pointer(0).is_null();
             }
 
-            pub fn getFilename(self: @This()) capnp.Error![]const u8 {
-                return self._b.getPointer(0).getText("");
+            pub fn get_filename(self: @This()) capnp.Error![]const u8 {
+                return self._b.get_pointer(0).get_text("");
             }
 
-            pub fn setFilename(self: @This(), _value: []const u8) capnp.Error!void {
-                return self._b.getPointer(0).setText(_value);
+            pub fn set_filename(self: @This(), _value: []const u8) capnp.Error!void {
+                return self._b.get_pointer(0).set_text(_value);
             }
 
-            pub fn hasImports(self: @This()) bool {
-                return !self._b.getPointer(1).isNull();
+            pub fn has_imports(self: @This()) bool {
+                return !self._b.get_pointer(1).is_null();
             }
 
-            pub fn getImports(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Builder {
-                return capnp.getList(_root.CodeGeneratorRequest.RequestedFile.Import, self._b.getPointer(1), null);
+            pub fn get_imports(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Builder {
+                return capnp.get_list(_root.CodeGeneratorRequest.RequestedFile.Import, self._b.get_pointer(1), null);
             }
 
-            pub fn initImports(self: @This(), _len: u32) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Builder {
-                return capnp.initList(_root.CodeGeneratorRequest.RequestedFile.Import, self._b.getPointer(1), _len);
-            }
-
-            /// Sets the field to a deep copy of `value`.
-            pub fn setImports(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Reader) capnp.Error!void {
-                return self._b.getPointer(1).setList(_value.raw);
-            }
-
-            pub fn hasFileSourceInfo(self: @This()) bool {
-                return !self._b.getPointer(2).isNull();
-            }
-
-            pub fn getFileSourceInfo(self: @This()) capnp.Error!_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Builder {
-                return .{ ._b = try self._b.getPointer(2).getStruct(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.data_words, _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.ptr_count, null) };
-            }
-
-            pub fn initFileSourceInfo(self: @This()) capnp.Error!_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Builder {
-                return .{ ._b = try self._b.getPointer(2).initStruct(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.data_words, _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.ptr_count) };
+            pub fn init_imports(self: @This(), _len: u32) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Builder {
+                return capnp.init_list(_root.CodeGeneratorRequest.RequestedFile.Import, self._b.get_pointer(1), _len);
             }
 
             /// Sets the field to a deep copy of `value`.
-            pub fn setFileSourceInfo(self: @This(), _value: _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Reader) capnp.Error!void {
-                return self._b.getPointer(2).setStruct(_value._r);
+            pub fn set_imports(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Reader) capnp.Error!void {
+                return self._b.get_pointer(1).set_list(_value.raw);
+            }
+
+            pub fn has_file_source_info(self: @This()) bool {
+                return !self._b.get_pointer(2).is_null();
+            }
+
+            pub fn get_file_source_info(self: @This()) capnp.Error!_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Builder {
+                return .{ ._b = try self._b.get_pointer(2).get_struct(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.data_words, _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.ptr_count, null) };
+            }
+
+            pub fn init_file_source_info(self: @This()) capnp.Error!_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Builder {
+                return .{ ._b = try self._b.get_pointer(2).init_struct(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.data_words, _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.ptr_count) };
+            }
+
+            /// Sets the field to a deep copy of `value`.
+            pub fn set_file_source_info(self: @This(), _value: _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Reader) capnp.Error!void {
+                return self._b.get_pointer(2).set_struct(_value._r);
             }
         };
     };
@@ -3069,108 +3069,108 @@ pub const CodeGeneratorRequest = struct {
     pub const Reader = struct {
         _r: capnp.StructReader,
 
-        pub fn hasNodes(self: @This()) bool {
-            return self._r.hasPointer(0);
+        pub fn has_nodes(self: @This()) bool {
+            return self._r.has_pointer(0);
         }
 
-        pub fn getNodes(self: @This()) capnp.Error!capnp.List(_root.Node).Reader {
-            return capnp.readList(_root.Node, self._r.getPointer(0), null);
+        pub fn get_nodes(self: @This()) capnp.Error!capnp.List(_root.Node).Reader {
+            return capnp.read_list(_root.Node, self._r.get_pointer(0), null);
         }
 
-        pub fn hasRequestedFiles(self: @This()) bool {
-            return self._r.hasPointer(1);
+        pub fn has_requested_files(self: @This()) bool {
+            return self._r.has_pointer(1);
         }
 
-        pub fn getRequestedFiles(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile).Reader {
-            return capnp.readList(_root.CodeGeneratorRequest.RequestedFile, self._r.getPointer(1), null);
+        pub fn get_requested_files(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile).Reader {
+            return capnp.read_list(_root.CodeGeneratorRequest.RequestedFile, self._r.get_pointer(1), null);
         }
 
-        pub fn hasCapnpVersion(self: @This()) bool {
-            return self._r.hasPointer(2);
+        pub fn has_capnp_version(self: @This()) bool {
+            return self._r.has_pointer(2);
         }
 
-        pub fn getCapnpVersion(self: @This()) capnp.Error!_root.CapnpVersion.Reader {
-            return .{ ._r = try self._r.getStruct(2, null) };
+        pub fn get_capnp_version(self: @This()) capnp.Error!_root.CapnpVersion.Reader {
+            return .{ ._r = try self._r.get_struct(2, null) };
         }
 
-        pub fn hasSourceInfo(self: @This()) bool {
-            return self._r.hasPointer(3);
+        pub fn has_source_info(self: @This()) bool {
+            return self._r.has_pointer(3);
         }
 
-        pub fn getSourceInfo(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo).Reader {
-            return capnp.readList(_root.Node.SourceInfo, self._r.getPointer(3), null);
+        pub fn get_source_info(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo).Reader {
+            return capnp.read_list(_root.Node.SourceInfo, self._r.get_pointer(3), null);
         }
     };
 
     pub const Builder = struct {
         _b: capnp.StructBuilder,
 
-        pub fn hasNodes(self: @This()) bool {
-            return !self._b.getPointer(0).isNull();
+        pub fn has_nodes(self: @This()) bool {
+            return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn getNodes(self: @This()) capnp.Error!capnp.List(_root.Node).Builder {
-            return capnp.getList(_root.Node, self._b.getPointer(0), null);
+        pub fn get_nodes(self: @This()) capnp.Error!capnp.List(_root.Node).Builder {
+            return capnp.get_list(_root.Node, self._b.get_pointer(0), null);
         }
 
-        pub fn initNodes(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node).Builder {
-            return capnp.initList(_root.Node, self._b.getPointer(0), _len);
-        }
-
-        /// Sets the field to a deep copy of `value`.
-        pub fn setNodes(self: @This(), _value: capnp.List(_root.Node).Reader) capnp.Error!void {
-            return self._b.getPointer(0).setList(_value.raw);
-        }
-
-        pub fn hasRequestedFiles(self: @This()) bool {
-            return !self._b.getPointer(1).isNull();
-        }
-
-        pub fn getRequestedFiles(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile).Builder {
-            return capnp.getList(_root.CodeGeneratorRequest.RequestedFile, self._b.getPointer(1), null);
-        }
-
-        pub fn initRequestedFiles(self: @This(), _len: u32) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile).Builder {
-            return capnp.initList(_root.CodeGeneratorRequest.RequestedFile, self._b.getPointer(1), _len);
+        pub fn init_nodes(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node).Builder {
+            return capnp.init_list(_root.Node, self._b.get_pointer(0), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setRequestedFiles(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile).Reader) capnp.Error!void {
-            return self._b.getPointer(1).setList(_value.raw);
+        pub fn set_nodes(self: @This(), _value: capnp.List(_root.Node).Reader) capnp.Error!void {
+            return self._b.get_pointer(0).set_list(_value.raw);
         }
 
-        pub fn hasCapnpVersion(self: @This()) bool {
-            return !self._b.getPointer(2).isNull();
+        pub fn has_requested_files(self: @This()) bool {
+            return !self._b.get_pointer(1).is_null();
         }
 
-        pub fn getCapnpVersion(self: @This()) capnp.Error!_root.CapnpVersion.Builder {
-            return .{ ._b = try self._b.getPointer(2).getStruct(_root.CapnpVersion.data_words, _root.CapnpVersion.ptr_count, null) };
+        pub fn get_requested_files(self: @This()) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile).Builder {
+            return capnp.get_list(_root.CodeGeneratorRequest.RequestedFile, self._b.get_pointer(1), null);
         }
 
-        pub fn initCapnpVersion(self: @This()) capnp.Error!_root.CapnpVersion.Builder {
-            return .{ ._b = try self._b.getPointer(2).initStruct(_root.CapnpVersion.data_words, _root.CapnpVersion.ptr_count) };
-        }
-
-        /// Sets the field to a deep copy of `value`.
-        pub fn setCapnpVersion(self: @This(), _value: _root.CapnpVersion.Reader) capnp.Error!void {
-            return self._b.getPointer(2).setStruct(_value._r);
-        }
-
-        pub fn hasSourceInfo(self: @This()) bool {
-            return !self._b.getPointer(3).isNull();
-        }
-
-        pub fn getSourceInfo(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo).Builder {
-            return capnp.getList(_root.Node.SourceInfo, self._b.getPointer(3), null);
-        }
-
-        pub fn initSourceInfo(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.SourceInfo).Builder {
-            return capnp.initList(_root.Node.SourceInfo, self._b.getPointer(3), _len);
+        pub fn init_requested_files(self: @This(), _len: u32) capnp.Error!capnp.List(_root.CodeGeneratorRequest.RequestedFile).Builder {
+            return capnp.init_list(_root.CodeGeneratorRequest.RequestedFile, self._b.get_pointer(1), _len);
         }
 
         /// Sets the field to a deep copy of `value`.
-        pub fn setSourceInfo(self: @This(), _value: capnp.List(_root.Node.SourceInfo).Reader) capnp.Error!void {
-            return self._b.getPointer(3).setList(_value.raw);
+        pub fn set_requested_files(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile).Reader) capnp.Error!void {
+            return self._b.get_pointer(1).set_list(_value.raw);
+        }
+
+        pub fn has_capnp_version(self: @This()) bool {
+            return !self._b.get_pointer(2).is_null();
+        }
+
+        pub fn get_capnp_version(self: @This()) capnp.Error!_root.CapnpVersion.Builder {
+            return .{ ._b = try self._b.get_pointer(2).get_struct(_root.CapnpVersion.data_words, _root.CapnpVersion.ptr_count, null) };
+        }
+
+        pub fn init_capnp_version(self: @This()) capnp.Error!_root.CapnpVersion.Builder {
+            return .{ ._b = try self._b.get_pointer(2).init_struct(_root.CapnpVersion.data_words, _root.CapnpVersion.ptr_count) };
+        }
+
+        /// Sets the field to a deep copy of `value`.
+        pub fn set_capnp_version(self: @This(), _value: _root.CapnpVersion.Reader) capnp.Error!void {
+            return self._b.get_pointer(2).set_struct(_value._r);
+        }
+
+        pub fn has_source_info(self: @This()) bool {
+            return !self._b.get_pointer(3).is_null();
+        }
+
+        pub fn get_source_info(self: @This()) capnp.Error!capnp.List(_root.Node.SourceInfo).Builder {
+            return capnp.get_list(_root.Node.SourceInfo, self._b.get_pointer(3), null);
+        }
+
+        pub fn init_source_info(self: @This(), _len: u32) capnp.Error!capnp.List(_root.Node.SourceInfo).Builder {
+            return capnp.init_list(_root.Node.SourceInfo, self._b.get_pointer(3), _len);
+        }
+
+        /// Sets the field to a deep copy of `value`.
+        pub fn set_source_info(self: @This(), _value: capnp.List(_root.Node.SourceInfo).Reader) capnp.Error!void {
+            return self._b.get_pointer(3).set_list(_value.raw);
         }
     };
 };

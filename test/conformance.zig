@@ -21,88 +21,88 @@ fn fill(list: anytype, values: anytype) void {
     for (values, 0..) |v, i| list.set(@intCast(i), v);
 }
 
-fn fillText(list: anytype, values: []const []const u8) !void {
+fn fill_text(list: anytype, values: []const []const u8) !void {
     for (values, 0..) |v, i| try list.set(@intCast(i), v);
 }
 
-pub fn initTestMessage(b: t.TestAllTypes.Builder) !void {
-    b.setBoolField(true);
-    b.setInt8Field(-123);
-    b.setInt16Field(-12345);
-    b.setInt32Field(-12345678);
-    b.setInt64Field(-123456789012345);
-    b.setUInt8Field(234);
-    b.setUInt16Field(45678);
-    b.setUInt32Field(3456789012);
-    b.setUInt64Field(12345678901234567890);
-    b.setFloat32Field(1234.5);
-    b.setFloat64Field(-123e45);
-    try b.setTextField("foo");
-    try b.setDataField("bar");
+pub fn init_test_message(b: t.TestAllTypes.Builder) !void {
+    b.set_bool_field(true);
+    b.set_int8_field(-123);
+    b.set_int16_field(-12345);
+    b.set_int32_field(-12345678);
+    b.set_int64_field(-123456789012345);
+    b.set_u_int8_field(234);
+    b.set_u_int16_field(45678);
+    b.set_u_int32_field(3456789012);
+    b.set_u_int64_field(12345678901234567890);
+    b.set_float32_field(1234.5);
+    b.set_float64_field(-123e45);
+    try b.set_text_field("foo");
+    try b.set_data_field("bar");
     {
-        const s = try b.initStructField();
-        s.setBoolField(true);
-        s.setInt8Field(-12);
-        s.setInt16Field(3456);
-        s.setInt32Field(-78901234);
-        s.setInt64Field(56789012345678);
-        s.setUInt8Field(90);
-        s.setUInt16Field(1234);
-        s.setUInt32Field(56789012);
-        s.setUInt64Field(345678901234567890);
-        s.setFloat32Field(-1.25e-10);
-        s.setFloat64Field(345);
-        try s.setTextField("baz");
-        try s.setDataField("qux");
+        const s = try b.init_struct_field();
+        s.set_bool_field(true);
+        s.set_int8_field(-12);
+        s.set_int16_field(3456);
+        s.set_int32_field(-78901234);
+        s.set_int64_field(56789012345678);
+        s.set_u_int8_field(90);
+        s.set_u_int16_field(1234);
+        s.set_u_int32_field(56789012);
+        s.set_u_int64_field(345678901234567890);
+        s.set_float32_field(-1.25e-10);
+        s.set_float64_field(345);
+        try s.set_text_field("baz");
+        try s.set_data_field("qux");
         {
-            const ss = try s.initStructField();
-            try ss.setTextField("nested");
-            try (try ss.initStructField()).setTextField("really nested");
+            const ss = try s.init_struct_field();
+            try ss.set_text_field("nested");
+            try (try ss.init_struct_field()).set_text_field("really nested");
         }
-        s.setEnumField(.baz);
-        _ = try s.initVoidList(3);
-        fill(try s.initBoolList(5), [_]bool{ false, true, false, true, true });
-        fill(try s.initInt8List(4), [_]i8{ 12, -34, -0x80, 0x7f });
-        fill(try s.initInt16List(4), [_]i16{ 1234, -5678, -0x8000, 0x7fff });
-        fill(try s.initInt32List(4), [_]i32{ 12345678, -90123456, -0x80000000, 0x7fffffff });
-        fill(try s.initInt64List(4), [_]i64{ 123456789012345, -678901234567890, std.math.minInt(i64), std.math.maxInt(i64) });
-        fill(try s.initUInt8List(4), [_]u8{ 12, 34, 0, 0xff });
-        fill(try s.initUInt16List(4), [_]u16{ 1234, 5678, 0, 0xffff });
-        fill(try s.initUInt32List(4), [_]u32{ 12345678, 90123456, 0, 0xffffffff });
-        fill(try s.initUInt64List(4), [_]u64{ 123456789012345, 678901234567890, 0, 0xffffffffffffffff });
-        fill(try s.initFloat32List(6), [_]f32{ 0, 1234567, 1e37, -1e37, 1e-37, -1e-37 });
-        fill(try s.initFloat64List(6), [_]f64{ 0, 123456789012345, 1e306, -1e306, 1e-306, -1e-306 });
-        try fillText(try s.initTextList(3), &.{ "quux", "corge", "grault" });
-        try fillText(try s.initDataList(3), &.{ "garply", "waldo", "fred" });
-        const l = try s.initStructList(3);
-        try l.get(0).setTextField("x structlist 1");
-        try l.get(1).setTextField("x structlist 2");
-        try l.get(2).setTextField("x structlist 3");
-        fill(try s.initEnumList(3), [_]t.TestEnum{ .qux, .bar, .grault });
+        s.set_enum_field(.baz);
+        _ = try s.init_void_list(3);
+        fill(try s.init_bool_list(5), [_]bool{ false, true, false, true, true });
+        fill(try s.init_int8_list(4), [_]i8{ 12, -34, -0x80, 0x7f });
+        fill(try s.init_int16_list(4), [_]i16{ 1234, -5678, -0x8000, 0x7fff });
+        fill(try s.init_int32_list(4), [_]i32{ 12345678, -90123456, -0x80000000, 0x7fffffff });
+        fill(try s.init_int64_list(4), [_]i64{ 123456789012345, -678901234567890, std.math.minInt(i64), std.math.maxInt(i64) });
+        fill(try s.init_u_int8_list(4), [_]u8{ 12, 34, 0, 0xff });
+        fill(try s.init_u_int16_list(4), [_]u16{ 1234, 5678, 0, 0xffff });
+        fill(try s.init_u_int32_list(4), [_]u32{ 12345678, 90123456, 0, 0xffffffff });
+        fill(try s.init_u_int64_list(4), [_]u64{ 123456789012345, 678901234567890, 0, 0xffffffffffffffff });
+        fill(try s.init_float32_list(6), [_]f32{ 0, 1234567, 1e37, -1e37, 1e-37, -1e-37 });
+        fill(try s.init_float64_list(6), [_]f64{ 0, 123456789012345, 1e306, -1e306, 1e-306, -1e-306 });
+        try fill_text(try s.init_text_list(3), &.{ "quux", "corge", "grault" });
+        try fill_text(try s.init_data_list(3), &.{ "garply", "waldo", "fred" });
+        const l = try s.init_struct_list(3);
+        try l.get(0).set_text_field("x structlist 1");
+        try l.get(1).set_text_field("x structlist 2");
+        try l.get(2).set_text_field("x structlist 3");
+        fill(try s.init_enum_list(3), [_]t.TestEnum{ .qux, .bar, .grault });
     }
-    b.setEnumField(.corge);
-    _ = try b.initVoidList(6);
-    fill(try b.initBoolList(4), [_]bool{ true, false, false, true });
-    fill(try b.initInt8List(2), [_]i8{ 111, -111 });
-    fill(try b.initInt16List(2), [_]i16{ 11111, -11111 });
-    fill(try b.initInt32List(2), [_]i32{ 111111111, -111111111 });
-    fill(try b.initInt64List(2), [_]i64{ 1111111111111111111, -1111111111111111111 });
-    fill(try b.initUInt8List(2), [_]u8{ 111, 222 });
-    fill(try b.initUInt16List(2), [_]u16{ 33333, 44444 });
-    fill(try b.initUInt32List(1), [_]u32{3333333333});
-    fill(try b.initUInt64List(1), [_]u64{11111111111111111111});
-    fill(try b.initFloat32List(4), [_]f32{ 5555.5, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) });
-    fill(try b.initFloat64List(4), [_]f64{ 7777.75, std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) });
-    try fillText(try b.initTextList(3), &.{ "plugh", "xyzzy", "thud" });
-    try fillText(try b.initDataList(3), &.{ "oops", "exhausted", "rfc3092" });
-    const l = try b.initStructList(3);
-    try l.get(0).setTextField("structlist 1");
-    try l.get(1).setTextField("structlist 2");
-    try l.get(2).setTextField("structlist 3");
-    fill(try b.initEnumList(2), [_]t.TestEnum{ .foo, .garply });
+    b.set_enum_field(.corge);
+    _ = try b.init_void_list(6);
+    fill(try b.init_bool_list(4), [_]bool{ true, false, false, true });
+    fill(try b.init_int8_list(2), [_]i8{ 111, -111 });
+    fill(try b.init_int16_list(2), [_]i16{ 11111, -11111 });
+    fill(try b.init_int32_list(2), [_]i32{ 111111111, -111111111 });
+    fill(try b.init_int64_list(2), [_]i64{ 1111111111111111111, -1111111111111111111 });
+    fill(try b.init_u_int8_list(2), [_]u8{ 111, 222 });
+    fill(try b.init_u_int16_list(2), [_]u16{ 33333, 44444 });
+    fill(try b.init_u_int32_list(1), [_]u32{3333333333});
+    fill(try b.init_u_int64_list(1), [_]u64{11111111111111111111});
+    fill(try b.init_float32_list(4), [_]f32{ 5555.5, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) });
+    fill(try b.init_float64_list(4), [_]f64{ 7777.75, std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) });
+    try fill_text(try b.init_text_list(3), &.{ "plugh", "xyzzy", "thud" });
+    try fill_text(try b.init_data_list(3), &.{ "oops", "exhausted", "rfc3092" });
+    const l = try b.init_struct_list(3);
+    try l.get(0).set_text_field("structlist 1");
+    try l.get(1).set_text_field("structlist 2");
+    try l.get(2).set_text_field("structlist 3");
+    fill(try b.init_enum_list(2), [_]t.TestEnum{ .foo, .garply });
 }
 
-fn expectList(list: anytype, expected: anytype) !void {
+fn expect_list(list: anytype, expected: anytype) !void {
     try testing.expectEqual(expected.len, list.len());
     for (expected, 0..) |want, i| {
         const got = list.get(@intCast(i));
@@ -115,125 +115,125 @@ fn expectList(list: anytype, expected: anytype) !void {
 }
 
 /// Checks a reader or builder of TestAllTypes or TestDefaults.
-pub fn checkTestMessage(r: anytype) !void {
-    try testing.expect(r.getBoolField());
-    try testing.expectEqual(-123, r.getInt8Field());
-    try testing.expectEqual(-12345, r.getInt16Field());
-    try testing.expectEqual(-12345678, r.getInt32Field());
-    try testing.expectEqual(-123456789012345, r.getInt64Field());
-    try testing.expectEqual(234, r.getUInt8Field());
-    try testing.expectEqual(45678, r.getUInt16Field());
-    try testing.expectEqual(3456789012, r.getUInt32Field());
-    try testing.expectEqual(12345678901234567890, r.getUInt64Field());
-    try testing.expectEqual(1234.5, r.getFloat32Field());
-    try testing.expectEqual(-123e45, r.getFloat64Field());
-    try testing.expectEqualStrings("foo", try r.getTextField());
-    try testing.expectEqualStrings("bar", try r.getDataField());
+pub fn check_test_message(r: anytype) !void {
+    try testing.expect(r.get_bool_field());
+    try testing.expectEqual(-123, r.get_int8_field());
+    try testing.expectEqual(-12345, r.get_int16_field());
+    try testing.expectEqual(-12345678, r.get_int32_field());
+    try testing.expectEqual(-123456789012345, r.get_int64_field());
+    try testing.expectEqual(234, r.get_u_int8_field());
+    try testing.expectEqual(45678, r.get_u_int16_field());
+    try testing.expectEqual(3456789012, r.get_u_int32_field());
+    try testing.expectEqual(12345678901234567890, r.get_u_int64_field());
+    try testing.expectEqual(1234.5, r.get_float32_field());
+    try testing.expectEqual(-123e45, r.get_float64_field());
+    try testing.expectEqualStrings("foo", try r.get_text_field());
+    try testing.expectEqualStrings("bar", try r.get_data_field());
     {
-        const s = try r.getStructField();
-        try testing.expect(s.getBoolField());
-        try testing.expectEqual(-12, s.getInt8Field());
-        try testing.expectEqual(3456, s.getInt16Field());
-        try testing.expectEqual(-78901234, s.getInt32Field());
-        try testing.expectEqual(56789012345678, s.getInt64Field());
-        try testing.expectEqual(90, s.getUInt8Field());
-        try testing.expectEqual(1234, s.getUInt16Field());
-        try testing.expectEqual(56789012, s.getUInt32Field());
-        try testing.expectEqual(345678901234567890, s.getUInt64Field());
-        try testing.expectEqual(-1.25e-10, s.getFloat32Field());
-        try testing.expectEqual(345, s.getFloat64Field());
-        try testing.expectEqualStrings("baz", try s.getTextField());
-        try testing.expectEqualStrings("qux", try s.getDataField());
-        const ss = try s.getStructField();
-        try testing.expectEqualStrings("nested", try ss.getTextField());
-        try testing.expectEqualStrings("really nested", try (try ss.getStructField()).getTextField());
-        try testing.expectEqual(t.TestEnum.baz, s.getEnumField());
-        try testing.expectEqual(3, (try s.getVoidList()).len());
-        try expectList(try s.getBoolList(), [_]bool{ false, true, false, true, true });
-        try expectList(try s.getInt8List(), [_]i8{ 12, -34, -0x80, 0x7f });
-        try expectList(try s.getInt16List(), [_]i16{ 1234, -5678, -0x8000, 0x7fff });
-        try expectList(try s.getInt32List(), [_]i32{ 12345678, -90123456, -0x80000000, 0x7fffffff });
-        try expectList(try s.getInt64List(), [_]i64{ 123456789012345, -678901234567890, std.math.minInt(i64), std.math.maxInt(i64) });
-        try expectList(try s.getUInt8List(), [_]u8{ 12, 34, 0, 0xff });
-        try expectList(try s.getUInt16List(), [_]u16{ 1234, 5678, 0, 0xffff });
-        try expectList(try s.getUInt32List(), [_]u32{ 12345678, 90123456, 0, 0xffffffff });
-        try expectList(try s.getUInt64List(), [_]u64{ 123456789012345, 678901234567890, 0, 0xffffffffffffffff });
-        try expectList(try s.getFloat32List(), [_]f32{ 0, 1234567, 1e37, -1e37, 1e-37, -1e-37 });
-        try expectList(try s.getFloat64List(), [_]f64{ 0, 123456789012345, 1e306, -1e306, 1e-306, -1e-306 });
-        try expectList(try s.getTextList(), [_][]const u8{ "quux", "corge", "grault" });
-        try expectList(try s.getDataList(), [_][]const u8{ "garply", "waldo", "fred" });
-        const l = try s.getStructList();
+        const s = try r.get_struct_field();
+        try testing.expect(s.get_bool_field());
+        try testing.expectEqual(-12, s.get_int8_field());
+        try testing.expectEqual(3456, s.get_int16_field());
+        try testing.expectEqual(-78901234, s.get_int32_field());
+        try testing.expectEqual(56789012345678, s.get_int64_field());
+        try testing.expectEqual(90, s.get_u_int8_field());
+        try testing.expectEqual(1234, s.get_u_int16_field());
+        try testing.expectEqual(56789012, s.get_u_int32_field());
+        try testing.expectEqual(345678901234567890, s.get_u_int64_field());
+        try testing.expectEqual(-1.25e-10, s.get_float32_field());
+        try testing.expectEqual(345, s.get_float64_field());
+        try testing.expectEqualStrings("baz", try s.get_text_field());
+        try testing.expectEqualStrings("qux", try s.get_data_field());
+        const ss = try s.get_struct_field();
+        try testing.expectEqualStrings("nested", try ss.get_text_field());
+        try testing.expectEqualStrings("really nested", try (try ss.get_struct_field()).get_text_field());
+        try testing.expectEqual(t.TestEnum.baz, s.get_enum_field());
+        try testing.expectEqual(3, (try s.get_void_list()).len());
+        try expect_list(try s.get_bool_list(), [_]bool{ false, true, false, true, true });
+        try expect_list(try s.get_int8_list(), [_]i8{ 12, -34, -0x80, 0x7f });
+        try expect_list(try s.get_int16_list(), [_]i16{ 1234, -5678, -0x8000, 0x7fff });
+        try expect_list(try s.get_int32_list(), [_]i32{ 12345678, -90123456, -0x80000000, 0x7fffffff });
+        try expect_list(try s.get_int64_list(), [_]i64{ 123456789012345, -678901234567890, std.math.minInt(i64), std.math.maxInt(i64) });
+        try expect_list(try s.get_u_int8_list(), [_]u8{ 12, 34, 0, 0xff });
+        try expect_list(try s.get_u_int16_list(), [_]u16{ 1234, 5678, 0, 0xffff });
+        try expect_list(try s.get_u_int32_list(), [_]u32{ 12345678, 90123456, 0, 0xffffffff });
+        try expect_list(try s.get_u_int64_list(), [_]u64{ 123456789012345, 678901234567890, 0, 0xffffffffffffffff });
+        try expect_list(try s.get_float32_list(), [_]f32{ 0, 1234567, 1e37, -1e37, 1e-37, -1e-37 });
+        try expect_list(try s.get_float64_list(), [_]f64{ 0, 123456789012345, 1e306, -1e306, 1e-306, -1e-306 });
+        try expect_list(try s.get_text_list(), [_][]const u8{ "quux", "corge", "grault" });
+        try expect_list(try s.get_data_list(), [_][]const u8{ "garply", "waldo", "fred" });
+        const l = try s.get_struct_list();
         try testing.expectEqual(3, l.len());
-        try testing.expectEqualStrings("x structlist 1", try l.get(0).getTextField());
-        try testing.expectEqualStrings("x structlist 2", try l.get(1).getTextField());
-        try testing.expectEqualStrings("x structlist 3", try l.get(2).getTextField());
-        try expectList(try s.getEnumList(), [_]t.TestEnum{ .qux, .bar, .grault });
+        try testing.expectEqualStrings("x structlist 1", try l.get(0).get_text_field());
+        try testing.expectEqualStrings("x structlist 2", try l.get(1).get_text_field());
+        try testing.expectEqualStrings("x structlist 3", try l.get(2).get_text_field());
+        try expect_list(try s.get_enum_list(), [_]t.TestEnum{ .qux, .bar, .grault });
     }
-    try testing.expectEqual(t.TestEnum.corge, r.getEnumField());
-    try testing.expectEqual(6, (try r.getVoidList()).len());
-    try expectList(try r.getBoolList(), [_]bool{ true, false, false, true });
-    try expectList(try r.getInt8List(), [_]i8{ 111, -111 });
-    try expectList(try r.getInt16List(), [_]i16{ 11111, -11111 });
-    try expectList(try r.getInt32List(), [_]i32{ 111111111, -111111111 });
-    try expectList(try r.getInt64List(), [_]i64{ 1111111111111111111, -1111111111111111111 });
-    try expectList(try r.getUInt8List(), [_]u8{ 111, 222 });
-    try expectList(try r.getUInt16List(), [_]u16{ 33333, 44444 });
-    try expectList(try r.getUInt32List(), [_]u32{3333333333});
-    try expectList(try r.getUInt64List(), [_]u64{11111111111111111111});
-    try expectList(try r.getFloat32List(), [_]f32{ 5555.5, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) });
-    try expectList(try r.getFloat64List(), [_]f64{ 7777.75, std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) });
-    try expectList(try r.getTextList(), [_][]const u8{ "plugh", "xyzzy", "thud" });
-    try expectList(try r.getDataList(), [_][]const u8{ "oops", "exhausted", "rfc3092" });
-    const l = try r.getStructList();
+    try testing.expectEqual(t.TestEnum.corge, r.get_enum_field());
+    try testing.expectEqual(6, (try r.get_void_list()).len());
+    try expect_list(try r.get_bool_list(), [_]bool{ true, false, false, true });
+    try expect_list(try r.get_int8_list(), [_]i8{ 111, -111 });
+    try expect_list(try r.get_int16_list(), [_]i16{ 11111, -11111 });
+    try expect_list(try r.get_int32_list(), [_]i32{ 111111111, -111111111 });
+    try expect_list(try r.get_int64_list(), [_]i64{ 1111111111111111111, -1111111111111111111 });
+    try expect_list(try r.get_u_int8_list(), [_]u8{ 111, 222 });
+    try expect_list(try r.get_u_int16_list(), [_]u16{ 33333, 44444 });
+    try expect_list(try r.get_u_int32_list(), [_]u32{3333333333});
+    try expect_list(try r.get_u_int64_list(), [_]u64{11111111111111111111});
+    try expect_list(try r.get_float32_list(), [_]f32{ 5555.5, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) });
+    try expect_list(try r.get_float64_list(), [_]f64{ 7777.75, std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) });
+    try expect_list(try r.get_text_list(), [_][]const u8{ "plugh", "xyzzy", "thud" });
+    try expect_list(try r.get_data_list(), [_][]const u8{ "oops", "exhausted", "rfc3092" });
+    const l = try r.get_struct_list();
     try testing.expectEqual(3, l.len());
-    try testing.expectEqualStrings("structlist 1", try l.get(0).getTextField());
-    try testing.expectEqualStrings("structlist 2", try l.get(1).getTextField());
-    try testing.expectEqualStrings("structlist 3", try l.get(2).getTextField());
-    try expectList(try r.getEnumList(), [_]t.TestEnum{ .foo, .garply });
+    try testing.expectEqualStrings("structlist 1", try l.get(0).get_text_field());
+    try testing.expectEqualStrings("structlist 2", try l.get(1).get_text_field());
+    try testing.expectEqualStrings("structlist 3", try l.get(2).get_text_field());
+    try expect_list(try r.get_enum_list(), [_]t.TestEnum{ .foo, .garply });
 }
 
-fn readFramed(bytes: []const u8) !capnp.Message {
+fn read_framed(bytes: []const u8) !capnp.Message {
     var r: std.Io.Reader = .fixed(bytes);
-    return capnp.readMessage(gpa, &r, .{});
+    return capnp.read_message(gpa, &r, .{});
 }
 
 fn frame(mb: *capnp.MessageBuilder) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    try capnp.writeMessage(&out.writer, mb);
+    try capnp.write_message(&out.writer, mb);
     return out.toOwnedSlice();
 }
 
 test "reads the reference message: binary, segmented, and flat" {
     for ([_][]const u8{ binary, segmented }) |bytes| {
-        var msg = try readFramed(bytes);
+        var msg = try read_framed(bytes);
         defer msg.deinit();
-        try checkTestMessage(try msg.getRoot(t.TestAllTypes));
+        try check_test_message(try msg.get_root(t.TestAllTypes));
     }
     const words = try gpa.alignedAlloc(u8, .@"8", flat.len);
     defer gpa.free(words);
     @memcpy(words, flat);
     const segs = [_][]const u8{words};
     var mr = try capnp.MessageReader.init(&segs, .{});
-    try checkTestMessage(try mr.getRoot(t.TestAllTypes));
+    try check_test_message(try mr.get_root(t.TestAllTypes));
 }
 
 test "writes the reference message byte for byte" {
     var mb = capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    try initTestMessage(try mb.initRoot(t.TestAllTypes));
-    try checkTestMessage(try mb.getRoot(t.TestAllTypes));
+    try init_test_message(try mb.init_root(t.TestAllTypes));
+    try check_test_message(try mb.get_root(t.TestAllTypes));
     const bytes = try frame(&mb);
     defer gpa.free(bytes);
     try testing.expectEqualSlices(u8, binary, bytes);
 }
 
 test "a deep copy of the reference message is byte for byte the same" {
-    var msg = try readFramed(segmented);
+    var msg = try read_framed(segmented);
     defer msg.deinit();
     var mb = capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    try mb.setRoot(t.TestAllTypes, try msg.getRoot(t.TestAllTypes));
+    try mb.set_root(t.TestAllTypes, try msg.get_root(t.TestAllTypes));
     const bytes = try frame(&mb);
     defer gpa.free(bytes);
     try testing.expectEqualSlices(u8, binary, bytes);
@@ -245,9 +245,9 @@ test "reads the packed reference messages: packed, segmented-packed, and packedf
         var buf: [1]u8 = undefined;
         var r: testing.Reader = .init(&buf, &.{.{ .buffer = bytes }});
         r.artificial_limit = .limited(1);
-        var msg = try capnp.readPackedMessage(gpa, &r.interface, .{});
+        var msg = try capnp.read_packed_message(gpa, &r.interface, .{});
         defer msg.deinit();
-        try checkTestMessage(try msg.getRoot(t.TestAllTypes));
+        try check_test_message(try msg.get_root(t.TestAllTypes));
     }
     const words = try gpa.alignedAlloc(u8, .@"8", flat.len);
     defer gpa.free(words);
@@ -259,10 +259,10 @@ test "reads the packed reference messages: packed, segmented-packed, and packedf
 test "writes the packed reference message byte for byte" {
     var mb = capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    try initTestMessage(try mb.initRoot(t.TestAllTypes));
+    try init_test_message(try mb.init_root(t.TestAllTypes));
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try capnp.writePackedMessage(&out.writer, &mb);
+    try capnp.write_packed_message(&out.writer, &mb);
     try testing.expectEqualSlices(u8, packed_bytes, out.written());
     var flat_out: std.Io.Writer.Allocating = .init(gpa);
     defer flat_out.deinit();
@@ -275,7 +275,7 @@ test "packed: hostile runs stop at the message's end" {
     // more zero words.
     const bytes = [_]u8{ 0x10, 0x01, 0x00, 0xff };
     var r: std.Io.Reader = .fixed(&bytes);
-    try testing.expectError(error.InvalidPackedInput, capnp.readPackedMessage(gpa, &r, .{}));
+    try testing.expectError(error.InvalidPackedInput, capnp.read_packed_message(gpa, &r, .{}));
 }
 
 test "packed: random corruption never crashes" {
@@ -287,18 +287,18 @@ test "packed: random corruption never crashes" {
         @memcpy(copy, packed_bytes);
         for (0..rand.intRangeAtMost(usize, 1, 4)) |_| copy[rand.uintLessThan(usize, copy.len)] = rand.int(u8);
         var r: std.Io.Reader = .fixed(copy);
-        var msg = capnp.readPackedMessage(gpa, &r, .{ .traversal_limit_words = 1 << 16 }) catch continue;
+        var msg = capnp.read_packed_message(gpa, &r, .{ .traversal_limit_words = 1 << 16 }) catch continue;
         defer msg.deinit();
         // Read everything without checking values, which corruption changes.
-        _ = capnp.totalSize(msg.reader.root()) catch {};
+        _ = capnp.total_size(msg.reader.root()) catch {};
     }
 }
 
 test "TestDefaults: schema defaults equal the reference message" {
-    try checkTestMessage(t.TestDefaults.Reader{ ._r = .{} });
+    try check_test_message(t.TestDefaults.Reader{ ._r = .{} });
     var mb = capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    try checkTestMessage(try mb.initRoot(t.TestDefaults));
+    try check_test_message(try mb.init_root(t.TestDefaults));
 }
 
 test "writes segmented messages for the C++ decoder" {
@@ -311,7 +311,7 @@ test "writes segmented messages for the C++ decoder" {
         defer mb.deinit();
         mb.next_size = words;
         mb.grow = false;
-        try initTestMessage(try mb.initRoot(t.TestAllTypes));
+        try init_test_message(try mb.init_root(t.TestAllTypes));
         const bytes = try frame(&mb);
         defer gpa.free(bytes);
         var name: [64]u8 = undefined;
@@ -321,16 +321,16 @@ test "writes segmented messages for the C++ decoder" {
 
 test "everything generated from test.capnp compiles" {
     @setEvalBranchQuota(1_000_000);
-    refAll(t);
+    ref_all(t);
 }
 
-fn refAll(comptime T: type) void {
+fn ref_all(comptime T: type) void {
     inline for (comptime std.meta.declarations(T)) |name| {
         const v = @field(T, name);
         if (@TypeOf(v) != type) {
             _ = &v;
         } else switch (@typeInfo(v)) {
-            .@"struct", .@"enum" => refAll(v),
+            .@"struct", .@"enum" => ref_all(v),
             else => {},
         }
     }
