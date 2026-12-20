@@ -1,6 +1,7 @@
 # zcapnp
 
-Cap'n Proto serialization for Zig 0.17.1, in pure Zig with no C dependencies.
+Cap'n Proto serialization and RPC for Zig 0.17.1, in pure Zig with no C
+dependencies.
 
 It has zero-copy readers, builders that allocate from your allocator, standard
 stream framing over `std.Io`, read limits for untrusted input, and
@@ -8,7 +9,11 @@ stream framing over `std.Io`, read limits for untrusted input, and
 reads and writes the C++ reference implementation's test message byte for
 byte.
 
-Not yet: RPC, the dynamic (reflection) API, JSON.
+It speaks Cap'n Proto RPC at Level 1, two-party, with promise pipelining,
+and interoperates with the C++ implementation in both directions.
+
+Not yet: RPC Levels 2 to 4 (persistence, three-party handoff, equality), the
+dynamic (reflection) API, JSON.
 
 ## Using it without build.zig
 
@@ -85,6 +90,47 @@ bytes a message needs, and `parse_frame` reads one in place from a buffer.
 values share, for hashing or signing; `MessageReader.is_canonical` checks
 that a message is already in it. `total_size` gives the words a value takes.
 
+## RPC
+
+For `interface Calculator` the plugin writes `Calculator.Client`, with a
+method per call that starts a request, and `Calculator.Methods`, which a
+server implements. `rpc.Server.of(Calculator, &impl)` builds the dispatch at
+compile time from `impl`'s methods, named as the client names them; a missing
+method is a compile error unless `impl` declares `pub const partial = true`.
+Capability fields read and write as clients, and every results struct has a
+`Pipeline` for calls on capabilities it will hold.
+
+```zig
+const request = try calculator.evaluate(io);
+(try (try request.params()).init_expression()).set_literal(123);
+var promise = try request.send(io);
+defer promise.deinit(io);
+// Pipelined: read() goes out before evaluate() returns.
+const value = try promise.pipeline().get_value(io);
+defer value.raw.release(io);
+var read = try (try value.read(io)).send(io);
+defer read.deinit(io);
+var response = try read.wait(io);
+const result = (try response.results()).get_value();
+```
+
+A `Vat` holds every table, message buffer, and client, allocated once at
+`init` with the sizes in `rpc.Options`. One actor runs it, so its tables need
+no locks; any task can hold clients, send requests, and wait on promises.
+Server methods run on the actor and must not wait: one that needs another
+call's result calls `defer_return()` and finishes from a task.
+Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
+
+Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
+`concurrent`. On Linux, `rpc.UringDriver` runs the actor and every
+connection on one io_uring: reads land in registered message buffers and are
+parsed in place, and writes go out in batches. When the buffers exceed the
+memory-lock limit, it falls back to plain reads and writes.
+
+`test/interop` ports the C++ calculator sample, server and client;
+`nix build .#checks.<system>.zcapnp-interop` runs it against the C++ one in
+every pairing.
+
 ## Untrusted input
 
 Readers check every pointer against its segment and fail with an error
@@ -93,13 +139,22 @@ traversal limit (default 64 MiB of reads, counting repeated reads of shared
 objects) and the nesting limit (default 64). `read_message` refuses segment
 tables over 512 segments or larger than the traversal limit before allocating.
 
+An RPC peer is held to more: a frame over `message_bytes_max` (256 KiB) or
+`segments_per_frame_max` (32) segments ends the connection before it is
+read, and every table it can grow (questions, answers, imports, exports,
+embargoes, caps per message, pipeline path length) has a fixed bound. A
+message that breaks the protocol gets `Abort`, as in C++.
+
 ## Testing
 
 `test/run.sh` needs `zig` and `capnp` on `PATH`. It regenerates the
 generator's own bindings and checks they are unchanged, runs the tests, has
 the C++ `capnp decode` read messages this library wrote, and builds a static
-musl binary. `test/conformance` holds capnproto v1.1.0's `test.capnp` and test
-messages, under their MIT license.
+musl binary. `test/rpc.zig` ports tests from the C++ implementation's
+`rpc-test.c++` and runs each on both drivers. `test/interop/run.sh` runs the
+calculator against the C++ one. `test/conformance` holds capnproto v1.1.0's `test.capnp` and test
+messages, under their MIT license, and `test/interop/calculator.capnp` is
+the C++ sample's schema, under the same license.
 
 ## License
 
