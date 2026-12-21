@@ -1165,6 +1165,25 @@ fn test_untrusted_peer_call_to_an_unknown_import(driver: Driver) !void {
     try expect_abort(&raw);
 }
 
+fn test_untrusted_peer_release_of_an_unknown_export(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+
+    // Releasing no references releases nothing, even of an id never
+    // exported; releasing one of it is a protocol error.
+    for ([_]u32{ 0, 1 }) |count| {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const release = try (try msg.init_root(rpc.wire.Message)).init_release();
+        release.set_id(5);
+        release.set_reference_count(count);
+        try raw.send_message(io, &msg);
+    }
+    try expect_abort(&raw);
+}
+
 const MoreStuff = t.TestMoreStuff;
 
 /// A `TestMoreStuff` vat driven by hand: its bootstrap export, and the
@@ -2504,6 +2523,10 @@ test "untrusted peer: frame larger than a slot" {
 
 test "untrusted peer: call to an unknown import" {
     for (drivers) |driver| try test_untrusted_peer_call_to_an_unknown_import(driver);
+}
+
+test "untrusted peer: release of an unknown export" {
+    for (drivers) |driver| try test_untrusted_peer_release_of_an_unknown_export(driver);
 }
 
 test "Finish releases result caps" {

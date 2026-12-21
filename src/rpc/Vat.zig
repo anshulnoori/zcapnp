@@ -371,7 +371,14 @@ const ClientEntry = struct {
     /// Whether a call went out through this client while it was a promise,
     /// which makes its resolution wait for an embargo.
     received_call: bool = false,
-    embargo: ?struct { session: u16, index: u16 } = null,
+    /// Calls to it wait until the peer on `session` reflects the
+    /// `Disembargo` named by this node's index. A node resolves once, so it
+    /// waits for one embargo at most.
+    embargo: ?struct {
+        session: u16,
+        /// The promise kept so the disembargo can name its question.
+        promise: u32,
+    } = null,
     /// Calls held until the embargo lifts.
     queued: List = .{},
     /// For a pipeline: its neighbors among the pipelines on its promise,
@@ -383,7 +390,7 @@ const ClientEntry = struct {
         free,
         broken: Failure,
         local: Server,
-        import: struct { session: u16, import: u16 },
+        import: Import,
         /// A capability in a promise's results, once they come.
         pipeline: struct { promise: u32, ops: Ops },
         /// A resolved promise. Holds a reference to its resolution.
@@ -443,26 +450,24 @@ const Question = struct {
     }
 };
 
+/// A capability the peer hosts, which the node calls.
 const Import = struct {
-    export_id: u32 = 0,
-    client: u32 = none,
+    session: u16,
+    /// The peer's export id.
+    id: u32,
     /// Times the peer sent this capability, which a `Release` returns.
-    remote_refs: u32 = 0,
+    remote_refs: u32,
     /// Whether the peer sent it as a promise, which resolves later.
-    promise: bool = false,
+    promise: bool,
 };
 
+/// A node exported on one session. Its export id is the node's index.
 const Export = struct {
-    client: u32 = none,
+    /// References the peer holds; the export holds one on the node while
+    /// it has any.
     refs: u32 = 0,
     promise: bool = false,
     resolved: bool = false,
-};
-
-const Embargo = struct {
-    client: u32 = none,
-    /// The promise kept open so the disembargo can name its question.
-    promise: u32 = none,
 };
 
 const Session = struct {
@@ -473,15 +478,12 @@ const Session = struct {
     /// that must not overtake them.
     waiting: Ring,
     answers: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    imports: []Import,
-    import_free: std.ArrayList(u16),
-    import_ids: std.AutoHashMapUnmanaged(u32, u16) = .empty,
-    exports: []Export,
-    export_free: std.ArrayList(u16),
-    /// The export id of each exported client.
-    export_ids: std.AutoHashMapUnmanaged(u32, u16) = .empty,
-    embargoes: []Embargo,
-    embargo_free: std.ArrayList(u16),
+    /// The node of each capability the peer exported to this vat, by the
+    /// peer's export id.
+    imports: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Nodes exported to the peer, and nodes waiting for an embargo on it.
+    exports: u16 = 0,
+    embargoes: u16 = 0,
     /// What the driver writes, in order.
     outbox: Io.Queue(Entry),
     outbox_buffer: []Entry,
@@ -550,6 +552,9 @@ segments_buffer: [][]const u8,
 caps_buffer: []Client,
 bytes_buffer: []align(word_bytes) u8,
 clients: []ClientEntry,
+/// What each session's peer holds of each node, at
+/// `node * sessions_max + session`.
+exports: []Export,
 client_free: Io.Queue(u32),
 promises: []PromiseEntry,
 promise_free: Io.Queue(u32),
@@ -635,6 +640,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .caps_buffer = &.{},
         .bytes_buffer = &.{},
         .clients = &.{},
+        .exports = &.{},
         .client_free = undefined,
         .promises = &.{},
         .promise_free = undefined,
@@ -649,6 +655,8 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     try vat.init_slots(a);
     vat.clients = try a.alloc(ClientEntry, options.clients_max);
     @memset(vat.clients, .{});
+    vat.exports = try a.alloc(Export, @as(usize, options.clients_max) * options.sessions_max);
+    @memset(vat.exports, .{});
     vat.client_free = try free_list(u32, a, io, 0, options.clients_max);
     vat.promises = try a.alloc(PromiseEntry, options.promises_max);
     @memset(vat.promises, .{});
@@ -699,48 +707,25 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
     const o = vat.options;
     s.* = .{
         .waiting = .{ .items = try a.alloc(Entry, vat.queue_count() - 1) },
-        .imports = try a.alloc(Import, o.imports_max),
-        .import_free = try .initCapacity(a, o.imports_max),
-        .exports = try a.alloc(Export, o.exports_max),
-        .export_free = try .initCapacity(a, o.exports_max),
-        .embargoes = try a.alloc(Embargo, o.embargoes_max),
-        .embargo_free = try .initCapacity(a, o.embargoes_max),
         .outbox = undefined,
         .outbox_buffer = try a.alloc(Entry, vat.queue_count()),
     };
     try s.answers.ensureTotalCapacity(a, o.answers_max);
-    try s.import_ids.ensureTotalCapacity(a, o.imports_max);
-    try s.export_ids.ensureTotalCapacity(a, o.exports_max);
-    vat.reset_session(s);
+    try s.imports.ensureTotalCapacity(a, o.imports_max);
+    reset_session(s);
 }
 
 /// Empties a session's tables.
-fn reset_session(vat: *Vat, s: *Session) void {
-    const o = vat.options;
-    @memset(s.imports, .{});
-    @memset(s.exports, .{});
-    @memset(s.embargoes, .{});
-    fill_stack(u16, &s.import_free, o.imports_max);
-    fill_stack(u16, &s.export_free, o.exports_max);
-    fill_stack(u16, &s.embargo_free, o.embargoes_max);
+fn reset_session(s: *Session) void {
     s.answers.clearRetainingCapacity();
-    s.import_ids.clearRetainingCapacity();
-    s.export_ids.clearRetainingCapacity();
+    s.imports.clearRetainingCapacity();
+    s.exports = 0;
+    s.embargoes = 0;
     s.waiting = .{ .items = s.waiting.items };
     s.questions = 0;
     s.outbox = .init(s.outbox_buffer);
     s.abort = null;
     s.state = .free;
-}
-
-/// Fills `stack` so that it pops `0, 1, 2, ...`.
-fn fill_stack(comptime T: type, stack: *std.ArrayList(T), count: u32) void {
-    stack.clearRetainingCapacity();
-    var i = count;
-    while (i > 0) {
-        i -= 1;
-        stack.appendAssumeCapacity(@intCast(i));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,11 +1282,13 @@ fn client_unref_zero(vat: *Vat, index: u32) void {
     assert(e.refs.load(.acquire) == 0);
     assert(e.queued.is_empty());
     assert(e.embargo == null);
+    // Every export holds a reference.
+    for (0..vat.sessions.len) |s| assert(vat.export_of(@intCast(s), index).refs == 0);
     switch (e.kind) {
         .free => unreachable,
         .broken => {},
         .local => |server| if (server.vtable.release) |release| release(server.ptr),
-        .import => |imp| vat.import_drop(imp.session, imp.import),
+        .import => |imp| vat.import_drop(imp),
         .pipeline => |pl| {
             vat.pipeline_unlink(index);
             vat.promise_unref(pl.promise);
@@ -1699,8 +1686,7 @@ fn deliver(vat: *Vat, index: u32) void {
         .local => |server| return vat.dispatch(server, index),
         .import => |imp| {
             e.received_call = true;
-            const id = vat.sessions[imp.session].imports[imp.import].export_id;
-            return vat.send_call(imp.session, index, .{ .imported = id });
+            return vat.send_call(imp.session, index, .{ .imported = imp.id });
         },
         .pipeline => |pl| {
             const p = &vat.promises[pl.promise];
@@ -2295,7 +2281,6 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
 /// The peer will not import the caps of a `Return` it got: drops the export
 /// reference each of them added, as `rpc.c++` does for `releaseResultCaps`.
 fn release_result_exports(vat: *Vat, session: u16, index: u32) Violation!void {
-    const s = &vat.sessions[session];
     // The builder, not a reader: a reader made before the cap table was
     // written would not see its segment.
     const caps = blk: {
@@ -2310,34 +2295,44 @@ fn release_result_exports(vat: *Vat, session: u16, index: u32) Violation!void {
             .sender_promise => d.get_sender_promise(),
             else => continue,
         };
-        if (id >= s.exports.len or s.exports[id].refs == 0) {
+        if (vat.export_refs(session, id) == 0) {
             return vat.violate("finish released caps the peer had already released");
         }
-        vat.export_unref(session, @intCast(id), 1);
+        vat.export_unref(session, id, 1);
     }
 }
 
 fn handle_release(vat: *Vat, session: u16, release: wire.Release.Reader) Violation!void {
-    const s = &vat.sessions[session];
     const id = release.get_id();
     const count = release.get_reference_count();
-    if (id >= s.exports.len or s.exports[id].refs < count) {
+    // A zero count releases nothing, even of an id never exported.
+    if (count == 0) return;
+    if (vat.export_refs(session, id) < count) {
         return vat.violate("release of more references than were exported");
     }
-    vat.export_unref(session, @intCast(id), count);
+    vat.export_unref(session, id, count);
 }
 
-fn export_unref(vat: *Vat, session: u16, id: u16, count: u32) void {
-    const s = &vat.sessions[session];
-    const e = &s.exports[id];
-    assert(e.refs >= count);
-    e.refs -= count;
-    if (e.refs > 0) return;
-    const removed = s.export_ids.remove(e.client);
-    assert(removed);
-    vat.client_unref_index(e.client);
-    e.* = .{};
-    s.export_free.appendAssumeCapacity(id);
+/// What the peer on `session` holds of node `index`, its export id.
+fn export_of(vat: *Vat, session: u16, index: u32) *Export {
+    return &vat.exports[@as(usize, index) * vat.options.sessions_max + session];
+}
+
+/// References the peer holds to export `id`, which it chose: zero for an
+/// id this vat never gave it.
+fn export_refs(vat: *Vat, session: u16, id: u32) u32 {
+    if (id >= vat.clients.len) return 0;
+    return vat.export_of(session, id).refs;
+}
+
+fn export_unref(vat: *Vat, session: u16, id: u32, count: u32) void {
+    const x = vat.export_of(session, id);
+    assert(x.refs >= count);
+    x.refs -= count;
+    if (x.refs > 0) return;
+    x.* = .{};
+    vat.sessions[session].exports -= 1;
+    vat.client_unref_index(id);
 }
 
 fn handle_bootstrap(vat: *Vat, session: u16, b: wire.Bootstrap.Reader) (Error || Violation)!void {
@@ -2430,9 +2425,8 @@ fn read_target(vat: *Vat, session: u16, t: wire.MessageTarget.Reader) (Error || 
 }
 
 fn export_client(vat: *Vat, session: u16, id: u32) Violation!Client {
-    const s = &vat.sessions[session];
-    if (id >= s.exports.len or s.exports[id].refs == 0) return vat.violate("unknown export id");
-    return vat.client_dup_index(s.exports[id].client);
+    if (vat.export_refs(session, id) == 0) return vat.violate("unknown export id");
+    return vat.client_dup_index(id);
 }
 
 fn answer_client(
@@ -2476,40 +2470,36 @@ fn answer_client(
 fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Violation)!Client {
     const s = &vat.sessions[session];
     assert(s.state == .open);
-    if (s.import_ids.get(id)) |i| {
-        const imp = &s.imports[i];
+    if (s.imports.get(id)) |c| {
+        const imp = &vat.clients[c].kind.import;
         imp.remote_refs = std.math.add(u32, imp.remote_refs, 1) catch
             return vat.violate("import reference count overflow");
         // Its client may have lost its last reference, but the actor has not
         // freed it, so it serves again.
-        return vat.client_revive(imp.client);
+        return vat.client_revive(c);
     }
-    const i = s.import_free.pop() orelse {
+    const c = (if (s.imports.count() < vat.options.imports_max) vat.client_new(.{ .import = .{
+        .session = session,
+        .id = id,
+        .remote_refs = 1,
+        .promise = promise,
+    } }) else null) orelse {
         vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
         return .{};
     };
-    const c = vat.client_new(.{ .import = .{ .session = session, .import = i } }) orelse {
-        s.import_free.appendAssumeCapacity(i);
-        vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
-        return .{};
-    };
-    s.imports[i] = .{ .export_id = id, .client = c, .remote_refs = 1, .promise = promise };
-    s.import_ids.putAssumeCapacity(id, i);
+    s.imports.putAssumeCapacity(id, c);
     return vat.client_handle(c);
 }
 
-/// The import's client is gone: returns its references to the peer.
-fn import_drop(vat: *Vat, session: u16, i: u16) void {
-    const s = &vat.sessions[session];
-    const imp = s.imports[i];
+/// The import's node is gone or resolved: returns its references to the
+/// peer.
+fn import_drop(vat: *Vat, imp: Import) void {
+    assert(imp.remote_refs > 0);
     // A teardown drops answers before it breaks imports, which can free an
-    // import's client: the entry goes then too, and `queue_record` sends
-    // nothing on the closed session.
-    assert(imp.client != none and imp.remote_refs > 0);
-    vat.queue_record(session, .{ .release = .{ .id = imp.export_id, .count = imp.remote_refs } });
-    _ = s.import_ids.remove(imp.export_id);
-    s.imports[i] = .{};
-    s.import_free.appendAssumeCapacity(i);
+    // import's node: `queue_record` sends nothing on the closed session.
+    vat.queue_record(imp.session, .{ .release = .{ .id = imp.id, .count = imp.remote_refs } });
+    const removed = vat.sessions[imp.session].imports.remove(imp.id);
+    assert(removed);
 }
 
 /// Writes the slot's cap table into `payload`. Unless `keep`, the slot's
@@ -2531,7 +2521,7 @@ fn write_cap_table(
             return err;
         };
         d.write(list.get(@intCast(i))) catch |err| {
-            if (d.export_id()) |id| vat.export_unref(session, @intCast(id), 1);
+            if (d.export_id()) |id| vat.export_unref(session, id, 1);
             vat.unexport_descriptors(session, list, @intCast(i));
             return err;
         };
@@ -2550,7 +2540,7 @@ fn unexport_descriptors(vat: *Vat, session: u16, list: anytype, count: u32) void
             .sender_promise => d.get_sender_promise(),
             else => continue,
         };
-        vat.export_unref(session, @intCast(id), 1);
+        vat.export_unref(session, id, 1);
     }
 }
 
@@ -2608,9 +2598,8 @@ fn descriptor(vat: *Vat, session: u16, c: Client) Error!Descriptor {
     if (e.embargo != null) return vat.export_descriptor(session, at, true);
     switch (e.kind) {
         .import => |imp| {
-            const entry = vat.sessions[imp.session].imports[imp.import];
-            if (imp.session != session) return vat.export_descriptor(session, at, entry.promise);
-            return .{ .receiver_hosted = entry.export_id };
+            if (imp.session != session) return vat.export_descriptor(session, at, imp.promise);
+            return .{ .receiver_hosted = imp.id };
         },
         .pipeline => |pl| {
             switch (vat.promises[pl.promise].route) {
@@ -2637,20 +2626,20 @@ fn export_descriptor(vat: *Vat, session: u16, index: u32, promise: bool) Error!D
     return if (promise) .{ .sender_promise = id } else .{ .sender_hosted = id };
 }
 
-/// Exports a client to the peer, once per client: later exports add a
+/// Exports node `index` to the peer under its index: later exports add a
 /// reference to the same id, as the peer expects.
-fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u16 {
+fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
     const s = &vat.sessions[session];
     if (s.state != .open) return error.Disconnected;
-    if (s.export_ids.get(index)) |id| {
-        s.exports[id].refs += 1;
-        return id;
+    const x = vat.export_of(session, index);
+    if (x.refs == 0) {
+        if (s.exports == vat.options.exports_max) return error.Overloaded;
+        s.exports += 1;
+        _ = vat.client_dup_index(index);
+        x.* = .{ .promise = promise };
     }
-    const id = s.export_free.pop() orelse return error.Overloaded;
-    _ = vat.client_dup_index(index);
-    s.exports[id] = .{ .client = index, .refs = 1, .promise = promise };
-    s.export_ids.putAssumeCapacity(index, id);
-    return id;
+    x.refs += 1;
+    return index;
 }
 
 // ---------------------------------------------------------------------------
@@ -2730,31 +2719,30 @@ fn reaches_session(vat: *Vat, index: u32, session: u16) bool {
 fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: WireTarget) bool {
     const s = &vat.sessions[session];
     if (s.state != .open) return false;
-    const id = s.embargo_free.pop() orelse {
+    if (s.embargoes == vat.options.embargoes_max) {
         vat.abort_later(session, .init(.overloaded, "too many embargoes"));
         return false;
-    };
+    }
+    s.embargoes += 1;
     _ = vat.client_dup_index(client);
-    s.embargoes[id] = .{ .client = client, .promise = promise };
-    vat.clients[client].embargo = .{ .session = session, .index = id };
+    assert(vat.clients[client].embargo == null);
+    vat.clients[client].embargo = .{ .session = session, .promise = promise };
     vat.queue_record_ordered(session, .{ .disembargo = .{
         .target = target,
-        .context = .{ .sender_loopback = id },
+        .context = .{ .sender_loopback = client },
     } });
     return true;
 }
 
-fn lift_embargo(vat: *Vat, session: u16, id: u16) void {
-    const s = &vat.sessions[session];
-    const emb = s.embargoes[id];
-    s.embargoes[id] = .{};
-    s.embargo_free.appendAssumeCapacity(id);
-    const e = &vat.clients[emb.client];
+fn lift_embargo(vat: *Vat, client: u32) void {
+    const e = &vat.clients[client];
+    const emb = e.embargo.?;
     e.embargo = null;
+    vat.sessions[emb.session].embargoes -= 1;
     vat.redeliver(&e.queued);
-    vat.export_resolved(emb.client);
+    vat.export_resolved(client);
     if (emb.promise != none) vat.promise_unref(emb.promise);
-    vat.client_unref_index(emb.client);
+    vat.client_unref_index(client);
 }
 
 fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error || Violation)!void {
@@ -2771,12 +2759,12 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
             } });
         },
         .receiver_loopback => {
-            const s = &vat.sessions[session];
             const id = ctx.get_receiver_loopback();
-            if (id >= s.embargoes.len or s.embargoes[id].client == none) {
+            const emb = if (id < vat.clients.len) vat.clients[id].embargo else null;
+            if (emb == null or emb.?.session != session) {
                 return vat.violate("disembargo for an unknown embargo");
             }
-            vat.lift_embargo(session, @intCast(id));
+            vat.lift_embargo(id);
         },
         else => return vat.violate("unsupported disembargo"),
     }
@@ -2788,7 +2776,7 @@ fn loopback_target(vat: *Vat, session: u16, index: u32) ?WireTarget {
     const at = vat.walk(index);
     switch (vat.clients[at].kind) {
         .import => |imp| if (imp.session == session) {
-            return .{ .imported = vat.sessions[session].imports[imp.import].export_id };
+            return .{ .imported = imp.id };
         },
         .pipeline => |pl| switch (vat.promises[pl.promise].route) {
             .question => |q| if (q.session == session) {
@@ -2813,9 +2801,8 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
         _ => return vat.violate("unknown resolution"),
     }
     // A promise this vat already released resolves to nothing it needs.
-    const i = s.import_ids.get(id) orelse return vat.client_unref(resolution);
-    const imp = s.imports[i];
-    const index = imp.client;
+    const index = s.imports.get(id) orelse return vat.client_unref(resolution);
+    const imp = vat.clients[index].kind.import;
     // Held while it changes, even if a task just released it.
     const held = vat.client_revive(index);
     defer vat.client_unref(held);
@@ -2842,7 +2829,7 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
         }
     }
     // The entry no longer refers to the import, so return it to the peer.
-    vat.import_drop(session, i);
+    vat.import_drop(imp);
     if (e.embargo == null) vat.export_resolved(index);
 }
 
@@ -2850,17 +2837,16 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
 fn export_resolved(vat: *Vat, index: u32) void {
     for (vat.sessions, 0..) |*s, si| {
         if (s.state != .open) continue;
-        const id = s.export_ids.get(index) orelse continue;
-        const x = &s.exports[id];
-        if (x.promise and !x.resolved) vat.send_resolve(@intCast(si), id);
+        const x = vat.export_of(@intCast(si), index);
+        if (x.refs > 0 and x.promise and !x.resolved) vat.send_resolve(@intCast(si), index);
     }
 }
 
-fn send_resolve(vat: *Vat, session: u16, id: u16) void {
-    const x = &vat.sessions[session].exports[id];
+fn send_resolve(vat: *Vat, session: u16, id: u32) void {
+    const x = vat.export_of(session, id);
     assert(x.promise and !x.resolved);
     x.resolved = true;
-    const index = vat.walk(x.client);
+    const index = vat.walk(id);
     const to: @FieldType(@FieldType(Record, "resolve"), "to") = switch (vat.clients[index].kind) {
         .broken => |f| .{ .failure = f },
         else => if (vat.descriptor(session, vat.client_handle(index))) |d|
@@ -2938,28 +2924,25 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
 
 fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
-    for (s.imports) |*imp| {
-        if (imp.client == none) continue;
-        vat.clients[imp.client].kind = .{ .broken = failure };
-        imp.* = .{};
+    var imports = s.imports.valueIterator();
+    while (imports.next()) |c| vat.clients[c.*].kind = .{ .broken = failure };
+    s.imports.clearRetainingCapacity();
+    // Lifting an embargo or dropping an export can free other nodes, but
+    // never adds one to this session.
+    for (vat.clients, 0..) |*e, i| {
+        if (e.embargo) |emb| if (emb.session == session) vat.lift_embargo(@intCast(i));
     }
-    s.import_ids.clearRetainingCapacity();
-    for (s.embargoes, 0..) |emb, id| {
-        if (emb.client != none) vat.lift_embargo(session, @intCast(id));
+    for (0..vat.clients.len) |i| {
+        const x = vat.export_of(session, @intCast(i));
+        if (x.refs > 0) vat.export_unref(session, @intCast(i), x.refs);
     }
-    for (s.exports) |*x| {
-        if (x.refs == 0) continue;
-        const client = x.client;
-        x.* = .{};
-        vat.client_unref_index(client);
-    }
-    s.export_ids.clearRetainingCapacity();
+    assert(s.exports == 0 and s.embargoes == 0);
 }
 
 fn free_session(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state == .open) vat.teardown(session, .init(.disconnected, "connection closed"));
     assert(s.state == .closed);
-    vat.reset_session(s);
+    reset_session(s);
     vat.session_free.putOneUncancelable(vat.io, session) catch unreachable;
 }
