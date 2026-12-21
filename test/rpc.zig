@@ -3458,8 +3458,8 @@ const Fuzzer = struct {
                 f.asked.add(f.next_question);
                 f.next_question += 1;
             },
-            56 => try f.flood(),
-            57...59 => f.deaf = 1 + random.uintLessThan(u32, 16),
+            56...57 => try f.flood(),
+            58...59 => f.deaf = 1 + random.uintLessThan(u32, 16),
             62 => if (random.boolean()) try f.answer_random() else try f.call_random(),
             63 => try f.cross(),
             else => unreachable,
@@ -3538,10 +3538,10 @@ const Fuzzer = struct {
         f.asked.add(q);
     }
 
-    /// Finishes questions until `count` new ones leave the vat room, so
-    /// that calls over `calls_max` mostly come from `flood`: with every
-    /// answer waiting on this peer, the vat would hold back all it sends,
-    /// and the run would end there.
+    /// Finishes questions until `count` new ones leave the vat room for
+    /// them in flight, so that calls over `calls_max` mostly come from
+    /// `flood`: with every call in flight waiting on this peer, the vat
+    /// would hold back all it sends, and the run would end there.
     fn make_room(f: *Fuzzer, count: u32) !void {
         // The vat holds the first bootstrap's answer, and the probe of the
         // next `sync` needs one.
@@ -3705,51 +3705,76 @@ const Fuzzer = struct {
     }
 
     /// A peer that sends calls without reading, up to many times
-    /// `calls_max`: bootstraps, finished at once unless the vat has room
-    /// for them, calls whose answers end at their `Return`, and `echo`s
-    /// finished at once, which end when the method returns. The vat holds
-    /// back the calls over the limit until answers end. One flood in eight
-    /// leaves every bootstrap unfinished, and then all the vat holds may
-    /// wait on this peer: only its going ends that.
+    /// `calls_max`, in one of three ways. Half the floods finish each
+    /// bootstrap and `echo` at once, mixed with calls whose answers end at
+    /// their `Return`. Three in eight leave them open, read the `Return`s,
+    /// then finish them, as a client that pipelines does: the vat answers
+    /// them all, keeping the returned answers until their `Finish`, and
+    /// answers `overloaded` past those. One in eight sends `call_foo`s,
+    /// whose answers wait on callbacks to this peer: past `calls_max` the
+    /// vat holds back the rest and the callbacks' `Return`s with them, and
+    /// only this peer going ends that.
     fn flood(f: *Fuzzer) !void {
         const random = f.random;
         const raw = &f.r.raw;
-        const stall = random.uintLessThan(u8, 8) == 0;
-        // One burst: the vat starts the calls in a row, before the methods
-        // they start return, so they fill its table.
-        cork(raw.stream, true);
-        defer cork(raw.stream, false);
-        for (0..random.uintAtMost(u32, 16 * @as(u32, f.options.calls_max))) |_| {
-            if (f.over_budget()) break;
-            const q = f.next_question;
-            f.next_question += 1;
-            switch (random.uintLessThan(u2, 3)) {
-                0 => {
-                    try raw.send_bootstrap(f.io, q);
-                    if (stall or f.asked.len + 3 <= f.options.calls_max) {
-                        f.asked.add(q);
-                    } else {
-                        try raw.send_finish(f.io, q, true);
-                    }
-                },
-                1 => try f.r.call(f.io, .{
-                    .question = q,
-                    .target = 0,
-                    .interface_id = t.TestCallOrder.type_id,
-                    .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
-                }),
-                else => {
+        const mode = random.uintLessThan(u8, 8);
+        const honest = mode >= 4 and mode < 7;
+        const stall = mode == 7;
+        var open: [16 * 8]u32 = undefined;
+        var open_count: u32 = 0;
+        {
+            // One burst: the vat starts the calls in a row, before the
+            // methods they start return, so they fill its table.
+            cork(raw.stream, true);
+            defer cork(raw.stream, false);
+            const count = random.uintAtMost(u32, 16 * @as(u32, f.options.calls_max));
+            assert(count <= open.len);
+            for (0..count) |_| {
+                if (f.over_budget()) break;
+                const q = f.next_question;
+                f.next_question += 1;
+                if (stall) {
                     try f.r.call(f.io, .{
+                        .question = q,
+                        .target = 0,
+                        .interface_id = MoreStuff.type_id,
+                        .method_id = MoreStuff.Methods.call_foo.id,
+                        .caps = &.{.{ .sender_hosted = random.uintLessThan(u32, id_max) }},
+                    });
+                    continue;
+                }
+                switch (random.uintLessThan(u2, 3)) {
+                    0 => try raw.send_bootstrap(f.io, q),
+                    1 => {
+                        try f.r.call(f.io, .{
+                            .question = q,
+                            .target = 0,
+                            .interface_id = t.TestCallOrder.type_id,
+                            .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
+                        });
+                        continue;
+                    },
+                    else => try f.r.call(f.io, .{
                         .question = q,
                         .target = 0,
                         .interface_id = MoreStuff.type_id,
                         .method_id = MoreStuff.Methods.echo.id,
                         .caps = &.{.{ .sender_hosted = random.uintLessThan(u32, id_max) }},
-                    });
+                    }),
+                }
+                if (honest) {
+                    open[open_count] = q;
+                    open_count += 1;
+                } else {
                     try raw.send_finish(f.io, q, random.boolean());
-                },
+                }
             }
         }
+        if (open_count == 0) return;
+        try f.sync();
+        if (f.closed) return;
+        // A `Finish` for a call answered `overloaded` is ignored.
+        for (open[0..open_count]) |q| try raw.send_finish(f.io, q, random.boolean());
     }
 
     /// A round trip: reads every message up to the answer to a probe,
@@ -4337,8 +4362,8 @@ fn test_peer_that_stops_reading_is_aborted(driver: Driver) !void {
     defer raw.deinit(io);
     // Each `Return` is several times the `Bootstrap` it answers, so the
     // replies fill both socket buffers long before the requests do. Each
-    // question is finished at once, so the peer never has `calls_max` in
-    // flight, which would stop the vat reading instead.
+    // question is finished at once, so the vat keeps no answers, and its
+    // replies are `Return`s, not `overloaded`.
     var sent: u32 = 0;
     while (sent < 200_000) : (sent += 1) {
         raw.send_bootstrap(io, sent) catch break;
@@ -4409,6 +4434,89 @@ fn test_calls_over_the_limit_wait(driver: Driver) !void {
         try testing.expectEqual(question, ret.get_answer_id());
         try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
     }
+}
+
+/// Review K1: a peer that pipelines more than `calls_max` calls returning
+/// capabilities before it reads a `Return` gets them all answered. The vat
+/// counted an answer until its `Finish`, which the peer sends after the
+/// call the vat held back, so the connection stalled for good; the
+/// bootstrap's answer counted too. An answer now counts until its
+/// `Return`, as in C++.
+fn test_calls_returning_caps_past_the_limit(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    const count = Pair.options.calls_max + 1;
+    for (1..count + 1) |question| {
+        try r.call(io, .{
+            .question = @intCast(question),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+    }
+    for (1..count + 1) |question| {
+        var reply = try r.raw.next_return(@intCast(question));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+        try testing.expectEqual(1, (try (try ret.get_results()).get_cap_table()).len());
+    }
+    for (1..count + 1) |question| try r.raw.send_finish(io, @intCast(question), true);
+    try r.raw.send_bootstrap(io, 100);
+    var probe = try r.raw.next_return(100);
+    probe.deinit();
+    try expect_freed_on_disconnect(io, &r);
+}
+
+/// The vat keeps `calls_max` returned answers for their `Finish` beyond the
+/// calls in flight. A call past them gets `overloaded`, and the connection
+/// stays up: holding the call back would wait for those `Finish`es, which
+/// come after it.
+fn test_answers_past_the_table_are_overloaded(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    // The bootstrap's answer, question 0, is one of them.
+    const kept = rpc.Vat.answers_max(Pair.options);
+    for (1..kept + 1) |question| {
+        try r.call(io, .{
+            .question = @intCast(question),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+    }
+    for (1..kept + 1) |question| {
+        var reply = try r.raw.next_return(@intCast(question));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        if (question < kept) {
+            try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+        } else {
+            try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+            const e = try ret.get_exception();
+            try testing.expectEqual(rpc.wire.Exception.Type.overloaded, e.get_type());
+        }
+    }
+    // A `Finish` makes room again.
+    try r.raw.send_finish(io, 1, true);
+    try r.call(io, .{
+        .question = kept + 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var again = try r.raw.next_return(kept + 1);
+    defer again.deinit();
+    const ret = try (try again.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+    try expect_freed_on_disconnect(io, &r);
 }
 
 /// The one shape that stalls a held-back peer, as with C++'s flow limit:
@@ -5332,6 +5440,14 @@ test "peer that stops reading is aborted" {
 
 test "calls over the limit wait" {
     for (drivers) |driver| try test_calls_over_the_limit_wait(driver);
+}
+
+test "calls returning caps past the limit" {
+    for (drivers) |driver| try test_calls_returning_caps_past_the_limit(driver);
+}
+
+test "answers past the table are overloaded" {
+    for (drivers) |driver| try test_answers_past_the_table_are_overloaded(driver);
 }
 
 test "callback stall ends with the peer" {
