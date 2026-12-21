@@ -893,7 +893,7 @@ const Raw = struct {
     fn send_call(raw: *Raw, io: Io, minter: *Minter, call: CallSpec) !void {
         var msg: capnp.MessageBuilder = .init(testing.allocator);
         defer msg.deinit();
-        var buffer: [8]rpc.Client = undefined;
+        var buffer: [64]rpc.Client = undefined;
         var table: capnp.CapTable = .{ .clients = &buffer };
         msg.cap_table = &table;
         defer for (table.items()) |c| c.release(io);
@@ -923,6 +923,7 @@ const Raw = struct {
             switch (cap) {
                 .sender_hosted => |id| d.set_sender_hosted(id),
                 .sender_promise => |id| d.set_sender_promise(id),
+                .receiver_answer => |q| (try d.init_receiver_answer()).set_question_id(q),
             }
         }
         try raw.send_message(io, &msg);
@@ -1019,7 +1020,12 @@ const CallSpec = struct {
     target: u32,
     interface_id: u64,
     method_id: u16,
-    caps: []const union(enum) { sender_hosted: u32, sender_promise: u32 } = &.{},
+    caps: []const union(enum) {
+        sender_hosted: u32,
+        sender_promise: u32,
+        /// The results of one of the vat's answers, with no transform.
+        receiver_answer: u32,
+    } = &.{},
     yourself: bool = false,
     /// Targets this question's results instead of `target`: their pointer
     /// field `promised_field`, or the whole content when that is null.
@@ -1292,6 +1298,47 @@ fn test_release_races_a_revive(driver: Driver) !void {
         try testing.expectEqual(2, release.get_reference_count());
         break;
     }
+}
+
+/// P11: every `receiverAnswer` a peer sends makes a node, and nodes came
+/// from one pool for the whole vat, so one peer's deferred call could hold
+/// most of it and starve other connections and local tasks. A session's
+/// messages now make at most its share; past it, the message fails.
+fn test_peer_cannot_take_the_node_pool(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    const vat = &r.raw.node.vat;
+    const before = try r.raw.sync(io, 0);
+    // More pipelines on the open bootstrap answer than the session's share
+    // of nodes, all in one call that would hold them while deferred.
+    const share = Pair.options.caps_max + 2 * @as(u32, Pair.options.calls_max);
+    var caps: [64]@typeInfo(@FieldType(CallSpec, "caps")).pointer.child = undefined;
+    comptime assert(caps.len <= Pair.options.caps_per_message_max);
+    @memset(&caps, .{ .receiver_answer = 0 });
+    try testing.expect(caps.len > share);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.never_return.id,
+        .caps = &caps,
+    });
+    // The call fails rather than defer holding the nodes.
+    const after = try r.raw.sync(io, 0);
+    try testing.expect(after.clients <= before.clients + share);
+    try testing.expectEqual(null, r.impl.never);
+    var reply = try r.raw.next_return(1);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+    // Local tasks and other connections still get nodes.
+    const local = try vat.local_client(io, rpc.Server.of(TestInterface, &r.minter.impl));
+    local.release(io);
+    const b = try r.second(io);
+    defer r.second_end(io, b);
+    _ = try b.bootstrap_export(io);
 }
 
 /// Review blocker 1: a `Resolve` must not resolve a promise to itself, nor
@@ -2578,6 +2625,10 @@ test "untrusted peer: release of an unknown export" {
 
 test "release races a revive" {
     for (drivers) |driver| try test_release_races_a_revive(driver);
+}
+
+test "peer cannot take the node pool" {
+    for (drivers) |driver| try test_peer_cannot_take_the_node_pool(driver);
 }
 
 test "Finish releases result caps" {

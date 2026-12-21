@@ -66,6 +66,7 @@ pub const record_bytes_max = 512;
 const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
+const no_owner: u16 = std.math.maxInt(u16);
 const refs_queued: u32 = 1 << 31;
 const refs_count_mask: u32 = refs_queued - 1;
 const refs_free: u32 = std.math.maxInt(u32);
@@ -363,6 +364,9 @@ const ClientEntry = struct {
     /// of them can.
     refs: std.atomic.Value(u32) = .init(refs_free),
     kind: Kind = .free,
+    /// The session whose message made it, which it counts against: see
+    /// `nodes_per_session`.
+    owner: u16 = no_owner,
     /// Whether a call went out through this client while it was a promise,
     /// which makes its resolution wait for an embargo.
     received_call: bool = false,
@@ -476,9 +480,13 @@ const Session = struct {
     /// The node of each capability the peer exported to this vat, by the
     /// peer's export id.
     imports: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    /// Nodes exported to the peer, and nodes waiting for an embargo on it.
-    exports: u16 = 0,
+    /// What the peer holds of each node exported to it, by node index,
+    /// which is the export id.
+    exports: std.AutoHashMapUnmanaged(u32, Export) = .empty,
+    /// Nodes waiting for an embargo on the peer.
     embargoes: u16 = 0,
+    /// Nodes its messages made: see `nodes_per_session`.
+    nodes: u32 = 0,
     /// What the driver writes, in order.
     outbox: Io.Queue(Entry),
     outbox_buffer: []Entry,
@@ -546,9 +554,6 @@ segments_buffer: [][]const u8,
 caps_buffer: []Client,
 bytes_buffer: []align(word_bytes) u8,
 clients: []ClientEntry,
-/// What each session's peer holds of each node, at
-/// `node * sessions_max + session`.
-exports: []Export,
 client_free: Io.Queue(u32),
 promises: []PromiseEntry,
 promise_free: Io.Queue(u32),
@@ -593,19 +598,32 @@ arena: std.heap.ArenaAllocator,
 /// call or params, and the results) and two spares, plus one per call for
 /// local calls.
 pub fn slots_count(o: Options) u32 {
-    return @as(u32, o.sessions_max) * (4 * @as(u32, o.calls_max) + 2) + o.calls_max;
+    const n: u64 = o.sessions_max;
+    return index_count(n * (4 * @as(u64, o.calls_max) + 2) + o.calls_max);
 }
 
-/// Nodes of the whole vat: for each session and once more for local use,
-/// one per capability and two per call, for pipelines.
+/// Nodes a session's messages may make: imports, and pipelines and broken
+/// capabilities the peer names. More fail the message that needs them.
+fn nodes_per_session(o: Options) u32 {
+    return @as(u32, o.caps_max) + 2 * @as(u32, o.calls_max);
+}
+
+/// Nodes of the whole vat: each session's share, and one more for local
+/// use.
 fn clients_count(o: Options) u32 {
-    return (@as(u32, o.sessions_max) + 1) * (@as(u32, o.caps_max) + 2 * @as(u32, o.calls_max));
+    return index_count((@as(u64, o.sessions_max) + 1) * nodes_per_session(o));
 }
 
 /// Promises of the whole vat: one per call each way on each session, and
 /// as many again for local calls.
 fn promises_count(o: Options) u32 {
-    return (@as(u32, o.sessions_max) + 1) * 2 * @as(u32, o.calls_max);
+    return index_count((@as(u64, o.sessions_max) + 1) * 2 * @as(u64, o.calls_max));
+}
+
+/// A count of entries named by `u32` indexes, which keep `none` free.
+fn index_count(count: u64) u32 {
+    assert(count < none);
+    return @intCast(count);
 }
 
 /// Records a session may have unwritten, beyond its slots: one finish or
@@ -621,7 +639,7 @@ fn records_per_session(o: Options) u32 {
 /// `records_per_session`, every slot is in at most one of them once, and
 /// an abort needs no room.
 fn queue_count(vat: *const Vat) u32 {
-    return 2 * @as(u32, @intCast(vat.slots.len)) + records_per_session(vat.options) + 1;
+    return index_count(2 * @as(u64, vat.slots.len) + records_per_session(vat.options) + 1);
 }
 
 /// Bytes of segment table room before a built message's first segment.
@@ -645,7 +663,6 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .caps_buffer = &.{},
         .bytes_buffer = &.{},
         .clients = &.{},
-        .exports = &.{},
         .client_free = undefined,
         .promises = &.{},
         .promise_free = undefined,
@@ -662,8 +679,6 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     const promises_max = promises_count(options);
     vat.clients = try a.alloc(ClientEntry, clients_max);
     @memset(vat.clients, .{});
-    vat.exports = try a.alloc(Export, @as(usize, clients_max) * options.sessions_max);
-    @memset(vat.exports, .{});
     vat.client_free = try free_list(u32, a, io, 0, clients_max);
     vat.promises = try a.alloc(PromiseEntry, promises_max);
     @memset(vat.promises, .{});
@@ -718,6 +733,7 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
     };
     try s.answers.ensureTotalCapacity(a, o.calls_max);
     try s.imports.ensureTotalCapacity(a, o.caps_max);
+    try s.exports.ensureTotalCapacity(a, o.caps_max);
     reset_session(s);
 }
 
@@ -725,8 +741,9 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
 fn reset_session(s: *Session) void {
     s.answers.clearRetainingCapacity();
     s.imports.clearRetainingCapacity();
-    s.exports = 0;
+    s.exports.clearRetainingCapacity();
     s.embargoes = 0;
+    s.nodes = 0;
     s.waiting = .{ .items = s.waiting.items };
     s.questions = 0;
     s.outbox = .init(s.outbox_buffer);
@@ -1232,13 +1249,29 @@ fn client_dup_index(vat: *Vat, index: u32) Client {
     return vat.client_handle(index);
 }
 
-/// A new client with one reference, if an entry is free now. Actor only.
-fn client_new(vat: *Vat, kind: ClientEntry.Kind) ?u32 {
+/// A free node, if there is one now. Any task: none waits for one.
+fn client_take(vat: *Vat) ?u32 {
     var buffer: [1]u32 = undefined;
     const n = vat.client_free.getUncancelable(vat.io, &buffer, 0) catch return null;
-    if (n == 0) return null;
-    vat.client_init(buffer[0], kind);
-    return buffer[0];
+    return if (n == 1) buffer[0] else null;
+}
+
+/// A new client with one reference, if an entry is free now. Actor only.
+fn client_new(vat: *Vat, kind: ClientEntry.Kind) ?u32 {
+    const index = vat.client_take() orelse return null;
+    vat.client_init(index, kind);
+    return index;
+}
+
+/// A new client that a message from `session` needs, if the session has
+/// not used its share. Actor only.
+fn client_new_for(vat: *Vat, session: u16, kind: ClientEntry.Kind) ?u32 {
+    const s = &vat.sessions[session];
+    if (s.nodes == nodes_per_session(vat.options)) return null;
+    const index = vat.client_new(kind) orelse return null;
+    vat.clients[index].owner = session;
+    s.nodes += 1;
+    return index;
 }
 
 fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
@@ -1246,6 +1279,7 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     assert(e.kind == .free);
     assert(e.refs.load(.monotonic) == refs_free);
     e.kind = kind;
+    e.owner = no_owner;
     e.refs.store(1, .monotonic);
     e.received_call = false;
     e.embargo = null;
@@ -1303,7 +1337,8 @@ fn client_unref_zero(vat: *Vat, index: u32) void {
     assert(e.queued.is_empty());
     assert(e.embargo == null);
     // Every export holds a reference.
-    for (0..vat.sessions.len) |s| assert(vat.export_of(@intCast(s), index).refs == 0);
+    for (0..vat.sessions.len) |s| assert(vat.export_refs(@intCast(s), index) == 0);
+    if (e.owner != no_owner) vat.sessions[e.owner].nodes -= 1;
     switch (e.kind) {
         .free => unreachable,
         .broken => {},
@@ -1329,7 +1364,8 @@ fn link_posted(vat: *Vat, c: Client) void {
 
 /// A client for a server in this vat. Any task.
 pub fn local_client(vat: *Vat, io: Io, server: Server) Error!Client {
-    const index = vat.client_free.getOne(io) catch |err| return map_queue_error(err);
+    _ = io;
+    const index = vat.client_take() orelse return error.Overloaded;
     vat.client_init(index, .{ .local = server });
     return vat.client_handle(index);
 }
@@ -1337,9 +1373,9 @@ pub fn local_client(vat: *Vat, io: Io, server: Server) Error!Client {
 /// A client for the bootstrap capability of the peer on `session`. Any task.
 pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
     const p = try vat.promise_new_user(io);
-    const index = vat.client_free.getOne(io) catch |err| {
+    const index = vat.client_take() orelse {
         vat.post_uncancelable(io, .{ .drop_promise = vat.promise_handle(p) });
-        return map_queue_error(err);
+        return error.Overloaded;
     };
     vat.client_init(index, .{ .pipeline = .{ .promise = p, .ops = .{} } });
     vat.post_uncancelable(io, .{ .bootstrap = .{
@@ -1353,7 +1389,7 @@ pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
 /// A client for the capability at `ops` in a promise's results. Any task.
 pub fn pipeline_client(vat: *Vat, io: Io, promise: Handle, ops: Ops) Error!Client {
     vat.check_promise(promise);
-    const index = vat.client_free.getOne(io) catch |err| return map_queue_error(err);
+    const index = vat.client_take() orelse return error.Overloaded;
     vat.promise_ref(promise.index);
     vat.client_init(index, .{ .pipeline = .{ .promise = promise.index, .ops = ops } });
     // Every use of the client is posted after this, so the actor links it
@@ -2334,25 +2370,21 @@ fn handle_release(vat: *Vat, session: u16, release: wire.Release.Reader) Violati
     vat.export_unref(session, id, count);
 }
 
-/// What the peer on `session` holds of node `index`, its export id.
-fn export_of(vat: *Vat, session: u16, index: u32) *Export {
-    return &vat.exports[@as(usize, index) * vat.options.sessions_max + session];
-}
-
 /// References the peer holds to export `id`, which it chose: zero for an
 /// id this vat never gave it.
 fn export_refs(vat: *Vat, session: u16, id: u32) u32 {
-    if (id >= vat.clients.len) return 0;
-    return vat.export_of(session, id).refs;
+    const x = vat.sessions[session].exports.get(id) orelse return 0;
+    return x.refs;
 }
 
 fn export_unref(vat: *Vat, session: u16, id: u32, count: u32) void {
-    const x = vat.export_of(session, id);
+    const exports = &vat.sessions[session].exports;
+    const x = exports.getPtr(id).?;
     assert(x.refs >= count);
     x.refs -= count;
     if (x.refs > 0) return;
-    x.* = .{};
-    vat.sessions[session].exports -= 1;
+    const removed = exports.remove(id);
+    assert(removed);
     vat.client_unref_index(id);
 }
 
@@ -2459,7 +2491,7 @@ fn answer_client(
     // As in `rpc.c++`: the answer may have ended with a `Return` marked
     // `noFinishNeeded`, which had no caps to pipeline on.
     const p = s.answers.get(pa.get_question_id()) orelse {
-        const c = vat.client_new(.{ .broken = .init(
+        const c = vat.client_new_for(session, .{ .broken = .init(
             .failed,
             "pipeline on a call that returned no capabilities or was finished",
         ) }) orelse return error.Overloaded;
@@ -2479,7 +2511,7 @@ fn answer_client(
         }
     }
     vat.promise_ref(p);
-    const c = vat.client_new(.{ .pipeline = .{ .promise = p, .ops = ops } }) orelse {
+    const c = vat.client_new_for(session, .{ .pipeline = .{ .promise = p, .ops = ops } }) orelse {
         vat.promise_unref(p);
         return error.Overloaded;
     };
@@ -2499,7 +2531,7 @@ fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Viol
         // freed it, so it serves again.
         return vat.client_revive(c);
     }
-    const c = (if (s.imports.count() < vat.options.caps_max) vat.client_new(.{ .import = .{
+    const c = (if (s.imports.count() < vat.options.caps_max) vat.client_new_for(session, .{ .import = .{
         .session = session,
         .id = id,
         .remote_refs = 1,
@@ -2652,13 +2684,12 @@ fn export_descriptor(vat: *Vat, session: u16, index: u32, promise: bool) Error!D
 fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
     const s = &vat.sessions[session];
     if (s.state != .open) return error.Disconnected;
-    const x = vat.export_of(session, index);
-    if (x.refs == 0) {
-        if (s.exports == vat.options.caps_max) return error.Overloaded;
-        s.exports += 1;
+    const x = s.exports.getPtr(index) orelse blk: {
+        if (s.exports.count() == vat.options.caps_max) return error.Overloaded;
         _ = vat.client_dup_index(index);
-        x.* = .{ .promise = promise };
-    }
+        s.exports.putAssumeCapacityNoClobber(index, .{ .promise = promise });
+        break :blk s.exports.getPtr(index).?;
+    };
     x.refs += 1;
     return index;
 }
@@ -2858,13 +2889,13 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
 fn export_resolved(vat: *Vat, index: u32) void {
     for (vat.sessions, 0..) |*s, si| {
         if (s.state != .open) continue;
-        const x = vat.export_of(@intCast(si), index);
-        if (x.refs > 0 and x.promise and !x.resolved) vat.send_resolve(@intCast(si), index);
+        const x = s.exports.get(index) orelse continue;
+        if (x.promise and !x.resolved) vat.send_resolve(@intCast(si), index);
     }
 }
 
 fn send_resolve(vat: *Vat, session: u16, id: u32) void {
-    const x = vat.export_of(session, id);
+    const x = vat.sessions[session].exports.getPtr(id).?;
     assert(x.promise and !x.resolved);
     x.resolved = true;
     const index = vat.walk(id);
@@ -2949,15 +2980,20 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     while (imports.next()) |c| vat.clients[c.*].kind = .{ .broken = failure };
     s.imports.clearRetainingCapacity();
     // Lifting an embargo or dropping an export can free other nodes, but
-    // never adds one to this session.
+    // never adds one to this session. Nodes its messages made outlive it,
+    // charged to nobody.
     for (vat.clients, 0..) |*e, i| {
         if (e.embargo) |emb| if (emb.session == session) vat.lift_embargo(@intCast(i));
+        if (e.owner == session) e.owner = no_owner;
     }
-    for (0..vat.clients.len) |i| {
-        const x = vat.export_of(session, @intCast(i));
-        if (x.refs > 0) vat.export_unref(session, @intCast(i), x.refs);
-    }
-    assert(s.exports == 0 and s.embargoes == 0);
+    s.nodes = 0;
+    // A node freed here must find no export of it.
+    var exports = s.exports.iterator();
+    while (exports.next()) |kv| kv.value_ptr.refs = 0;
+    exports = s.exports.iterator();
+    while (exports.next()) |kv| vat.client_unref_index(kv.key_ptr.*);
+    s.exports.clearRetainingCapacity();
+    assert(s.embargoes == 0);
 }
 
 fn free_session(vat: *Vat, session: u16) void {
