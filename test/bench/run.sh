@@ -23,6 +23,15 @@ mkdir -p "$out"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# perf counts CPU time and taskset pins the peers in every run, so a run
+# without them measures nothing. strace is optional; its step is skipped.
+for tool in perf taskset; do
+  command -v "$tool" >/dev/null || {
+    echo "run.sh: $tool not found; the benchmark needs Linux with perf and taskset" >&2
+    exit 1
+  }
+done
+
 inc=$(dirname "$(dirname "$(command -v capnp)")")/include
 zig build-exe --dep capnp -Mcapnpc-zig=src/capnpc-zig/main.zig -Mcapnp=src/capnp.zig \
   -femit-bin="$tmp/capnpc-zig"
