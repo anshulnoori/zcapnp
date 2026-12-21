@@ -129,6 +129,12 @@ A deferred call can also set a pipeline, as C++'s `setPipeline` does:
 `call.pipeline()` builds results holding only capabilities, and
 `call.set_pipeline()` sends calls pipelined on the call there before it
 returns (`Deferred.pipeline` and `Deferred.set_pipeline` from a task).
+A `-> stream` method's request has `send_stream(io)`, which returns once
+the capability's window has room: the stream calls in flight through it
+fit 64 KiB and half of `calls_max`, as C++'s flow control decides. A local
+server runs one stream call at a time, and later calls to it wait behind
+it. When a stream call fails, later stream calls through the capability
+fail too, and a local server fails every later call.
 `rpc.new_promise(C, vat)` makes a promise capability and its resolver.
 Calls to the promise, local or from a peer it was passed to, wait until
 `resolve` or `reject` runs, then go to the resolution in order.

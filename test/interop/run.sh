@@ -107,4 +107,18 @@ for driver in "" --uring; do
   pair "pipeline peer: zig client ($d), zig server ($d)" \
     "$p pipeline-server $driver" "$p pipeline-client $driver" 1
 done
+
+# Streaming under flow control, against a peer serving TestStreaming.
+pair "stream peer: c++ client, c++ server" \
+  "$peer/testpeer stream-server" "$peer/testpeer stream-client" 2
+for driver in "" --uring; do
+  d=${driver:-std.Io}
+  d=${d#--}
+  pair "stream peer: zig client ($d), c++ server" \
+    "$peer/testpeer stream-server" "$p stream-client $driver" 2
+  pair "stream peer: c++ client, zig server ($d)" \
+    "$p stream-server $driver" "$peer/testpeer stream-client" 2
+  pair "stream peer: zig client ($d), zig server ($d)" \
+    "$p stream-server $driver" "$p stream-client $driver" 2
+done
 echo "interop passed"

@@ -11,6 +11,9 @@ const Type = schema.Type;
 const Value = schema.Value;
 
 const Generator = @This();
+/// `StreamResult` in `capnp/stream.capnp`: the results of a `-> stream`
+/// method.
+const stream_result_id: u64 = 0x995f9a3377c0b16e;
 const Error = capnp.Error || Allocator.Error || std.Io.Writer.Error || error{UnknownNode};
 
 arena: Allocator,
@@ -367,6 +370,9 @@ fn emit_method(
     try g.line("pub const interface_id: u64 = 0x{x:0>16};", .{interface_id});
     try g.line("pub const id: u16 = {d};", .{id});
     try g.line("pub const name = \"{s}\";", .{name});
+    if (m.get_result_struct_type() == stream_result_id) {
+        try g.line("pub const is_stream = true;", .{});
+    }
     const types = [_]struct { u64, []const u8 }{
         .{ m.get_param_struct_type(), "Params" },
         .{ m.get_result_struct_type(), "Results" },

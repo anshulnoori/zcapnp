@@ -391,6 +391,49 @@ const List = struct {
     }
 };
 
+/// A node's streaming state, as `rpc.c++` and `capability.c++` keep it.
+/// Actor only.
+const NodeStream = struct {
+    /// Stream calls sent through it that have not returned: their bytes,
+    /// their count, and the largest. They make its window: see
+    /// `stream_room`.
+    bytes: u32 = 0,
+    calls: u32 = 0,
+    bytes_max: u32 = 0,
+    /// The promises of stream calls whose senders wait for room, oldest
+    /// first, linked through `PromiseStream.next`.
+    blocked: List = .{},
+    /// A failed stream call's promise, held for its failure: every later
+    /// stream call through the node fails with it, and for a local server
+    /// every later call.
+    failed: u32 = none,
+    /// A local server runs a stream call: later calls wait in `queued`.
+    busy: bool = false,
+};
+
+/// A promise's part in streaming.
+const PromiseStream = struct {
+    /// A task waits in `send_stream` on the promise's `ready`.
+    sender: bool = false,
+    /// Why `ready` was set, written once before it is: the window let the
+    /// sender go on, the call is done, or an earlier stream call through
+    /// the same node failed with `reject`.
+    outcome: enum { pending, released, done, rejected } = .pending,
+    reject: wire.Exception.Type = .failed,
+    /// What the call counts against until it ends: the window of the node
+    /// it left through, or the local server it runs on.
+    role: enum { none, window, server } = .none,
+    node: Handle = .{},
+    bytes: u32 = 0,
+    /// The next promise in its node's `blocked` list.
+    next: u32 = none,
+    blocked: bool = false,
+};
+
+/// Bytes of stream calls in flight through one node before their senders
+/// wait: `RpcFlowController::DEFAULT_WINDOW_SIZE` in C++.
+pub const stream_window_bytes = 64 * 1024;
+
 /// A message buffer: a frame read from a peer, or a message being built.
 pub const Slot = struct {
     /// The whole buffer. A frame read from a peer starts at 0. A built
@@ -511,8 +554,10 @@ const ClientEntry = struct {
         promise: u32,
         forwarded: bool = false,
     } = null,
-    /// Calls held until the embargo lifts.
+    /// Calls held until the embargo lifts, or until a local server's
+    /// stream call ends.
     queued: List = .{},
+    stream: NodeStream = .{},
     /// For a pipeline: its neighbors among the pipelines on its promise,
     /// which resolve together when the promise completes. Actor only.
     pipeline_prev: u32 = none,
@@ -586,6 +631,9 @@ const PromiseEntry = struct {
     tail: u32 = none,
     /// The promise whose `tail` this one is.
     tail_of: u32 = none,
+    /// Set for a stream call's sender: see `PromiseStream.outcome`.
+    ready: Io.Event = .unset,
+    stream: PromiseStream = .{},
 };
 
 const Question = struct {
@@ -1036,7 +1084,7 @@ pub fn apply(vat: *Vat, command: Command) void {
         .link => |c| vat.link_posted(c),
         .drop_promise => |h| {
             vat.check_promise(h);
-            vat.promise_unref(h.index);
+            vat.promise_drop(h.index);
         },
         .dropped => vat.drain_dropped(),
         .discard => |slot| vat.slot_unref(slot),
@@ -1096,6 +1144,7 @@ pub fn flush_wakes(vat: *Vat) void {
         const p = &vat.promises[h.index];
         // Freed since, so nobody waits for it.
         if (p.generation != h.generation or p.state != .done) continue;
+        if (p.stream.sender) vat.stream_ready(h.index, .done);
         p.event.set(vat.io);
     }
     vat.wakes_count = 0;
@@ -1570,6 +1619,7 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     e.received_call = false;
     e.embargo = null;
     e.queued = .{};
+    e.stream = .{};
     e.pipeline_prev = none;
     e.pipeline_next = none;
 }
@@ -1633,6 +1683,7 @@ fn client_unref_zero(vat: *Vat, index: u32) void {
     for (0..vat.sessions.len) |s| assert(vat.export_refs(@intCast(s), index) == 0);
     if (e.owner != no_owner) vat.peer_nodes -= 1;
     if (e.owner < orphan_owner) vat.sessions[e.owner].nodes -= 1;
+    vat.stream_node_free(index);
     switch (e.kind) {
         .free => unreachable,
         .broken => {},
@@ -1828,6 +1879,28 @@ fn promise_new(vat: *Vat) ?u32 {
     return buffer[0];
 }
 
+/// The caller let go of promise `index`. A call still waiting unsent in
+/// this vat, which nothing else wants the result of, never runs, as in
+/// C++: the caller held one reference, and the waiting call the other.
+fn promise_drop(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    if (p.queue) |list| if (p.refs.load(.monotonic) == 2) {
+        var prev: u32 = none;
+        var at = list.head;
+        while (at != none) : (at = vat.next_of(at).*) {
+            if (at < vat.slots.len and vat.slots[at].promise.index == index) break;
+            prev = at;
+        } else unreachable;
+        const next = vat.next_of(at).*;
+        if (prev == none) list.head = next else vat.next_of(prev).* = next;
+        if (list.tail == at) list.tail = prev;
+        vat.next_of(at).* = none;
+        p.queue = null;
+        vat.fail_call(at, .init(.failed, "canceled"));
+    };
+    vat.promise_unref(index);
+}
+
 fn promise_ref(vat: *Vat, index: u32) void {
     const before = vat.promises[index].refs.fetchAdd(1, .monotonic);
     assert(before > 0);
@@ -1937,6 +2010,223 @@ fn queue_of(vat: *Vat, index: u32) *?*List {
 }
 
 // ---------------------------------------------------------------------------
+// Streaming
+
+/// Stream call `index` leaves this vat through node `at`: it counts against
+/// the node's window until its `Return`, and holds its promise and the node
+/// until then, so neither its sender nor the capability's holders cancel
+/// it. The window moves with the node's resolution: see `stream_adopt`. Its sender
+/// goes on now if the window has room. Returns false when the call failed
+/// instead, as an earlier stream call through the node did.
+fn stream_send(vat: *Vat, at: u32, index: u32) bool {
+    const p_index = vat.slots[index].promise.index;
+    const p = &vat.promises[p_index];
+    if (!p.stream.sender) return true;
+    assert(p.stream.role == .none);
+    const e = &vat.clients[at];
+    if (e.stream.failed != none) {
+        vat.fail_call(index, vat.promises[e.stream.failed].failure);
+        return false;
+    }
+    const bytes = vat.slot_wire_bytes(index);
+    e.stream.bytes += bytes;
+    e.stream.calls += 1;
+    e.stream.bytes_max = @max(e.stream.bytes_max, bytes);
+    p.stream.role = .window;
+    p.stream.node = .{ .index = at, .generation = e.generation };
+    p.stream.bytes = bytes;
+    vat.promise_ref(p_index);
+    _ = vat.client_dup_index(at);
+    if (vat.stream_room(at)) {
+        vat.stream_ready(p_index, .released);
+    } else {
+        p.stream.blocked = true;
+        const blocked = &e.stream.blocked;
+        if (blocked.tail == none) {
+            blocked.head = p_index;
+        } else {
+            vat.promises[blocked.tail].stream.next = p_index;
+        }
+        blocked.tail = p_index;
+    }
+    return true;
+}
+
+/// Whether node `at`'s stream calls in flight leave room for more, as
+/// `WindowFlowController::isReady` decides, and hold at most half the
+/// connection's questions, so other calls can go on.
+fn stream_room(vat: *Vat, at: u32) bool {
+    const w = &vat.clients[at].stream;
+    if (w.calls > @max(1, vat.options.calls_max / 2)) return false;
+    return w.bytes <= w.bytes_max or w.bytes < stream_window_bytes + w.bytes_max;
+}
+
+/// A stream call, promise `index`, runs on node `at`'s local server: later
+/// calls to the node wait until it ends.
+fn stream_serve(vat: *Vat, at: u32, index: u32) void {
+    const e = &vat.clients[at];
+    assert(e.kind == .local);
+    assert(!e.stream.busy);
+    const p = &vat.promises[index];
+    assert(p.stream.role == .none);
+    e.stream.busy = true;
+    p.stream.role = .server;
+    p.stream.node = .{ .index = at, .generation = e.generation };
+}
+
+/// Promise `index` is done: its node's window gets the room back, or its
+/// local server takes the calls that waited. A failure fails later stream
+/// calls through the node, and on a local server every later call.
+fn stream_ended(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    if (p.stream.role == .none) return;
+    const role = p.stream.role;
+    const node = p.stream.node;
+    p.stream.role = .none;
+    p.stream.node = .{};
+    switch (role) {
+        .none => unreachable,
+        // The call's params held the node, and may have been its last
+        // holder.
+        .server => {
+            const e = &vat.clients[node.index];
+            if (e.generation != node.generation or e.kind == .free) return;
+            assert(e.stream.busy);
+            e.stream.busy = false;
+            if (p.failed and e.stream.failed == none) {
+                vat.promise_ref(index);
+                e.stream.failed = index;
+            }
+            vat.redeliver(&e.queued);
+        },
+        .window => {
+            // The window is where the node leads now.
+            const end = vat.walk(node.index);
+            const w = &vat.clients[end].stream;
+            w.bytes -= p.stream.bytes;
+            w.calls -= 1;
+            if (p.stream.blocked) vat.stream_unblock(end, index);
+            if (p.failed and w.failed == none) {
+                vat.promise_ref(index);
+                w.failed = index;
+            }
+            vat.stream_release(end);
+            // The references `stream_send` took.
+            vat.client_unref_index(node.index);
+            vat.promise_unref(index);
+        },
+    }
+}
+
+/// Lets the senders blocked on node `at` go on, oldest first, while its
+/// window has room, or fails them all once a stream call through it failed.
+fn stream_release(vat: *Vat, at: u32) void {
+    const e = &vat.clients[at];
+    const failed = e.stream.failed;
+    while (e.stream.blocked.head != none) {
+        if (failed == none and !vat.stream_room(at)) return;
+        const head = e.stream.blocked.head;
+        vat.stream_unblock(at, head);
+        if (failed == none) {
+            vat.stream_ready(head, .released);
+        } else {
+            vat.promises[head].stream.reject = vat.promises[failed].failure.kind;
+            vat.stream_ready(head, .rejected);
+        }
+    }
+}
+
+/// Takes promise `index` out of node `at`'s blocked list.
+fn stream_unblock(vat: *Vat, at: u32, index: u32) void {
+    const blocked = &vat.clients[at].stream.blocked;
+    var prev: u32 = none;
+    var it = blocked.head;
+    for (0..vat.promises.len) |_| {
+        assert(it != none);
+        const next = vat.promises[it].stream.next;
+        if (it == index) {
+            if (prev == none) blocked.head = next else vat.promises[prev].stream.next = next;
+            if (blocked.tail == index) blocked.tail = prev;
+            vat.promises[index].stream.next = none;
+            vat.promises[index].stream.blocked = false;
+            return;
+        }
+        prev = it;
+        it = next;
+    }
+    unreachable;
+}
+
+/// Node `from` now forwards to `target`: its window, and the senders
+/// blocked on it, go where it leads, as `rpc.c++`'s `adoptFlowController`
+/// moves them.
+fn stream_adopt(vat: *Vat, from: u32, target: u32) void {
+    const w = &vat.clients[from].stream;
+    assert(!w.busy);
+    if (w.calls == 0 and w.failed == none) {
+        assert(w.blocked.is_empty());
+        w.* = .{};
+        return;
+    }
+    const end = vat.walk(target);
+    assert(end != from);
+    const v = &vat.clients[end].stream;
+    v.bytes += w.bytes;
+    v.calls += w.calls;
+    v.bytes_max = @max(v.bytes_max, w.bytes_max);
+    if (!w.blocked.is_empty()) {
+        if (v.blocked.tail == none) {
+            v.blocked.head = w.blocked.head;
+        } else {
+            vat.promises[v.blocked.tail].stream.next = w.blocked.head;
+        }
+        v.blocked.tail = w.blocked.tail;
+    }
+    if (v.failed == none) {
+        v.failed = w.failed;
+    } else if (w.failed != none) {
+        vat.promise_unref(w.failed);
+    }
+    w.* = .{};
+    vat.stream_release(end);
+}
+
+/// Node `index` is being freed. Its stream calls in flight held it, so
+/// only a failure it kept is left.
+fn stream_node_free(vat: *Vat, index: u32) void {
+    const e = &vat.clients[index];
+    assert(!e.stream.busy);
+    assert(e.stream.calls == 0 and e.stream.blocked.is_empty());
+    if (e.stream.failed != none) vat.promise_unref(e.stream.failed);
+    e.stream = .{};
+}
+
+/// Lets a stream call's sender go on, once.
+fn stream_ready(vat: *Vat, index: u32, outcome: @FieldType(PromiseStream, "outcome")) void {
+    const p = &vat.promises[index];
+    assert(p.stream.sender);
+    if (p.stream.outcome != .pending) return;
+    p.stream.outcome = outcome;
+    p.ready.set(vat.io);
+}
+
+/// The bytes of the message in a slot, as it goes on the wire.
+fn slot_wire_bytes(vat: *Vat, index: u32) u32 {
+    const slot = &vat.slots[index];
+    var total: usize = 0;
+    switch (slot.state) {
+        .building => for (0..slot.builder.segment_count()) |i| {
+            total += slot.builder.segment(i).len;
+        },
+        .frame => for (vat.slot_reader(index).segments) |segment| {
+            total += segment.len;
+        },
+        .free => unreachable,
+    }
+    return @intCast(total);
+}
+
+// ---------------------------------------------------------------------------
 // The API that generated code wraps. Any task may use these.
 
 pub const RawRequest = struct {
@@ -1954,6 +2244,10 @@ pub const RawRequest = struct {
     }
 
     pub fn send(self: RawRequest, io: Io) Error!RawPromise {
+        return self.start(io, false);
+    }
+
+    fn start(self: RawRequest, io: Io, stream: bool) Error!RawPromise {
         const vat = self.vat;
         assert(!self.actor);
         // One reference for the caller, one for the call until it is routed.
@@ -1962,9 +2256,28 @@ pub const RawRequest = struct {
             return err;
         };
         vat.promise_ref(p);
+        vat.promises[p].stream.sender = stream;
         vat.slots[self.slot].promise = vat.promise_handle(p);
         vat.post_uncancelable(io, .{ .call = self.slot });
         return .{ .vat = vat, .handle = vat.promise_handle(p) };
+    }
+
+    /// Sends a call to a `-> stream` method, and returns once the window of
+    /// the capability it leaves through has room for more, or once the call
+    /// ended when it runs in this vat. Fails when it failed, or when an
+    /// earlier stream call through the same capability did.
+    pub fn send_stream(self: RawRequest, io: Io) Error!void {
+        const vat = self.vat;
+        var promise = try self.start(io, true);
+        defer promise.deinit(io);
+        const p = &vat.promises[promise.handle.index];
+        try p.ready.wait(io);
+        return switch (p.stream.outcome) {
+            .pending => unreachable,
+            .released => {},
+            .done => if (p.failed) p.failure.to_error() else {},
+            .rejected => (Failure{ .kind = p.stream.reject }).to_error(),
+        };
     }
 
     pub fn discard(self: RawRequest, io: Io) void {
@@ -2078,6 +2391,9 @@ pub const CallContext = struct {
     /// See `pipeline_content`.
     pipeline_slot: u32 = none,
     pipeline_set: bool = false,
+    /// The method is a `-> stream` method: later calls to the server wait
+    /// until it ends. Set by `Server.of`'s dispatch.
+    stream: bool = false,
 
     pub fn params_content(self: *CallContext) Error!layout.PointerReader {
         const call = try (try self.params_reader.get_root(wire.Message)).get_call();
@@ -2270,8 +2586,15 @@ fn deliver(vat: *Vat, index: u32) void {
         .free, .forward => unreachable,
         .promise => return vat.list_push(&e.queued, index),
         .broken => |f| return vat.fail_call(index, f),
-        .local => |server| return vat.dispatch(server, index),
+        .local => |server| {
+            if (e.stream.failed != none) {
+                return vat.fail_call(index, vat.promises[e.stream.failed].failure);
+            }
+            if (e.stream.busy) return vat.list_push(&e.queued, index);
+            return vat.dispatch(server, index, at);
+        },
         .import => |imp| {
+            if (!vat.stream_send(at, index)) return;
             e.received_call = true;
             return vat.send_call(imp.session, index, .{ .imported = imp.id });
         },
@@ -2281,6 +2604,7 @@ fn deliver(vat: *Vat, index: u32) void {
             assert(p.state != .done and p.pipeline == none);
             switch (p.route) {
                 .question => |q| {
+                    if (!vat.stream_send(at, index)) return;
                     e.received_call = true;
                     p.route.question.pipelined = true;
                     const target: WireTarget = .{ .promised = .{
@@ -2336,7 +2660,8 @@ fn waits_at(vat: *Vat, at: u32) ?*List {
         .promise => &e.queued,
         .import => |imp| if (imp.promise) &e.queued else null,
         .pipeline => |pl| &vat.promises[pl.promise].queued,
-        .local, .broken => null,
+        .local => if (e.stream.busy) &e.queued else null,
+        .broken => null,
     };
 }
 
@@ -2353,7 +2678,8 @@ fn calls_wait_at(vat: *Vat, at: u32) ?*List {
             .none, .local => &vat.promises[pl.promise].queued,
             .question => null,
         },
-        .import, .local, .broken => null,
+        .local => if (e.stream.busy) &e.queued else null,
+        .import, .broken => null,
     };
 }
 
@@ -2421,7 +2747,8 @@ fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
     vat.slot_unref(index);
 }
 
-fn dispatch(vat: *Vat, server: Server, index: u32) void {
+/// Runs call `index` on `server`, the server of node `at`.
+fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     const slot = &vat.slots[index];
     const p_index = slot.promise.index;
     const p = &vat.promises[p_index];
@@ -2451,9 +2778,12 @@ fn dispatch(vat: *Vat, server: Server, index: u32) void {
             vat.promise_unref(p_index);
         }
         if (ctx.results_slot != none) vat.slot_unref(ctx.results_slot);
+        if (ctx.stream) vat.stream_serve(at, p_index);
         vat.complete(p_index, none, .from_error(err));
         return vat.promise_unref(p_index);
     };
+    // Until it ends, later calls to the server wait, as in `capability.c++`.
+    if (ctx.stream) vat.stream_serve(at, p_index);
     if (ctx.pipeline_slot != none) {
         // A pipeline is for calls that wait while the call runs on.
         if (ctx.pipeline_set and ctx.deferred) {
@@ -2752,6 +3082,7 @@ fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
     vat.wake_later(index);
     vat.redeliver(&p.queued);
     if (p.answer) |a| if (a.finished) vat.answer_end(index);
+    vat.stream_ended(index);
 }
 
 /// The peer finished an answer and has its `Return`: frees the id.
@@ -3498,6 +3829,7 @@ fn link(vat: *Vat, index: u32, target: u32) bool {
         return false;
     }
     vat.clients[index].kind = .{ .forward = target };
+    vat.stream_adopt(index, target);
     return true;
 }
 

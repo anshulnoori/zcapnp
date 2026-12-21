@@ -8,11 +8,15 @@
 //!                                     TestTailCallerImpl
 //!     testpeer pipeline-server, testpeer pipeline-client   the same, for
 //!                                     TestPipelineImpl
+//!     testpeer stream-server, testpeer stream-client   the same, for
+//!                                     TestStreaming
 //!
 //! The scenarios are ports of rpc-test.c++ cases: Basic, Embargo,
 //! PromiseResolve, CallBrokenPromise, EmbargoNull, SendTwice, and a method
 //! that throws; against a tail caller, TailCall and TailCallCancel; and
-//! against a pipeline server, "RPC context.setPipeline".
+//! against a pipeline server, "RPC context.setPipeline"; and against a
+//! streaming server, a long stream under flow control and a stream call
+//! that fails.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -29,6 +33,7 @@ const TestPipeline = t.TestPipeline;
 const TestExtends = t.TestExtends;
 const TailCaller = t.TestTailCaller;
 const TailCallee = t.TestTailCallee;
+const Streaming = t.TestStreaming;
 const Counter = std.atomic.Value(u32);
 
 const options: rpc.Options = .{
@@ -64,6 +69,11 @@ pub fn main(init: std.process.Init) !void {
         return serve_node(io, address, &node, rpc.Server.of(TestPipeline, &impl));
     }
     if (std.mem.eql(u8, mode, "pipeline-client")) return run_pipeline_client(io, address, driver);
+    if (std.mem.eql(u8, mode, "stream-server")) {
+        var impl: StreamingServer = .{ .io = io };
+        return serve(io, address, driver, rpc.Server.of(Streaming, &impl));
+    }
+    if (std.mem.eql(u8, mode, "stream-client")) return run_stream_client(io, address, driver);
     return usage();
 }
 
@@ -307,6 +317,53 @@ const TestPipelineImpl = struct {
         try (try (try call.pipeline()).init_out_box()).set_cap(.{ .raw = client });
         call.set_pipeline();
         _ = call.defer_return();
+    }
+};
+
+/// testpeer.c++'s `StreamingServer`: each stream call ends from a task, so
+/// the calls after it wait, and `do_stream_j(0)` fails, which fails every
+/// later call.
+const StreamingServer = struct {
+    io: Io,
+    i_sum: u32 = 0,
+    j_sum: u32 = 0,
+    tasks: Io.Group = .init,
+
+    const Self = @This();
+    const M = Streaming.Methods;
+
+    pub fn do_stream_i(self: *Self, call: rpc.Call(M.do_stream_i)) rpc.Error!void {
+        const i = (try call.params()).get_i();
+        return self.finish_later(call.defer_return(), &self.i_sum, i);
+    }
+
+    pub fn do_stream_j(self: *Self, call: rpc.Call(M.do_stream_j)) rpc.Error!void {
+        const j = (try call.params()).get_j();
+        if (j == 0) return error.Failed;
+        return self.finish_later(call.defer_return(), &self.j_sum, j);
+    }
+
+    pub fn finish_stream(self: *Self, call: rpc.Call(M.finish_stream)) rpc.Error!void {
+        const results = try call.results();
+        results.set_total_i(self.i_sum);
+        results.set_total_j(self.j_sum);
+    }
+
+    /// Adds `value` to `sum` and finishes the call, from a task. The next
+    /// call starts only after, so the sums need no lock.
+    fn finish_later(self: *Self, deferred: anytype, sum: *u32, value: u32) rpc.Error!void {
+        const D = @TypeOf(deferred);
+        const Task = struct {
+            fn run(io: Io, d: D, s: *u32, v: u32) Io.Cancelable!void {
+                var finishing = d;
+                s.* += v;
+                finishing.finish(io);
+            }
+        };
+        self.tasks.concurrent(self.io, Task.run, .{ self.io, deferred, sum, value }) catch {
+            var failing = deferred;
+            failing.fail(self.io, .init(.overloaded, "no task to finish the call"));
+        };
     }
 };
 
@@ -659,4 +716,71 @@ fn exception(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
     defer promise.deinit(io);
     if (promise.wait(io)) |_| return error.Failed else |_| {}
     try round_trip(io, client);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming client
+
+/// Stream calls in the long stream, as in testpeer.c++.
+const stream_count = 1000;
+
+fn run_stream_client(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
+    var node: Node = .{ .driver = driver };
+    try node.start(io, options);
+    defer node.stop(io);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    const session = try node.attach(io, stream);
+    const client: Streaming.Client = .{ .raw = try node.vat.bootstrap(io, session) };
+    defer client.raw.release(io);
+    var out_buffer: [64]u8 = undefined;
+    var out = Io.File.stdout().writer(io, &out_buffer);
+    const Scenario = struct {
+        name: []const u8,
+        run: *const fn (Io, Streaming.Client) anyerror!void,
+    };
+    // The failure breaks the server's capability, so it goes last.
+    const scenarios = [_]Scenario{
+        .{ .name = "stream", .run = stream_all },
+        .{ .name = "stream failure", .run = stream_failure },
+    };
+    for (scenarios) |scenario| {
+        scenario.run(io, client) catch |err| {
+            std.debug.print("FAIL {s}: {t}\n", .{ scenario.name, err });
+            return err;
+        };
+        try out.interface.print("PASS {s}\n", .{scenario.name});
+        try out.interface.flush();
+    }
+}
+
+/// Streams `do_stream_i(1)` to `do_stream_i(stream_count)` under flow
+/// control, then checks the server ran them all before `finish_stream`.
+fn stream_all(io: Io, client: Streaming.Client) !void {
+    var total: u32 = 0;
+    for (1..stream_count + 1) |n| {
+        const i: u32 = @intCast(n);
+        var request = try client.do_stream_i(io);
+        (try request.params()).set_i(i);
+        try request.send_stream(io);
+        total += i;
+    }
+    var finish = try (try client.finish_stream(io)).send(io);
+    defer finish.deinit(io);
+    var response = try finish.wait(io);
+    const results = try response.results();
+    if (results.get_total_i() != total or results.get_total_j() != 0) return error.WrongTotal;
+}
+
+/// `do_stream_j(0)` fails on the server, and so do the calls after it.
+fn stream_failure(io: Io, client: Streaming.Client) !void {
+    var request = try client.do_stream_j(io);
+    (try request.params()).set_j(0);
+    // The window may let it go on before the server fails it.
+    request.send_stream(io) catch {};
+    var finish = try (try client.finish_stream(io)).send(io);
+    defer finish.deinit(io);
+    if (finish.wait(io)) |_| return error.FinishSucceeded else |_| {}
+    var again = try client.do_stream_i(io);
+    (try again.params()).set_i(1);
+    if (again.send_stream(io)) |_| return error.StreamSucceeded else |_| {}
 }

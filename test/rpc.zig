@@ -4270,6 +4270,448 @@ fn test_shutdown_ends_writers(driver: Driver) !void {
     pair.client.deinit();
 }
 
+// ---------------------------------------------------------------------------
+// Streaming
+
+const Streaming = t.TestStreaming;
+const StreamI = Streaming.Methods.do_stream_i;
+const StreamJ = Streaming.Methods.do_stream_j;
+
+/// `TestStreamingImpl` in `test-util.h`: each stream call runs until the
+/// test finishes it with `fulfill`. With `sum_on_finish`, a call counts
+/// only once finished, as in `TestStreamingCancellationBug` in
+/// `rpc-twoparty-test.c++`, so a canceled call would show.
+const TestStreamingImpl = struct {
+    i_sum: u32 = 0,
+    j_sum: u32 = 0,
+    j_should_throw: bool = false,
+    sum_on_finish: bool = false,
+    i_pending: u32 = 0,
+    /// The stream call running, until `fulfill` finishes it.
+    running_i: ?rpc.Deferred(StreamI) = null,
+    running_j: ?rpc.Deferred(StreamJ) = null,
+
+    const Self = @This();
+
+    pub fn do_stream_i(self: *Self, call: rpc.Call(StreamI)) rpc.Error!void {
+        assert(!self.running());
+        const i = (try call.params()).get_i();
+        if (self.sum_on_finish) self.i_pending = i else self.i_sum += i;
+        self.running_i = call.defer_return();
+    }
+
+    pub fn do_stream_j(self: *Self, call: rpc.Call(StreamJ)) rpc.Error!void {
+        assert(!self.running());
+        self.j_sum += (try call.params()).get_j();
+        if (self.j_should_throw) return error.Failed;
+        self.running_j = call.defer_return();
+    }
+
+    pub fn finish_stream(
+        self: *Self,
+        call: rpc.Call(Streaming.Methods.finish_stream),
+    ) rpc.Error!void {
+        const results = try call.results();
+        results.set_total_i(self.i_sum);
+        results.set_total_j(self.j_sum);
+    }
+
+    fn running(self: *const Self) bool {
+        return self.running_i != null or self.running_j != null;
+    }
+
+    /// Finishes the stream call running. Not on the actor, which starts the
+    /// next call only once it has this.
+    fn fulfill(self: *Self, io: Io) void {
+        if (self.running_i) |d| {
+            var deferred = d;
+            self.running_i = null;
+            if (self.sum_on_finish) self.i_sum += self.i_pending;
+            return deferred.finish(io);
+        }
+        var deferred = self.running_j.?;
+        self.running_j = null;
+        deferred.finish(io);
+    }
+};
+
+fn stream_i(io: Io, cap: Streaming.Client, i: u32) !rpc.Promise(StreamI) {
+    var request = try cap.do_stream_i(io);
+    (try request.params()).set_i(i);
+    return request.send(io);
+}
+
+fn stream_j(io: Io, cap: Streaming.Client, j: u32) !rpc.Promise(StreamJ) {
+    var request = try cap.do_stream_j(io);
+    (try request.params()).set_j(j);
+    return request.send(io);
+}
+
+/// Whether a promise's call is done, as of the last `sync` of its vat.
+fn is_done(promise: anytype) bool {
+    const vat = promise.raw.vat;
+    return vat.promises[promise.raw.handle.index].event.isSet();
+}
+
+/// Streams `do_stream_i(1)`, `do_stream_i(2)`, and on, up to `limit`, from
+/// a task, with `send_stream`: `sent` counts the sends the window let go on.
+const StreamSender = struct {
+    cap: Streaming.Client,
+    limit: u32 = std.math.maxInt(u32),
+    sent: Counter = .init(0),
+    failure: ?rpc.Error = null,
+
+    fn run(self: *StreamSender, io: Io) Io.Cancelable!void {
+        while (self.sent.load(.monotonic) < self.limit) {
+            const i = self.sent.load(.monotonic) + 1;
+            var request = self.cap.do_stream_i(io) catch |err| return self.fail(err);
+            const params = request.params() catch |err| {
+                request.deinit(io);
+                return self.fail(err);
+            };
+            params.set_i(i);
+            request.send_stream(io) catch |err| return self.fail(err);
+            _ = self.sent.fetchAdd(1, .release);
+        }
+    }
+
+    fn fail(self: *StreamSender, err: rpc.Error) Io.Cancelable!void {
+        if (err == error.Canceled) return error.Canceled;
+        self.failure = err;
+    }
+
+    /// Waits until `count` sends went on.
+    fn wait_sent(self: *StreamSender, io: Io, count: u32) !void {
+        for (0..settle_rounds_max) |_| {
+            if (self.failure) |err| return err;
+            if (self.sent.load(.acquire) >= count) return;
+            try settle_pause(io);
+        }
+        return error.NotSettled;
+    }
+};
+
+/// "Streaming calls block subsequent calls" in `capability-test.c++`: a
+/// local server runs one stream call at a time, and later calls, stream or
+/// not, wait behind it.
+fn test_streaming_blocks_later_calls(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var impl: TestStreamingImpl = .{};
+    const cap: Streaming.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(Streaming, &impl)),
+    };
+    defer cap.raw.release(io);
+
+    var p1 = try stream_i(io, cap, 123);
+    defer p1.deinit(io);
+    var p2 = try stream_j(io, cap, 321);
+    defer p2.deinit(io);
+    var p3 = try stream_i(io, cap, 456);
+    defer p3.deinit(io);
+    var p4 = try (try cap.finish_stream(io)).send(io);
+    defer p4.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expect(!is_done(&p1) and !is_done(&p2) and !is_done(&p3) and !is_done(&p4));
+    try testing.expectEqual(123, impl.i_sum);
+    try testing.expectEqual(0, impl.j_sum);
+
+    impl.fulfill(io);
+    _ = try vat.sync(io);
+    try testing.expect(is_done(&p1) and !is_done(&p2) and !is_done(&p3) and !is_done(&p4));
+    try testing.expectEqual(123, impl.i_sum);
+    try testing.expectEqual(321, impl.j_sum);
+
+    impl.fulfill(io);
+    _ = try vat.sync(io);
+    try testing.expect(is_done(&p2) and !is_done(&p3) and !is_done(&p4));
+    try testing.expectEqual(579, impl.i_sum);
+
+    impl.fulfill(io);
+    var response = try p4.wait(io);
+    const results = try response.results();
+    try testing.expectEqual(579, results.get_total_i());
+    try testing.expectEqual(321, results.get_total_j());
+    _ = try p3.wait(io);
+}
+
+/// "Streaming calls can be canceled" in `capability-test.c++`: a stream
+/// call dropped while it waits behind another never runs.
+fn test_streaming_can_be_canceled(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var impl: TestStreamingImpl = .{};
+    const cap: Streaming.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(Streaming, &impl)),
+    };
+    defer cap.raw.release(io);
+    const before = try vat.sync(io);
+
+    var p1 = try stream_i(io, cap, 123);
+    defer p1.deinit(io);
+    var p2 = try stream_j(io, cap, 321);
+    var p3 = try stream_i(io, cap, 456);
+    defer p3.deinit(io);
+    var p4 = try (try cap.finish_stream(io)).send(io);
+    defer p4.deinit(io);
+    p2.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expect(!is_done(&p4));
+    try testing.expectEqual(123, impl.i_sum);
+    try testing.expectEqual(0, impl.j_sum);
+
+    impl.fulfill(io);
+    _ = try vat.sync(io);
+    try testing.expect(!is_done(&p4));
+    // The canceled `do_stream_j` never ran, so `do_stream_i` runs at once.
+    try testing.expectEqual(579, impl.i_sum);
+    try testing.expectEqual(0, impl.j_sum);
+
+    impl.fulfill(io);
+    var response = try p4.wait(io);
+    const results = try response.results();
+    try testing.expectEqual(579, results.get_total_i());
+    try testing.expectEqual(0, results.get_total_j());
+    _ = before;
+}
+
+/// "Streaming call throwing cascades to following calls" in
+/// `capability-test.c++`: once a stream call fails, every later call to
+/// the server fails the same way.
+fn test_streaming_failure_cascades(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var impl: TestStreamingImpl = .{ .j_should_throw = true };
+    const cap: Streaming.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(Streaming, &impl)),
+    };
+    defer cap.raw.release(io);
+
+    var p1 = try stream_i(io, cap, 123);
+    defer p1.deinit(io);
+    var p2 = try stream_j(io, cap, 321);
+    defer p2.deinit(io);
+    var p3 = try stream_i(io, cap, 456);
+    defer p3.deinit(io);
+    var p4 = try (try cap.finish_stream(io)).send(io);
+    defer p4.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expect(!is_done(&p1) and !is_done(&p2) and !is_done(&p3) and !is_done(&p4));
+    try testing.expectEqual(123, impl.i_sum);
+    try testing.expectEqual(0, impl.j_sum);
+
+    impl.fulfill(io);
+    _ = try vat.sync(io);
+    try testing.expect(is_done(&p1) and is_done(&p2) and is_done(&p3) and is_done(&p4));
+    try testing.expectEqual(123, impl.i_sum);
+    try testing.expectEqual(321, impl.j_sum);
+    _ = try p1.wait(io);
+    try testing.expectError(error.Failed, p2.wait(io));
+    try testing.expectError(error.Failed, p3.wait(io));
+    try testing.expectError(error.Failed, p4.wait(io));
+    try testing.expectError(error.Failed, expect_finish(io, cap));
+}
+
+/// Unwraps `cap` to its local server from a task: see `Client.local_server`.
+const Unwrap = struct {
+    cap: rpc.Client,
+    server: ?rpc.Server = null,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Unwrap, io: Io) Io.Cancelable!void {
+        self.server = self.cap.local_server(io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => null,
+        };
+        self.done.store(true, .release);
+    }
+};
+
+/// Barriers on `vat` until `impl` runs a stream call.
+fn wait_running(io: Io, vat: *rpc.Vat, impl: *const TestStreamingImpl) !void {
+    for (0..settle_rounds_max) |_| {
+        _ = try vat.sync(io);
+        if (impl.running()) return;
+        try settle_pause(io);
+    }
+    return error.NotSettled;
+}
+
+/// "Streaming over a chain of local and remote RPC calls" in
+/// `rpc-twoparty-test.c++`: stream calls on a local promise wait for it,
+/// and once it resolves to a remote capability, they go there under its
+/// window. The remote server is a promise too, resolved last.
+fn test_streaming_over_a_chain(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const client = try chain.add(io, driver, null);
+    const server = try chain.add(io, driver, null);
+    const remote = try server.promise_client();
+    server.set_bootstrap(remote);
+    const promise = try rpc.new_promise(Streaming.Client, client);
+    defer promise.client.raw.release(io);
+    const window = Pair.options.calls_max / 2;
+    var sender: StreamSender = .{ .cap = promise.client, .limit = window };
+    var tasks: Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, StreamSender.run, .{ &sender, io });
+
+    // The first call waits on the promise, and so does its sender.
+    for (0..10) |_| {
+        _ = try client.sync(io);
+        try settle_pause(io);
+    }
+    try testing.expectEqual(0, sender.sent.load(.acquire));
+    const client_session, _ = try chain.connect(io, 0, 1);
+    const cap = try client.bootstrap(io, client_session);
+    promise.resolver.resolve(io, cap);
+    cap.release(io);
+    try sender.wait_sent(io, window);
+    var finish = try (try promise.client.finish_stream(io)).send(io);
+    defer finish.deinit(io);
+
+    var impl: TestStreamingImpl = .{};
+    const local = try server.local_client(io, rpc.Server.of(Streaming, &impl));
+    server.promise_resolve(io, remote, local);
+    for (0..window) |n| {
+        try wait_running(io, server, &impl);
+        try testing.expectEqual(@as(u32, @intCast(n + 1)), impl.i_sum);
+        impl.i_sum = 0;
+        _ = try client.sync(io);
+        try testing.expect(!is_done(&finish));
+        impl.fulfill(io);
+    }
+    _ = try finish.wait(io);
+}
+
+/// "Streaming over RPC then unwrap with CapabilitySet" in
+/// `rpc-twoparty-test.c++`: stream calls on a promise that loops back to a
+/// local server run there one at a time, and unwrapping the capability
+/// waits behind them all.
+fn test_streaming_then_unwrap(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    var impl: TestStreamingImpl = .{};
+    const client = try chain.add(io, driver, rpc.Server.of(Streaming, &impl));
+    const server = try chain.add(io, driver, null);
+    const promise = try server.promise_client();
+    server.set_bootstrap(promise);
+    const client_session, const server_session = try chain.connect(io, 0, 1);
+    const cap: Streaming.Client = .{ .raw = try client.bootstrap(io, client_session) };
+    defer cap.raw.release(io);
+    const window = Pair.options.calls_max / 2;
+    var sender: StreamSender = .{ .cap = cap, .limit = window };
+    var tasks: Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, StreamSender.run, .{ &sender, io });
+    try sender.wait_sent(io, window);
+
+    var unwrap: Unwrap = .{ .cap = cap.raw };
+    try tasks.concurrent(io, Unwrap.run, .{ &unwrap, io });
+    _ = try client.sync(io);
+    try testing.expect(!unwrap.done.load(.acquire));
+    server.promise_resolve(io, promise, try server.bootstrap(io, server_session));
+    for (0..window) |n| {
+        try wait_running(io, client, &impl);
+        try testing.expectEqual(@as(u32, @intCast(n + 1)), impl.i_sum);
+        impl.i_sum = 0;
+        _ = try client.sync(io);
+        // Calls are queued at the server, and the unwrap behind them.
+        try testing.expect(!unwrap.done.load(.acquire));
+        impl.fulfill(io);
+    }
+    for (0..settle_rounds_max) |_| {
+        if (unwrap.done.load(.acquire)) break;
+        try settle_pause(io);
+    } else return error.NotSettled;
+    try testing.expect(unwrap.server.?.ptr == @as(*anyopaque, @ptrCast(&impl)));
+}
+
+fn expect_finish(io: Io, cap: Streaming.Client) !void {
+    var promise = try (try cap.finish_stream(io)).send(io);
+    defer promise.deinit(io);
+    _ = try promise.wait(io);
+}
+
+/// "Streaming over RPC" in `rpc-twoparty-test.c++`: the sender goes on
+/// while the stream calls in flight fit the window, here half the
+/// connection's questions, and one more each time the server finishes one.
+fn test_streaming_over_rpc(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(Streaming, &impl));
+    defer pair.deinit(io);
+    const cap = try pair.bootstrap(io, Streaming);
+    defer cap.raw.release(io);
+    var sender: StreamSender = .{ .cap = cap };
+    var tasks: Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, StreamSender.run, .{ &sender, io });
+
+    const window = Pair.options.calls_max / 2;
+    try sender.wait_sent(io, window);
+    try settle(io, &pair, 1);
+    // The next call went out too, and its sender waits.
+    try testing.expectEqual(window, sender.sent.load(.acquire));
+    for (0..50) |n| {
+        const i: u32 = @intCast(n);
+        try testing.expectEqual(i + 1, impl.i_sum);
+        impl.i_sum = 0;
+        impl.fulfill(io);
+        try sender.wait_sent(io, window + i + 1);
+        try settle(io, &pair, 1);
+        try testing.expectEqual(window + i + 1, sender.sent.load(.acquire));
+    }
+    // A canceled sender leaves its call to run.
+    tasks.cancel(io);
+    for (0..window + 1) |_| {
+        try settle(io, &pair, 1);
+        impl.fulfill(io);
+    }
+    try settle(io, &pair, 0);
+    try testing.expect(sender.failure == null);
+}
+
+/// "Streaming over RPC no premature cancellation when client dropped" in
+/// `rpc-twoparty-test.c++`: releasing the capability leaves its stream
+/// calls running.
+fn test_streaming_survives_dropped_client(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{ .sum_on_finish = true };
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(Streaming, &impl));
+    defer pair.deinit(io);
+    const cap = try pair.bootstrap(io, Streaming);
+
+    for ([_]u32{ 123, 456 }) |i| {
+        var request = try cap.do_stream_i(io);
+        (try request.params()).set_i(i);
+        try request.send_stream(io);
+    }
+    var finish = try (try cap.finish_stream(io)).send(io);
+    defer finish.deinit(io);
+    try testing.expectEqual(0, impl.i_sum);
+    cap.raw.release(io);
+
+    for (0..2) |_| {
+        try settle(io, &pair, 1);
+        try testing.expect(!impl.running_i.?.is_canceled());
+        impl.fulfill(io);
+    }
+    var response = try finish.wait(io);
+    try testing.expectEqual(579, (try response.results()).get_total_i());
+    try settle(io, &pair, 0);
+}
+
 // Every record at its largest builds into a record buffer, and reads back.
 test "records fit their buffer" {
     const Vat = rpc.Vat;
@@ -4620,4 +5062,32 @@ test "peer that stops reading is aborted" {
 
 test "shutdown ends writers" {
     for (drivers) |driver| try test_shutdown_ends_writers(driver);
+}
+
+test "Streaming calls block subsequent calls" {
+    for (drivers) |driver| try test_streaming_blocks_later_calls(driver);
+}
+
+test "Streaming calls can be canceled" {
+    for (drivers) |driver| try test_streaming_can_be_canceled(driver);
+}
+
+test "Streaming call throwing cascades to following calls" {
+    for (drivers) |driver| try test_streaming_failure_cascades(driver);
+}
+
+test "Streaming over RPC" {
+    for (drivers) |driver| try test_streaming_over_rpc(driver);
+}
+
+test "Streaming over RPC no premature cancellation when client dropped" {
+    for (drivers) |driver| try test_streaming_survives_dropped_client(driver);
+}
+
+test "Streaming over a chain of local and remote RPC calls" {
+    for (drivers) |driver| try test_streaming_over_a_chain(driver);
+}
+
+test "Streaming over RPC then unwrap with CapabilitySet" {
+    for (drivers) |driver| try test_streaming_then_unwrap(driver);
 }

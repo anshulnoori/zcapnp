@@ -8,6 +8,8 @@
 //                                 the same, for TestTailCallerImpl
 //   testpeer pipeline-server, testpeer pipeline-client
 //                                 the same, for TestPipelineImpl
+//   testpeer stream-server, testpeer stream-client
+//                                 the same, for TestStreaming
 //
 // The client's scenarios are ports of rpc-test.c++ cases that a TestMoreStuff
 // bootstrap can carry; test/interop/testpeer.zig runs the same ones.
@@ -243,6 +245,76 @@ int runPipelineClient(const char* address) {
   return 0;
 }
 
+// Serves TestStreaming: each stream call ends on a later turn, so the calls
+// after it wait, and doStreamJ(0) fails, which fails every later call.
+class StreamingServer final: public test::TestStreaming::Server {
+public:
+  kj::Promise<void> doStreamI(DoStreamIContext context) override {
+    uint i = context.getParams().getI();
+    return kj::evalLater([this, i]() { iSum += i; });
+  }
+
+  kj::Promise<void> doStreamJ(DoStreamJContext context) override {
+    uint j = context.getParams().getJ();
+    if (j == 0) return KJ_EXCEPTION(FAILED, "stream failure requested");
+    return kj::evalLater([this, j]() { jSum += j; });
+  }
+
+  kj::Promise<void> finishStream(FinishStreamContext context) override {
+    auto results = context.getResults();
+    results.setTotalI(iSum);
+    results.setTotalJ(jSum);
+    return kj::READY_NOW;
+  }
+
+private:
+  uint iSum = 0;
+  uint jSum = 0;
+};
+
+constexpr uint streamCount = 1000;
+
+bool streamThrows(kj::Promise<void>&& promise, kj::WaitScope& waitScope) {
+  return promise.then([]() { return false; }, [](kj::Exception&&) { return true; })
+      .wait(waitScope);
+}
+
+// Streams doStreamI(1) to doStreamI(streamCount) under flow control, then
+// checks the server ran them all, in order, before finishStream. Then
+// doStreamJ(0) fails, and so do the calls after it.
+int runStreamClient(const char* address) {
+  capnp::EzRpcClient rpc(address);
+  auto& waitScope = rpc.getWaitScope();
+  auto client = rpc.getMain<test::TestStreaming>();
+  {
+    uint total = 0;
+    for (uint i = 1; i <= streamCount; i++) {
+      auto req = client.doStreamIRequest();
+      req.setI(i);
+      req.send().wait(waitScope);
+      total += i;
+    }
+    auto response = client.finishStreamRequest().send().wait(waitScope);
+    KJ_ASSERT(response.getTotalI() == total, response.getTotalI(), total);
+    KJ_ASSERT(response.getTotalJ() == 0);
+    pass("stream");
+  }
+  {
+    auto req = client.doStreamJRequest();
+    req.setJ(0);
+    // The window may let it go on before the server fails it.
+    streamThrows(req.send(), waitScope);
+    kj::Promise<capnp::Response<test::TestStreaming::FinishStreamResults>> finish =
+        client.finishStreamRequest().send();
+    KJ_ASSERT(throws(kj::mv(finish), waitScope));
+    auto again = client.doStreamIRequest();
+    again.setI(1);
+    KJ_ASSERT(streamThrows(again.send(), waitScope));
+    pass("stream failure");
+  }
+  return 0;
+}
+
 int runServer(const char* address, kj::Own<capnp::Capability::Server> main) {
   capnp::EzRpcServer server(kj::mv(main), address);
   auto& waitScope = server.getWaitScope();
@@ -271,6 +343,8 @@ int main(int argc, const char* argv[]) {
     return runServer(argv[2], kj::heap<TestPipelineImpl>(callCount));
   }
   if (mode == "pipeline-client") return runPipelineClient(argv[2]);
+  if (mode == "stream-server") return runServer(argv[2], kj::heap<StreamingServer>());
+  if (mode == "stream-client") return runStreamClient(argv[2]);
   std::cerr << "usage: testpeer MODE HOST:PORT" << std::endl;
   return 1;
 }

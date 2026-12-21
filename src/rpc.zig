@@ -163,6 +163,11 @@ pub const Server = struct {
     }
 };
 
+/// Whether `M` is a `-> stream` method: capnpc-zig marks those.
+fn is_stream(comptime M: type) bool {
+    return @hasDecl(M, "is_stream") and M.is_stream;
+}
+
 /// `Interface` and every interface it extends, each once.
 fn interfaces_of(comptime Interface: type) []const type {
     comptime {
@@ -204,6 +209,7 @@ fn dispatch_method(
             const M = I.methods[id];
             comptime assert(M.id == id);
             if (!@hasDecl(Impl, M.name)) return error.Unimplemented;
+            ctx.stream = comptime is_stream(M);
             return @field(Impl, M.name)(self, .{ .ctx = ctx });
         },
         else => return error.Unimplemented,
@@ -225,6 +231,19 @@ pub fn Request(comptime M: type) type {
 
         pub fn send(self: Self, io: Io) Error!Promise(M) {
             return .{ .raw = try self.raw.send(io) };
+        }
+
+        /// Sends a call to a `-> stream` method and returns once there is
+        /// room for more: when the calls in flight through the capability
+        /// fit its window, or, for a server in this vat, when the call ends.
+        /// The call goes on if the sender is canceled meanwhile. Fails when
+        /// the call failed, or an earlier stream call through the same
+        /// capability did.
+        pub fn send_stream(self: Self, io: Io) Error!void {
+            if (comptime !is_stream(M)) {
+                @compileError(M.name ++ " is not a `-> stream` method; use `send`");
+            }
+            return self.raw.send_stream(io);
         }
 
         pub fn deinit(self: Self, io: Io) void {
