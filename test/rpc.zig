@@ -750,6 +750,187 @@ fn test_call_broken_promise(driver: Driver) !void {
     _ = try sequence_of(io, &sequence);
 }
 
+/// `EmbargoUnwrap`: unwrapping a capability waits behind the embargo, as a
+/// call does, so it sees the server only after the calls made before it.
+fn test_embargo_unwrap(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var order: TestCallOrderImpl = .{};
+    const cap = try pair.client.vat.local_client(io, rpc.Server.of(t.TestCallOrder, &order));
+    var early = try call_sequence(io, .{ .raw = client.raw }, 0);
+    var echo_request = try client.echo(io);
+    try (try echo_request.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    var echo = try echo_request.send(io);
+    defer echo.deinit(io);
+    const pipeline = try echo.pipeline().get_cap(io);
+    defer pipeline.raw.release(io);
+
+    var calls: [6]CallSequence = undefined;
+    calls[0] = try call_sequence(io, pipeline, 0);
+    calls[1] = try call_sequence(io, pipeline, 1);
+    _ = try sequence_of(io, &early);
+    calls[2] = try call_sequence(io, pipeline, 2);
+    // C++ asks before the first call and relies on its single thread to
+    // return the echo only later. Here the echo may already be back, so
+    // the probe goes after the calls it must not overtake: behind the
+    // embargo if there is one, or behind the calls themselves.
+    var unwrap = try io.concurrent(unwrap_count, .{ io, pipeline.raw, &order });
+    _ = try echo.wait(io);
+    calls[3] = try call_sequence(io, pipeline, 3);
+    calls[4] = try call_sequence(io, pipeline, 4);
+    calls[5] = try call_sequence(io, pipeline, 5);
+    for (&calls, 0..) |*call, i| try testing.expectEqual(i, try sequence_of(io, call));
+    const unwrapped_at = try unwrap.await(io);
+    try testing.expect(unwrapped_at >= 3);
+}
+
+/// The call count of `order` when `cap` unwraps to it.
+fn unwrap_count(io: Io, cap: rpc.Client, order: *TestCallOrderImpl) !u32 {
+    const server = (try cap.local_server(io)) orelse return error.NotLocal;
+    if (server.ptr != @as(*anyopaque, order)) return error.NotLocal;
+    return @atomicLoad(u32, &order.count, .monotonic);
+}
+
+/// `CapabilityServerSet` in `capability-test.c++`: a client unwraps to its
+/// server once it resolves to it, and to nothing when it leads elsewhere.
+fn test_capability_server_set(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+    const vat = &pair.client.vat;
+
+    var target: TestInterfaceImpl = .{ .call_count = &count };
+    const local = try vat.local_client(io, rpc.Server.of(TestInterface, &target));
+    defer local.release(io);
+    try testing.expectEqual(@as(*anyopaque, &target), (try local.local_server(io)).?.ptr);
+    // A capability the peer hosts is not local.
+    try testing.expectEqual(null, try client.raw.local_server(io));
+    try testing.expectEqual(null, try (rpc.Client{}).local_server(io));
+
+    // A promise unwraps once it resolves.
+    const promise = try rpc.new_promise(TestInterface.Client, vat);
+    defer promise.client.raw.release(io);
+    var unwrap = try io.concurrent(client_local_server, .{ io, promise.client.raw });
+    promise.resolver.resolve(io, local);
+    try testing.expectEqual(@as(*anyopaque, &target), (try unwrap.await(io)).?.ptr);
+
+    // So does a capability sent to the peer and back, once it returns.
+    var echo_request = try client.echo(io);
+    try (try echo_request.params()).set_cap(.{ .raw = local });
+    var echo = try echo_request.send(io);
+    defer echo.deinit(io);
+    const pipeline = try echo.pipeline().get_cap(io);
+    defer pipeline.raw.release(io);
+    try testing.expectEqual(@as(*anyopaque, &target), (try pipeline.raw.local_server(io)).?.ptr);
+}
+
+fn client_local_server(io: Io, c: rpc.Client) rpc.Error!?rpc.Server {
+    return c.local_server(io);
+}
+
+/// `ReleaseOnCancel`: capabilities in a `Return` that crosses the caller's
+/// `Finish` are not leaked. The `Finish` asks the callee to release them
+/// (`releaseResultCaps`), so the caller neither imports them nor sends a
+/// `Release` for them. C++ times the crossing with two turns of its event
+/// loop; here the peer is driven by hand, so it always crosses.
+fn test_release_on_cancel(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: t.TestMoreStuff.Client = .{
+        .raw = try raw.node.vat.bootstrap(io, raw.session),
+    };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+
+    var promise = try (try client.get_handle(io)).send(io);
+    const question = try raw.next_call();
+    const before = try raw.sync(io, 0);
+    promise.deinit(io);
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() != .finish) continue;
+        const finish = try root.get_finish();
+        if (finish.get_question_id() != question) continue;
+        try testing.expect(finish.get_release_result_caps());
+        break;
+    }
+    try raw.send_return_cap(io, &minter, question, .{ .sender_hosted = 9 });
+    const after = try raw.sync(io, 0);
+    try testing.expect(after.clients <= before.clients);
+    // A probe: nothing about export 9 comes before its reply.
+    try raw.send_bootstrap(io, 0);
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        try testing.expect(root.which() != .release);
+        if (root.which() == .@"return") break;
+    }
+}
+
+fn test_send_twice(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var destroyed: Destructor = .{};
+    const cap = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &destroyed));
+    {
+        var request = try client.call_foo(io);
+        try (try request.params()).set_cap(.{ .raw = cap });
+        var call = try request.send(io);
+        defer call.deinit(io);
+        var response = try call.wait(io);
+        try testing.expectEqualStrings("bar", try (try response.results()).get_s());
+    }
+    var sequence = try call_sequence(io, .{ .raw = client.raw }, 1);
+    try testing.expectEqual(1, try sequence_of(io, &sequence));
+    {
+        var request = try client.call_foo(io);
+        var request2 = try client.call_foo(io);
+        try (try request.params()).set_cap(.{ .raw = cap });
+        try (try request2.params()).set_cap(.{ .raw = cap });
+        cap.release(io);
+        var call = try request.send(io);
+        defer call.deinit(io);
+        var call2 = try request2.send(io);
+        defer call2.deinit(io);
+        var response = try call.wait(io);
+        try testing.expectEqualStrings("bar", try (try response.results()).get_s());
+        var response2 = try call2.wait(io);
+        try testing.expectEqualStrings("bar", try (try response2.results()).get_s());
+    }
+    // The server's tasks release `cap` after they return "bar".
+    try impl.tasks.await(io);
+    try settle(io, &pair, 0);
+    try testing.expect(destroyed.released.load(.acquire));
+}
+
 fn test_embargo_error(driver: Driver) !void {
     const io = testing.io;
     var count: Counter = .init(0);
@@ -909,6 +1090,15 @@ const Destructor = struct {
     released: std.atomic.Value(bool) = .init(false),
 
     pub const partial = true;
+
+    /// `TestCapDestructor` in `test-util.c++` answers `foo` as
+    /// `TestInterfaceImpl` does.
+    pub fn foo(self: *Destructor, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = self;
+        const params = try call.params();
+        if (params.get_i() != 123 or !params.get_j()) return error.Failed;
+        try (try call.results()).set_x("foo");
+    }
 
     pub fn release(self: *Destructor) void {
         self.released.store(true, .release);
@@ -2793,6 +2983,22 @@ test "PromiseResolve" {
 
 test "CallBrokenPromise" {
     for (drivers) |driver| try test_call_broken_promise(driver);
+}
+
+test "EmbargoUnwrap" {
+    for (drivers) |driver| try test_embargo_unwrap(driver);
+}
+
+test "CapabilityServerSet" {
+    for (drivers) |driver| try test_capability_server_set(driver);
+}
+
+test "ReleaseOnCancel" {
+    for (drivers) |driver| try test_release_on_cancel(driver);
+}
+
+test "SendTwice" {
+    for (drivers) |driver| try test_send_twice(driver);
 }
 
 test "EmbargoError" {

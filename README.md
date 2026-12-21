@@ -123,6 +123,8 @@ Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
 `rpc.new_promise(C, vat)` makes a promise capability and its resolver.
 Calls to the promise, local or from a peer it was passed to, wait until
 `resolve` or `reject` runs, then go to the resolution in order.
+`Client.local_server(io)` unwraps a client to the server in this program
+it leads to, once it resolves, as C++'s `CapabilityServerSet` does.
 
 Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
 `concurrent`. On Linux, `rpc.UringDriver` runs the actor and every

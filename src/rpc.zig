@@ -77,6 +77,15 @@ pub const Client = struct {
         vat.client_release(io, self);
     }
 
+    /// The server in this program this client leads to, once it resolves
+    /// and every call made through it before has been delivered, or null
+    /// when it leads to a peer or is broken. As `CapabilityServerSet`
+    /// does in C++, compare the result's `ptr` with servers you own.
+    pub fn local_server(self: Client, io: Io) Error!?Server {
+        const vat = self.vat orelse return null;
+        return vat.local_server(io, self);
+    }
+
     /// Starts a call of method `M` on this client.
     pub fn request(self: Client, io: Io, comptime M: type) Error!Request(M) {
         const vat = self.vat orelse return error.NullCapability;

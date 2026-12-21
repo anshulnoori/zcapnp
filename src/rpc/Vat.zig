@@ -323,6 +323,15 @@ pub const Slot = struct {
     /// Whether `reader` is set. Once it is, only copies of it are read, so
     /// tasks reading results never race the actor.
     reader_ready: bool = false,
+    /// Set for a probe instead of a call: see `local_server`.
+    probe: ?*Probe = null,
+};
+
+/// What `local_server` waits on: a probe routed like a call, which stops
+/// where a call would run or leave this vat.
+const Probe = struct {
+    server: ?Server = null,
+    event: Io.Event = .unset,
 };
 
 pub const WireTarget = union(enum) {
@@ -1434,6 +1443,24 @@ fn resolve_local(vat: *Vat, node: Client, to: Client) void {
     vat.client_unref(node);
 }
 
+/// The server in this vat that `c` leads to once it resolves and every
+/// call made to it before has been delivered, or null when it leads
+/// anywhere else. Waits for promises, pipelines, and embargoes on the way,
+/// as a call would. Any task but the actor's.
+pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
+    if (c.is_null()) return null;
+    var probe: Probe = .{};
+    const index = try vat.take_big(io);
+    vat.slot_build(index);
+    vat.slots[index].probe = &probe;
+    vat.slots[index].target = c.dup();
+    // The probe points here until the actor finishes it, so this waits
+    // even when canceled.
+    vat.post_uncancelable(io, .{ .call = index });
+    probe.event.waitUncancelable(io);
+    return probe.server;
+}
+
 /// A client for the bootstrap capability of the peer on `session`. Any task.
 pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
     const p = try vat.promise_new_user(io);
@@ -1790,7 +1817,7 @@ fn finish_deferred(vat: *Vat, index: u32, failed: bool) void {
 fn start_call(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.state == .building);
-    vat.check_promise(slot.promise);
+    if (slot.probe == null) vat.check_promise(slot.promise);
     vat.deliver(index);
 }
 
@@ -1801,6 +1828,7 @@ fn deliver(vat: *Vat, index: u32) void {
     const at = vat.walk(vat.slots[index].target.index);
     const e = &vat.clients[at];
     if (e.embargo != null) return vat.list_push(&e.queued, index);
+    if (vat.slots[index].probe != null) return vat.deliver_probe(index, at);
     switch (e.kind) {
         .free, .forward => unreachable,
         .promise => return vat.list_push(&e.queued, index),
@@ -1829,8 +1857,37 @@ fn deliver(vat: *Vat, index: u32) void {
     }
 }
 
+/// A probe reached node `at`, past every embargo: it ends at a local
+/// server or anything not local, and waits behind promises that will
+/// resolve, as calls do.
+fn deliver_probe(vat: *Vat, index: u32, at: u32) void {
+    const e = &vat.clients[at];
+    switch (e.kind) {
+        .free, .forward => unreachable,
+        .promise => vat.list_push(&e.queued, index),
+        .local => |server| vat.finish_probe(index, server),
+        .broken => vat.finish_probe(index, null),
+        // A promise the peer hosts resolves with a `Resolve`.
+        .import => |imp| if (imp.promise)
+            vat.list_push(&e.queued, index)
+        else
+            vat.finish_probe(index, null),
+        .pipeline => |pl| vat.list_push(&vat.promises[pl.promise].queued, index),
+    }
+}
+
+fn finish_probe(vat: *Vat, index: u32, server: ?Server) void {
+    const slot = &vat.slots[index];
+    const probe = slot.probe.?;
+    slot.probe = null;
+    probe.server = server;
+    vat.slot_unref(index);
+    probe.event.set(vat.io);
+}
+
 /// Fails a call before it ran, and frees its slot.
 fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
+    if (vat.slots[index].probe != null) return vat.finish_probe(index, null);
     const p = vat.slots[index].promise.index;
     vat.promises[p].route = .local;
     vat.complete(p, none, failure);
@@ -2951,7 +3008,10 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     }
     // The entry no longer refers to the import, so return it to the peer.
     vat.import_drop(imp);
-    if (e.embargo == null) vat.export_resolved(index);
+    if (e.embargo != null) return;
+    // Probes waited here for the resolution: see `deliver_probe`.
+    vat.redeliver(&e.queued);
+    vat.export_resolved(index);
 }
 
 /// Client `index` resolved: exports of it as a promise tell their peers.
@@ -3047,6 +3107,10 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     var imports = s.imports.valueIterator();
     while (imports.next()) |c| vat.clients[c.*].kind = .{ .broken = failure };
+    // Probes waiting for a promise now see it broken. Each import is broken
+    // first, so a node freed here never removes one from the map.
+    imports = s.imports.valueIterator();
+    while (imports.next()) |c| vat.redeliver(&vat.clients[c.*].queued);
     s.imports.clearRetainingCapacity();
     // Lifting an embargo or dropping an export can free other nodes, but
     // never adds one to this session. Nodes its messages made may outlive
