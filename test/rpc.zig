@@ -4371,12 +4371,25 @@ fn test_peer_that_stops_reading_is_aborted(driver: Driver) !void {
     // Each `Return` is several times the `Bootstrap` it answers, so the
     // replies fill both socket buffers long before the requests do. Each
     // question is finished at once, so the vat keeps no answers, and its
-    // replies are `Return`s, not `overloaded`.
+    // replies are `Return`s, not `overloaded`. The two messages are built
+    // once and go out in large writes: a write each would cost a packet
+    // each, since the stream sends without delay.
+    var buffer: [64 * 1024]u8 = undefined;
+    var w = raw.stream.writer(io, &buffer);
+    var bootstrap_msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer bootstrap_msg.deinit();
+    const bootstrap = try (try bootstrap_msg.init_root(rpc.wire.Message)).init_bootstrap();
+    var finish_msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer finish_msg.deinit();
+    const finish = try (try finish_msg.init_root(rpc.wire.Message)).init_finish();
     var sent: u32 = 0;
     while (sent < 200_000) : (sent += 1) {
-        raw.send_bootstrap(io, sent) catch break;
-        raw.send_finish(io, sent, false) catch break;
+        bootstrap.set_question_id(sent);
+        capnp.write_message(&w.interface, &bootstrap_msg) catch break;
+        finish.set_question_id(sent);
+        capnp.write_message(&w.interface, &finish_msg) catch break;
     }
+    w.interface.flush() catch {};
     var returns: u32 = 0;
     while (try raw.next()) |m| {
         var reply = m;
