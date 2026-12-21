@@ -4,10 +4,12 @@
 //!
 //!     testpeer server [--uring] 127.0.0.1:0   prints "Listening on port N..."
 //!     testpeer client [--uring] 127.0.0.1:N   prints PASS for each scenario
+//!     testpeer tail-server, testpeer tail-client   the same, for
+//!                                     TestTailCallerImpl
 //!
 //! The scenarios are ports of rpc-test.c++ cases: Basic, Embargo,
 //! PromiseResolve, CallBrokenPromise, EmbargoNull, SendTwice, and a method
-//! that throws.
+//! that throws; and, against a tail caller, TailCall and TailCallCancel.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,6 +22,8 @@ const t = @import("test_schema");
 const TestInterface = t.TestInterface;
 const TestCallOrder = t.TestCallOrder;
 const MoreStuff = t.TestMoreStuff;
+const TailCaller = t.TestTailCaller;
+const TailCallee = t.TestTailCallee;
 const Counter = std.atomic.Value(u32);
 
 const options: rpc.Options = .{
@@ -38,13 +42,25 @@ pub fn main(init: std.process.Init) !void {
     const driver: Driver = if (uring) .uring else .io;
     if (args.len == 4 and driver != .uring) return usage();
     const address = try parse_address(args[args.len - 1]);
-    if (std.mem.eql(u8, args[1], "server")) return serve(io, address, driver);
-    if (std.mem.eql(u8, args[1], "client")) return run_client(io, address, driver);
+    const mode = args[1];
+    if (std.mem.eql(u8, mode, "server")) {
+        var impl: TestMoreStuffImpl = .{ .io = io };
+        return serve(io, address, driver, rpc.Server.of(MoreStuff, &impl));
+    }
+    if (std.mem.eql(u8, mode, "client")) return run_client(io, address, driver);
+    if (std.mem.eql(u8, mode, "tail-server")) {
+        var impl: TestTailCallerImpl = .{ .io = io };
+        return serve(io, address, driver, rpc.Server.of(TailCaller, &impl));
+    }
+    if (std.mem.eql(u8, mode, "tail-client")) return run_tail_client(io, address, driver);
     return usage();
 }
 
 fn usage() error{Usage} {
-    std.debug.print("usage: testpeer (server|client) [--uring] HOST:PORT\n", .{});
+    std.debug.print(
+        "usage: testpeer (server|client|tail-server|tail-client) [--uring] HOST:PORT\n",
+        .{},
+    );
     return error.Usage;
 }
 
@@ -222,10 +238,25 @@ fn call_foo_on(io: Io, cap: TestInterface.Client) !void {
     if (!std.mem.eql(u8, "foo", try (try response.results()).get_x())) return error.Failed;
 }
 
-fn serve(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
-    var impl: TestMoreStuffImpl = .{ .io = io };
+/// `TestTailCallerImpl` in `test-util.c++`: tail-calls `foo` on its callee.
+const TestTailCallerImpl = struct {
+    io: Io,
+
+    pub fn foo(self: *TestTailCallerImpl, call: rpc.Call(TailCaller.Methods.foo)) rpc.Error!void {
+        const params = try call.params();
+        const callee = (try params.get_callee()).raw;
+        const request = try call.tail_request(callee, TailCallee.Methods.foo);
+        errdefer request.deinit(self.io);
+        const tail_params = try request.params();
+        tail_params.set_i(params.get_i());
+        try tail_params.set_t("from TestTailCaller");
+        call.tail_call(request);
+    }
+};
+
+fn serve(io: Io, address: Io.net.IpAddress, driver: Driver, bootstrap: rpc.Server) !void {
     var o = options;
-    o.bootstrap = rpc.Server.of(MoreStuff, &impl);
+    o.bootstrap = bootstrap;
     var node: Node = .{ .driver = driver };
     try node.start(io, o);
     var listener = try address.listen(io, .{ .reuse_address = true });
@@ -278,6 +309,117 @@ fn run_client(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
         try out.interface.print("PASS {s}\n", .{scenario.name});
         try out.interface.flush();
     }
+}
+
+fn run_tail_client(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
+    var node: Node = .{ .driver = driver };
+    try node.start(io, options);
+    defer node.stop(io);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    const session = try node.attach(io, stream);
+    const caller: TailCaller.Client = .{ .raw = try node.vat.bootstrap(io, session) };
+    defer caller.raw.release(io);
+    var out_buffer: [256]u8 = undefined;
+    var out = Io.File.stdout().writer(io, &out_buffer);
+    const Scenario = struct {
+        name: []const u8,
+        run: *const fn (*rpc.Vat, Io, TailCaller.Client) anyerror!void,
+    };
+    const scenarios = [_]Scenario{
+        .{ .name = "tail call", .run = tail_call },
+        .{ .name = "tail call cancel", .run = tail_call_cancel },
+    };
+    for (scenarios) |scenario| {
+        scenario.run(&node.vat, io, caller) catch |err| {
+            std.debug.print("FAIL {s}: {t}\n", .{ scenario.name, err });
+            return err;
+        };
+        try out.interface.print("PASS {s}\n", .{scenario.name});
+        try out.interface.flush();
+    }
+}
+
+/// `TestTailCalleeImpl` in `test-util.c++`: echoes its params, with a fresh
+/// call order capability.
+const TestTailCalleeImpl = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    count: Counter = .init(0),
+    order: TestCallOrderImpl = .{},
+
+    pub fn foo(self: *TestTailCalleeImpl, call: rpc.Call(TailCallee.Methods.foo)) rpc.Error!void {
+        _ = self.count.fetchAdd(1, .monotonic);
+        const params = try call.params();
+        const results = try call.results();
+        results.set_i(@bitCast(params.get_i()));
+        try results.set_t(try params.get_t());
+        const c = try self.vat.local_client(self.io, rpc.Server.of(TestCallOrder, &self.order));
+        defer c.release(self.io);
+        try results.set_c(.{ .raw = c });
+    }
+};
+
+/// `TestHangingTailCallee` in `rpc-test.c++`: never returns, until the
+/// client sees it canceled and fails it.
+const HangingTailCallee = struct {
+    count: Counter = .init(0),
+    deferred: ?rpc.Deferred(TailCallee.Methods.foo) = null,
+
+    pub fn foo(self: *HangingTailCallee, call: rpc.Call(TailCallee.Methods.foo)) rpc.Error!void {
+        self.deferred = call.defer_return();
+        _ = self.count.fetchAdd(1, .release);
+    }
+};
+
+/// `Rpc.TailCall`.
+fn tail_call(vat: *rpc.Vat, io: Io, caller: TailCaller.Client) !void {
+    var callee_impl: TestTailCalleeImpl = .{ .io = io, .vat = vat };
+    const callee = try vat.local_client(io, rpc.Server.of(TailCallee, &callee_impl));
+    var request = try caller.foo(io);
+    (try request.params()).set_i(456);
+    try (try request.params()).set_callee(.{ .raw = callee });
+    callee.release(io);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    const c = try promise.pipeline().get_c(io);
+    defer c.raw.release(io);
+    var call0 = try call_sequence(io, c, 0);
+    var response = try promise.wait(io);
+    const results = try response.results();
+    if (results.get_i() != 456) return error.Failed;
+    if (!std.mem.eql(u8, "from TestTailCaller", try results.get_t())) return error.Failed;
+    var call1 = try call_sequence(io, c, 1);
+    if (try sequence_of(io, &call0) != 0) return error.OutOfOrder;
+    if (try sequence_of(io, &call1) != 1) return error.OutOfOrder;
+    var call2 = try call_sequence(io, try results.get_c(), 2);
+    if (try sequence_of(io, &call2) != 2) return error.OutOfOrder;
+    if (callee_impl.count.load(.monotonic) != 1) return error.Failed;
+}
+
+/// `Rpc.TailCallCancel`: dropping the call cancels its tail call here.
+fn tail_call_cancel(vat: *rpc.Vat, io: Io, caller: TailCaller.Client) !void {
+    var callee_impl: HangingTailCallee = .{};
+    const callee = try vat.local_client(io, rpc.Server.of(TailCallee, &callee_impl));
+    var request = try caller.foo(io);
+    try (try request.params()).set_callee(.{ .raw = callee });
+    callee.release(io);
+    var promise = try request.send(io);
+    try wait_until(io, &callee_impl, false);
+    promise.deinit(io);
+    try wait_until(io, &callee_impl, true);
+    if (callee_impl.count.load(.monotonic) != 1) return error.Failed;
+    callee_impl.deferred.?.fail(io, .init(.failed, "canceled"));
+}
+
+/// Waits up to ten seconds for the callee to be called, or canceled.
+fn wait_until(io: Io, callee: *HangingTailCallee, canceled: bool) !void {
+    for (0..10_000) |_| {
+        if (callee.count.load(.acquire) == 1) {
+            if (callee.deferred.?.is_canceled() == canceled) return;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.Timeout;
 }
 
 fn call_sequence(io: Io, cap: TestCallOrder.Client, expected: u32) !rpc.Promise(TestCallOrder.Methods.get_call_sequence) {

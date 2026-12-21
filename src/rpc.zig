@@ -217,6 +217,7 @@ pub fn Request(comptime M: type) type {
         raw: Vat.RawRequest,
 
         const Self = @This();
+        pub const Method = M;
 
         pub fn params(self: Self) Error!M.Params.Builder {
             return capnp.get_as(M.Params, try self.raw.content());
@@ -311,6 +312,23 @@ pub fn Call(comptime M: type) type {
             return capnp.get_as(M.Results, try self.ctx.results_content(null));
         }
 
+        /// Starts the call this method ends with, to method `N` of
+        /// `target`: fill in its params, then pass it to `tail_call`, or
+        /// `deinit` it. Fails with `Overloaded` when no message slot is
+        /// free, since the method may not wait.
+        pub fn tail_request(self: Self, target: Client, comptime N: type) Error!Request(N) {
+            comptime check_tail(M, N);
+            return .{ .raw = try self.ctx.tail_request(target, N.interface_id, N.id) };
+        }
+
+        /// Ends the method with `request`, from `tail_request`: the caller
+        /// gets its results, and its calls pipelined on this one go to it.
+        /// Return without writing results; the method may not defer too.
+        pub fn tail_call(self: Self, request: anytype) void {
+            comptime check_tail(M, @TypeOf(request).Method);
+            self.ctx.tail_call(request.raw);
+        }
+
         /// Keeps the call open after the method returns, to finish it from
         /// another task with the returned handle.
         pub fn defer_return(self: Self) Deferred(M) {
@@ -322,6 +340,15 @@ pub fn Call(comptime M: type) type {
             return self.ctx.is_canceled();
         }
     };
+}
+
+/// A tail call hands its results to the caller as they are, so method `N`
+/// must have method `M`'s results type, as in C++.
+fn check_tail(comptime M: type, comptime N: type) void {
+    if (N.Results != M.Results) {
+        @compileError("a tail call from " ++ @typeName(M) ++ " must have its results type, not " ++
+            @typeName(N.Results));
+    }
 }
 
 /// A call whose method returned without finishing it.
@@ -341,6 +368,13 @@ pub fn Deferred(comptime M: type) type {
 
         pub fn finish(self: *Self, io: Io) void {
             self.raw.finish(io, null);
+        }
+
+        /// Ends the call with `request`, from `Client.request`, as
+        /// `Call.tail_call` does. Use the handle no further.
+        pub fn tail_call(self: *Self, io: Io, request: anytype) void {
+            comptime check_tail(M, @TypeOf(request).Method);
+            self.raw.tail_call(io, request.raw);
         }
 
         pub fn fail(self: *Self, io: Io, failure: Failure) void {

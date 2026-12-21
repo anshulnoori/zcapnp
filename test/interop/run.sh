@@ -80,4 +80,17 @@ for driver in "" --uring; do
   pair "test peer: c++ client, zig server ($d)" "$p server $driver" "$peer/testpeer client" 7
   pair "test peer: zig client ($d), zig server ($d)" "$p server $driver" "$p client $driver" 7
 done
+
+# Two tail-call scenarios, against a peer serving TestTailCallerImpl.
+pair "tail peer: c++ client, c++ server" "$peer/testpeer tail-server" "$peer/testpeer tail-client" 2
+for driver in "" --uring; do
+  d=${driver:-std.Io}
+  d=${d#--}
+  pair "tail peer: zig client ($d), c++ server" \
+    "$peer/testpeer tail-server" "$p tail-client $driver" 2
+  pair "tail peer: c++ client, zig server ($d)" \
+    "$p tail-server $driver" "$peer/testpeer tail-client" 2
+  pair "tail peer: zig client ($d), zig server ($d)" \
+    "$p tail-server $driver" "$p tail-client $driver" 2
+done
 echo "interop passed"

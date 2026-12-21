@@ -4,11 +4,14 @@
 //
 //   testpeer server 127.0.0.1:0   prints "Listening on port N..."
 //   testpeer client 127.0.0.1:N   prints PASS for each scenario
+//   testpeer tail-server 127.0.0.1:0, testpeer tail-client 127.0.0.1:N
+//                                 the same, for TestTailCallerImpl
 //
 // The client's scenarios are ports of rpc-test.c++ cases that a TestMoreStuff
 // bootstrap can carry; test/interop/testpeer.zig runs the same ones.
 
 #include <capnp/ez-rpc.h>
+#include <kj/async-io.h>
 #include <kj/debug.h>
 #include <iostream>
 #include "test-util.h"
@@ -18,6 +21,8 @@ namespace {
 using capnp::_::TestCallOrderImpl;
 using capnp::_::TestInterfaceImpl;
 using capnp::_::TestMoreStuffImpl;
+using capnp::_::TestTailCalleeImpl;
+using capnp::_::TestTailCallerImpl;
 namespace test = capnp::_::test;
 
 capnp::RemotePromise<test::TestCallOrder::GetCallSequenceResults> getCallSequence(
@@ -143,10 +148,80 @@ int runClient(const char* address) {
   return 0;
 }
 
-int runServer(const char* address) {
-  int callCount = 0;
-  int handleCount = 0;
-  capnp::EzRpcServer server(kj::heap<TestMoreStuffImpl>(callCount, handleCount), address);
+// `TestHangingTailCallee` in rpc-test.c++.
+class TestHangingTailCallee final: public test::TestTailCallee::Server {
+public:
+  TestHangingTailCallee(int& callCount, int& cancelCount)
+      : callCount(callCount), cancelCount(cancelCount) {}
+
+  kj::Promise<void> foo(FooContext context) override {
+    ++callCount;
+    return kj::Promise<void>(kj::NEVER_DONE)
+        .attach(kj::defer([&cancelCount = cancelCount]() { ++cancelCount; }));
+  }
+
+private:
+  int& callCount;
+  int& cancelCount;
+};
+
+// Runs the event loop until `done` holds, for up to ten seconds.
+template <typename F>
+void waitUntil(capnp::EzRpcClient& rpc, F done) {
+  auto& timer = rpc.getIoProvider().getTimer();
+  for (int i = 0; i < 10000 && !done(); ++i) {
+    timer.afterDelay(1 * kj::MILLISECONDS).wait(rpc.getWaitScope());
+  }
+  KJ_ASSERT(done());
+}
+
+// The rpc-test.c++ cases TailCall and TailCallCancel, against a peer
+// serving TestTailCallerImpl.
+int runTailClient(const char* address) {
+  capnp::EzRpcClient rpc(address);
+  auto& waitScope = rpc.getWaitScope();
+  auto caller = rpc.getMain<test::TestTailCaller>();
+
+  {
+    int calleeCount = 0;
+    test::TestTailCallee::Client callee(kj::heap<TestTailCalleeImpl>(calleeCount));
+    auto request = caller.fooRequest();
+    request.setI(456);
+    request.setCallee(callee);
+    auto promise = request.send();
+    auto call0 = promise.getC().getCallSequenceRequest().send();
+    auto response = promise.wait(waitScope);
+    KJ_ASSERT(response.getI() == 456);
+    KJ_ASSERT(response.getT() == "from TestTailCaller");
+    auto call1 = promise.getC().getCallSequenceRequest().send();
+    KJ_ASSERT(call0.wait(waitScope).getN() == 0);
+    KJ_ASSERT(call1.wait(waitScope).getN() == 1);
+    auto call2 = response.getC().getCallSequenceRequest().send();
+    KJ_ASSERT(call2.wait(waitScope).getN() == 2);
+    KJ_ASSERT(calleeCount == 1);
+    pass("tail call");
+  }
+
+  {
+    int callCount = 0, cancelCount = 0;
+    test::TestTailCallee::Client callee(
+        kj::heap<TestHangingTailCallee>(callCount, cancelCount));
+    {
+      auto request = caller.fooRequest();
+      request.setCallee(callee);
+      auto promise = request.send();
+      waitUntil(rpc, [&]() { return callCount == 1; });
+      KJ_ASSERT(cancelCount == 0);
+    }
+    waitUntil(rpc, [&]() { return cancelCount == 1; });
+    KJ_ASSERT(callCount == 1);
+    pass("tail call cancel");
+  }
+  return 0;
+}
+
+int runServer(const char* address, kj::Own<capnp::Capability::Server> main) {
+  capnp::EzRpcServer server(kj::mv(main), address);
   auto& waitScope = server.getWaitScope();
   uint port = server.getPort().wait(waitScope);
   std::cout << "Listening on port " << port << "..." << std::endl;
@@ -157,11 +232,18 @@ int runServer(const char* address) {
 
 int main(int argc, const char* argv[]) {
   if (argc != 3) {
-    std::cerr << "usage: testpeer (server|client) HOST:PORT" << std::endl;
+    std::cerr << "usage: testpeer (server|client|tail-server|tail-client) HOST:PORT" << std::endl;
     return 1;
   }
-  if (kj::StringPtr(argv[1]) == "server") return runServer(argv[2]);
-  if (kj::StringPtr(argv[1]) == "client") return runClient(argv[2]);
-  std::cerr << "usage: testpeer (server|client) HOST:PORT" << std::endl;
+  int callCount = 0;
+  int handleCount = 0;
+  auto mode = kj::StringPtr(argv[1]);
+  if (mode == "server") {
+    return runServer(argv[2], kj::heap<TestMoreStuffImpl>(callCount, handleCount));
+  }
+  if (mode == "client") return runClient(argv[2]);
+  if (mode == "tail-server") return runServer(argv[2], kj::heap<TestTailCallerImpl>(callCount));
+  if (mode == "tail-client") return runTailClient(argv[2]);
+  std::cerr << "usage: testpeer (server|client|tail-server|tail-client) HOST:PORT" << std::endl;
   return 1;
 }

@@ -184,7 +184,14 @@ pub const Record = union(enum) {
     finish: struct { question: u32, release: bool },
     @"return": struct {
         id: u32,
-        result: union(enum) { empty, sent_elsewhere, canceled, failure: Failure },
+        result: union(enum) {
+            empty,
+            sent_elsewhere,
+            canceled,
+            failure: Failure,
+            /// The results are those of this vat's question to the peer.
+            take_from_other: u32,
+        },
         no_finish_needed: bool = false,
     },
     release: struct { id: u32, count: u32 },
@@ -214,6 +221,7 @@ pub const Record = union(enum) {
                     .sent_elsewhere => ret.set_results_sent_elsewhere(),
                     .canceled => ret.set_canceled(),
                     .failure => |*f| try write_exception(try ret.init_exception(), f),
+                    .take_from_other => |q| ret.set_take_from_other_question(q),
                 }
             },
             .release => |r| {
@@ -496,6 +504,11 @@ const PromiseEntry = struct {
         /// The peer sent `Finish` before the result: it gets `Return`
         /// with `canceled`, and the id stays taken until then.
         finished: bool = false,
+        /// The peer has the results from the tail call this vat sent it:
+        /// see `redirect_answer`. It gets no other `Return`.
+        redirected: bool = false,
+        /// A `takeFromOtherQuestion` named this answer.
+        taken: bool = false,
     } = null,
     /// The params of a call a local server is running.
     params: u32 = none,
@@ -510,6 +523,12 @@ const PromiseEntry = struct {
     /// The first of the pipeline clients on this promise: see
     /// `ClientEntry.pipeline_next`.
     pipelines: u32 = none,
+    /// The promise whose result this one takes: the tail call its method
+    /// ended with, or the answer a peer's `takeFromOtherQuestion` named.
+    /// Holds a reference to it.
+    tail: u32 = none,
+    /// The promise whose `tail` this one is.
+    tail_of: u32 = none,
 };
 
 const Question = struct {
@@ -517,6 +536,9 @@ const Question = struct {
     returned: bool = false,
     finish_sent: bool = false,
     no_finish_needed: bool = false,
+    /// A tail call sent with `sendResultsTo.yourself`: its `Return` carries
+    /// no results, and pipelined calls go on to the peer after it.
+    redirected: bool = false,
     /// Whether calls went out on its results that no embargo covers yet,
     /// and the node of the embargo that covers them meanwhile: see
     /// `embargo_forwarded`.
@@ -604,6 +626,8 @@ pub const Command = union(enum) {
     discard: u32,
     /// A deferred call finished. Its failure, if any, is in its promise.
     deferred_return: struct { promise: Handle, failed: bool },
+    /// A deferred call ended with the call built in `slot`: see `tail_start`.
+    tail: struct { promise: Handle, slot: u32 },
     frame: struct { session: u16, slot: u32 },
     written: u32,
     /// A driver took the session from the free list.
@@ -689,6 +713,10 @@ wakes: []Handle = &.{},
 wakes_count: u32 = 0,
 /// Whether a session has an abort waiting: see `Session.abort`.
 aborts_pending: bool = false,
+/// Tail calls to deliver once the actor finishes what it is doing, linked
+/// through their slots, so a chain of tail calls to local servers runs
+/// one at a time instead of each inside the last: see `tail_start`.
+tails: List = .{},
 /// Frames queued for every peer, and frames handled from them.
 frames_sent: u64 = 0,
 frames_received: u64 = 0,
@@ -931,6 +959,7 @@ pub fn inbox_pending(vat: *Vat) bool {
 /// Applies one command. Actor only.
 pub fn apply(vat: *Vat, command: Command) void {
     defer vat.run_aborts();
+    defer vat.run_tails();
     switch (command) {
         .call => |slot| vat.start_call(slot),
         .bootstrap => |b| {
@@ -945,6 +974,13 @@ pub fn apply(vat: *Vat, command: Command) void {
         .dropped => vat.drain_dropped(),
         .discard => |slot| vat.slot_unref(slot),
         .deferred_return => |d| vat.finish_deferred(d.promise.index, d.failed),
+        .tail => |t| {
+            vat.check_promise(t.promise);
+            assert(vat.deferred > 0);
+            vat.deferred -= 1;
+            vat.tail_start(t.promise.index, t.slot);
+            vat.promise_unref(t.promise.index);
+        },
         .frame => |f| vat.receive(f.session, f.slot),
         .written => |slot| vat.slot_written(slot),
         .open => |session| vat.open_session(session),
@@ -1456,7 +1492,14 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
 /// Adds pipeline `index` to its promise's list, or resolves it now when
 /// the promise is done. Actor only, once per pipeline.
 fn pipeline_link(vat: *Vat, index: u32) void {
-    const pl = vat.clients[index].kind.pipeline;
+    // A pipeline on a call that ended with a tail call is one on that call.
+    const pl = &vat.clients[index].kind.pipeline;
+    const end = vat.tail_end(pl.promise);
+    if (end != pl.promise) {
+        vat.promise_ref(end);
+        vat.promise_unref(pl.promise);
+        pl.promise = end;
+    }
     const p = &vat.promises[pl.promise];
     if (p.state == .done) return vat.resolve_pipeline(index);
     const e = &vat.clients[index];
@@ -1718,8 +1761,9 @@ fn promise_free_entry(vat: *Vat, index: u32) void {
     assert(p.refs.load(.acquire) == 0);
     assert(p.answer == null);
     assert(p.queued.is_empty());
-    // A local call still running holds a reference through its context.
-    assert(p.state == .done or p.route != .local);
+    // A local call still running holds a reference through its context,
+    // until it ends with a tail call: dropping it then cancels that.
+    assert(p.state == .done or p.route != .local or p.tail != none);
     if (p.route == .question) {
         vat.send_finish(index);
         if (!p.route.question.returned) return;
@@ -1735,6 +1779,19 @@ fn promise_free_now(vat: *Vat, index: u32) void {
     assert(p.route != .question or p.route.question.returned);
     assert(p.pipelines == none);
     assert(p.queue == null);
+    // The tail holds no reference back, so it never outlives this one.
+    assert(p.tail_of == none);
+    if (p.tail != none) {
+        const tail = &vat.promises[p.tail];
+        assert(tail.tail_of == index);
+        tail.tail_of = none;
+        // As in `rpc.c++`, a question that took a running answer's results
+        // owns that call: dropping it cancels the call.
+        if (tail.state == .pending and tail.answer != null and tail.answer.?.taken) {
+            @atomicStore(bool, &tail.canceled, true, .monotonic);
+        }
+        vat.promise_unref(p.tail);
+    }
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     p.state = .free;
@@ -1797,6 +1854,10 @@ fn queue_of(vat: *Vat, index: u32) *?*List {
 pub const RawRequest = struct {
     vat: *Vat,
     slot: u32,
+    /// Built by the actor for a tail call: see `CallContext.tail_request`.
+    /// It is never sent, and a discard frees it at once, since the actor
+    /// posting to its own inbox could wait forever.
+    actor: bool = false,
 
     /// The parameters' pointer in the message being built.
     pub fn content(self: RawRequest) Error!layout.PointerBuilder {
@@ -1806,6 +1867,7 @@ pub const RawRequest = struct {
 
     pub fn send(self: RawRequest, io: Io) Error!RawPromise {
         const vat = self.vat;
+        assert(!self.actor);
         // One reference for the caller, one for the call until it is routed.
         const p = vat.promise_new_user(io) catch |err| {
             self.discard(io);
@@ -1818,6 +1880,7 @@ pub const RawRequest = struct {
     }
 
     pub fn discard(self: RawRequest, io: Io) void {
+        if (self.actor) return self.vat.slot_unref(self.slot);
         self.vat.post_uncancelable(io, .{ .discard = self.slot });
     }
 };
@@ -1830,20 +1893,27 @@ pub fn request_start(
     interface_id: u64,
     method_id: u16,
 ) Error!RawRequest {
-    const index = try vat.take_big(io);
-    vat.slot_build(index);
-    const call = (try vat.slots[index].builder.init_root(wire.Message)).init_call() catch |err| {
-        vat.post_uncancelable(io, .{ .discard = index });
-        return err;
-    };
+    const request: RawRequest = .{ .vat = vat, .slot = try vat.take_big(io) };
+    try request_init(request, io, target, interface_id, method_id);
+    return request;
+}
+
+fn request_init(
+    request: RawRequest,
+    io: Io,
+    target: Client,
+    interface_id: u64,
+    method_id: u16,
+) Error!void {
+    const vat = request.vat;
+    vat.slot_build(request.slot);
+    errdefer request.discard(io);
+    const root = try vat.slots[request.slot].builder.init_root(wire.Message);
+    const call = try root.init_call();
     call.set_interface_id(interface_id);
     call.set_method_id(method_id);
-    _ = call.init_params() catch |err| {
-        vat.post_uncancelable(io, .{ .discard = index });
-        return err;
-    };
-    vat.slots[index].target = target.dup();
-    return .{ .vat = vat, .slot = index };
+    _ = try call.init_params();
+    vat.slots[request.slot].target = target.dup();
 }
 
 pub const RawPromise = struct {
@@ -1915,6 +1985,8 @@ pub const CallContext = struct {
     interface_id: u64,
     method_id: u16,
     deferred: bool = false,
+    /// The call the method ended with: see `tail_call`.
+    tail_slot: u32 = none,
 
     pub fn params_content(self: *CallContext) Error!layout.PointerReader {
         const call = try (try self.params_reader.get_root(wire.Message)).get_call();
@@ -1937,8 +2009,35 @@ pub const CallContext = struct {
         return (try (try root.get_return()).get_results()).get_content();
     }
 
+    /// Starts a call whose results become this call's, built without
+    /// waiting, as the method runs on the actor.
+    pub fn tail_request(
+        self: *CallContext,
+        target: Client,
+        interface_id: u64,
+        method_id: u16,
+    ) Error!RawRequest {
+        const vat = self.vat;
+        if (target.is_null()) return error.NullCapability;
+        const index = vat.try_take_big() orelse return error.Overloaded;
+        const request: RawRequest = .{ .vat = vat, .slot = index, .actor = true };
+        try request_init(request, vat.io, target, interface_id, method_id);
+        return request;
+    }
+
+    /// Ends the method with `request`, a call from `tail_request`: the
+    /// caller gets its results, and its pipelined calls go to that call.
+    pub fn tail_call(self: *CallContext, request: RawRequest) void {
+        assert(request.actor);
+        assert(!self.deferred);
+        assert(self.results_slot == none);
+        assert(self.tail_slot == none);
+        self.tail_slot = request.slot;
+    }
+
     pub fn defer_return(self: *CallContext) RawDeferred {
         assert(!self.deferred);
+        assert(self.tail_slot == none);
         self.deferred = true;
         self.vat.deferred += 1;
         self.vat.promise_ref(self.promise.index);
@@ -1963,6 +2062,17 @@ pub const RawDeferred = struct {
 
     pub fn is_canceled(self: *RawDeferred) bool {
         return self.ctx.is_canceled();
+    }
+
+    /// Ends the call with `request`, a call from another task's
+    /// `request_start`: as `CallContext.tail_call` does.
+    pub fn tail_call(self: *RawDeferred, io: Io, request: RawRequest) void {
+        assert(!request.actor);
+        assert(self.ctx.results_slot == none);
+        self.ctx.vat.post_uncancelable(io, .{ .tail = .{
+            .promise = self.ctx.promise,
+            .slot = request.slot,
+        } });
     }
 
     /// Hands the results, or `failure`, to the actor. The promise is the
@@ -2178,6 +2288,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32) void {
     // the caller dropped the capability, as in C++.
     p.params = index;
     server.vtable.dispatch(server.ptr, &ctx) catch |err| {
+        if (ctx.tail_slot != none) vat.slot_unref(ctx.tail_slot);
         if (ctx.deferred) {
             // The method kept the call and failed anyway: it may not finish it.
             vat.deferred -= 1;
@@ -2187,8 +2298,82 @@ fn dispatch(vat: *Vat, server: Server, index: u32) void {
         vat.complete(p_index, none, .from_error(err));
         return vat.promise_unref(p_index);
     };
-    if (!ctx.deferred) vat.complete(p_index, ctx.results_slot, null);
+    if (ctx.tail_slot != none) {
+        vat.tail_start(p_index, ctx.tail_slot);
+    } else if (!ctx.deferred) {
+        vat.complete(p_index, ctx.results_slot, null);
+    }
     vat.promise_unref(p_index);
+}
+
+/// The local call of promise `index` ended with the call built in `slot`,
+/// whose result it takes. Calls pipelined on it go to that call's pipeline,
+/// and it gets the results first: on the same peer, it goes with
+/// `sendResultsTo.yourself` (see `redirect_answer`). The call goes out once
+/// the actor finishes what it is doing, so tail calls between local servers
+/// loop instead of nesting.
+fn tail_start(vat: *Vat, index: u32, slot: u32) void {
+    const p = &vat.promises[index];
+    assert(p.state == .pending and p.route == .local);
+    assert(p.tail == none and p.result == none);
+    // The method is done reading them.
+    if (p.params != none) {
+        vat.slot_unref(p.params);
+        p.params = none;
+    }
+    const t = vat.promise_new() orelse {
+        vat.slot_unref(slot);
+        return vat.complete(index, none, .init(.overloaded, "no promise for a tail call"));
+    };
+    // One reference for the link, one for the call until it is routed.
+    vat.promise_ref(t);
+    p.tail = t;
+    vat.promises[t].tail_of = index;
+    vat.slots[slot].promise = vat.promise_handle(t);
+    assert(vat.slots[slot].next == none);
+    if (vat.tails.tail == none) vat.tails.head = slot else vat.slots[vat.tails.tail].next = slot;
+    vat.tails.tail = slot;
+    while (p.pipelines != none) {
+        const pipeline = p.pipelines;
+        vat.pipeline_unlink(pipeline);
+        vat.pipeline_link(pipeline);
+    }
+    vat.redeliver(&p.queued);
+    // The caller already canceled it: so is the tail call.
+    if (p.answer) |a| if (a.finished) vat.complete(index, none, .init(.failed, "canceled"));
+}
+
+fn run_tails(vat: *Vat) void {
+    while (vat.tails.head != none) {
+        const slot = vat.tails.head;
+        vat.tails.head = vat.slots[slot].next;
+        if (vat.tails.head == none) vat.tails.tail = none;
+        vat.slots[slot].next = none;
+        vat.deliver(slot);
+    }
+}
+
+/// Whether promise `from` waits, through tail links, for promise `to`.
+fn tail_reaches(vat: *Vat, from: u32, to: u32) bool {
+    var at = from;
+    for (0..vat.promises.len) |_| {
+        if (at == to) return true;
+        at = vat.promises[at].tail;
+        if (at == none) return false;
+    }
+    unreachable;
+}
+
+/// The last of the tail calls promise `index` ends with: the call whose
+/// pipeline is its pipeline.
+fn tail_end(vat: *Vat, index: u32) u32 {
+    var at = index;
+    for (0..vat.promises.len) |_| {
+        const p = &vat.promises[at];
+        if (p.tail == none or p.route != .local) return at;
+        at = p.tail;
+    }
+    unreachable;
 }
 
 /// Sends a call to a peer once a question is free, in the order calls came.
@@ -2233,11 +2418,13 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
         call_index;
     const slot = &vat.slots[index];
     const p_index = slot.promise.index;
-    vat.write_call(session, index, p_index) catch |err| {
+    const redirect = vat.redirects(session, p_index);
+    vat.write_call(session, index, p_index, redirect) catch |err| {
         return vat.fail_call(index, .from_error(err));
     };
     vat.question_start(session, p_index);
     vat.send_slot(session, index);
+    if (redirect) vat.redirect_answer(session, p_index);
     vat.client_unref(slot.target);
     slot.target = .{};
     vat.promise_routed(p_index);
@@ -2245,11 +2432,42 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
     vat.slot_unref(index);
 }
 
+/// Whether question `index`, about to go to the peer on `session`, is a
+/// tail call that peer is waiting on the answer to, which it can take the
+/// results from instead of having them sent back, as `rpc.c++` does.
+fn redirects(vat: *Vat, session: u16, index: u32) bool {
+    const up = vat.promises[index].tail_of;
+    if (up == none) return false;
+    const p = &vat.promises[up];
+    if (p.state != .pending) return false;
+    const a = p.answer orelse return false;
+    return a.session == session and !a.sent_elsewhere and !a.finished;
+}
+
+/// Tail call `index` went to the peer waiting on the answer it ends, with
+/// `sendResultsTo.yourself`: that answer returns `takeFromOtherQuestion`
+/// naming it. Calls pipelined on the answer go on to the tail call's.
+fn redirect_answer(vat: *Vat, session: u16, index: u32) void {
+    const t = &vat.promises[index];
+    t.route.question.redirected = true;
+    const up = t.tail_of;
+    const a = &vat.promises[up].answer.?;
+    a.redirected = true;
+    vat.queue_record(session, .{ .@"return" = .{
+        .id = a.id,
+        .result = .{ .take_from_other = index },
+    } });
+    // Nobody here gets the results: the answer is done but for its
+    // `Finish`, and its pipeline is the tail call's.
+    vat.complete(up, none, .init(.failed, "results sent elsewhere"));
+}
+
 /// Fills in a built call's question, target, and cap table.
-fn write_call(vat: *Vat, session: u16, index: u32, question: u32) Error!void {
+fn write_call(vat: *Vat, session: u16, index: u32, question: u32, yourself: bool) Error!void {
     const slot = &vat.slots[index];
     const call = try (try slot.builder.get_root(wire.Message)).get_call();
     call.set_question_id(question);
+    if (yourself) call.get_send_results_to().set_yourself();
     const target = try call.init_target();
     try write_target(target, slot.wire_target);
     try vat.write_cap_table(session, try call.get_params(), index, false);
@@ -2294,8 +2512,34 @@ fn copy_call(vat: *Vat, from: u32, to: u32) Error!void {
     try params.get_content().copy_from((try src.get_params()).get_content());
 }
 
-/// The call or bootstrap behind promise `p` finished.
+/// The call or bootstrap behind promise `index` finished, and so did each
+/// pending promise whose tail it is, with the same result: in a loop, as a
+/// chain of tail calls can be long.
 fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
+    var at = index;
+    var at_result = result;
+    var at_failure = failure;
+    for (0..vat.promises.len) |_| {
+        // Linked, `up` holds `at`, so neither is freed here.
+        const up = vat.promises[at].tail_of;
+        vat.complete_one(at, at_result, at_failure);
+        if (up == none or vat.promises[up].state != .pending) return;
+        const p = &vat.promises[at];
+        assert(p.state == .done);
+        if (p.failed) {
+            at_result = none;
+            at_failure = p.failure;
+        } else {
+            at_result = p.result;
+            at_failure = null;
+            if (at_result != none) vat.slots[at_result].refs += 1;
+        }
+        at = up;
+    }
+    unreachable;
+}
+
+fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
     const p = &vat.promises[index];
     assert(p.state == .pending);
     p.state = .done;
@@ -2350,19 +2594,28 @@ fn send_return(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
     const a = p.answer.?;
     if (vat.sessions[a.session].state != .open) return;
-    if (a.finished and !a.sent_elsewhere) {
+    if (a.redirected) return;
+    // Results or not, as `rpc.c++` does: the caller that takes them gets
+    // them here.
+    if (a.sent_elsewhere) {
+        return vat.queue_record(a.session, .{ .@"return" = .{
+            .id = a.id,
+            .result = .sent_elsewhere,
+        } });
+    }
+    if (a.finished) {
         return vat.queue_record(a.session, .{ .@"return" = .{ .id = a.id, .result = .canceled } });
     }
     if (p.failed) {
         return vat.return_failure(a.session, a.id, p.failure);
     }
-    if (a.sent_elsewhere or p.result == none) {
+    if (p.result == none) {
         // Empty results hold no caps: as below.
-        if (!a.sent_elsewhere) p.answer.?.finished = true;
+        p.answer.?.finished = true;
         return vat.queue_record(a.session, .{ .@"return" = .{
             .id = a.id,
-            .result = if (a.sent_elsewhere) .sent_elsewhere else .empty,
-            .no_finish_needed = !a.sent_elsewhere,
+            .result = .empty,
+            .no_finish_needed = true,
         } });
     }
     if (vat.slots[p.result].state == .frame or vat.slots[p.result].writing) {
@@ -2655,8 +2908,18 @@ fn handle_return(
         return vat.violate("return for a question not in flight");
     const wanted = vat.question_wanted(q);
     const no_finish_needed = ret.get_no_finish_needed();
+    const redirected = vat.promises[q].route.question.redirected;
     // The question stays waiting until the return proves valid, so that an
     // abort on a bad one fails its promise.
+    switch (ret.which()) {
+        .results, .exception => if (redirected) {
+            return vat.violate("tail call return must set resultsSentElsewhere");
+        },
+        .results_sent_elsewhere => if (!redirected) {
+            return vat.violate("resultsSentElsewhere for a call that was not a tail call");
+        },
+        else => {},
+    }
     switch (ret.which()) {
         .results => {
             const results = try ret.get_results();
@@ -2675,17 +2938,34 @@ fn handle_return(
             vat.question_returned(q, no_finish_needed);
             if (wanted) vat.complete(q, none, .init(.failed, "canceled"));
         },
+        .results_sent_elsewhere => {
+            // As in `rpc.c++`, the question stays open: calls pipelined on
+            // it go on to the peer, which has the results.
+            vat.question_returned(q, no_finish_needed);
+        },
         .take_from_other_question => {
             // As in `rpc.c++`: the other call must have sent its results
-            // to its caller (`sendResultsTo.yourself`) and finished.
+            // here (`sendResultsTo.yourself`), and only one question takes
+            // them. It may still be running.
             const other = s.answers.get(ret.get_take_from_other_question()) orelse
                 return vat.violate("takeFromOtherQuestion names no answer");
             const o = &vat.promises[other];
-            if (!o.answer.?.sent_elsewhere or o.state != .done) {
+            const a = &o.answer.?;
+            if (!a.sent_elsewhere or a.taken) {
                 return vat.violate("takeFromOtherQuestion names a call not redirected here");
             }
+            a.taken = true;
             vat.question_returned(q, no_finish_needed);
-            if (wanted) vat.take_result(q, other);
+            if (!wanted) return;
+            if (o.state == .done) return vat.take_result(q, other);
+            // A tail call of that answer the peer redirected back to it.
+            if (vat.tail_reaches(other, q)) {
+                return vat.violate("takeFromOtherQuestion names a call that waits for it");
+            }
+            assert(o.tail_of == none);
+            vat.promise_ref(other);
+            vat.promises[q].tail = other;
+            o.tail_of = q;
         },
         else => return vat.violate("unsupported return"),
     }
@@ -2705,9 +2985,11 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
         p.answer.?.finished = true;
         // A call forwarded to a peer that nobody else waits on is canceled
         // there now, as in `rpc.c++`. Its `Return` then changes nothing
-        // but the question.
+        // but the question. So is a tail call, once nothing holds it.
         if (p.route == .question and p.refs.load(.acquire) == 1) {
             vat.send_finish(index);
+            vat.complete(index, none, .init(.failed, "canceled"));
+        } else if (p.tail != none) {
             vat.complete(index, none, .init(.failed, "canceled"));
         }
         return;
@@ -2874,7 +3156,7 @@ fn answer_client(
     const s = &vat.sessions[session];
     // As in `rpc.c++`: the answer may have ended with a `Return` marked
     // `noFinishNeeded`, which had no caps to pipeline on.
-    const p = s.answers.get(pa.get_question_id()) orelse {
+    const answer = s.answers.get(pa.get_question_id()) orelse {
         const c = vat.client_new_for(session, .{ .broken = .init(
             .failed,
             "pipeline on a call that returned no capabilities or was finished",
@@ -2882,6 +3164,7 @@ fn answer_client(
         return vat.client_handle(c);
     };
     const ops = try vat.read_ops(pa);
+    const p = vat.tail_end(answer);
     vat.promise_ref(p);
     const c = vat.client_new_for(session, .{ .pipeline = .{ .promise = p, .ops = ops } }) orelse {
         vat.promise_unref(p);
@@ -3457,8 +3740,9 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
         // A question's promise outlives the session: unroute it, so
         // dropping it later finds no question on a reused session.
         p.route = .none;
-        if (q.returned) continue;
-        if (p.refs.load(.acquire) == 0) {
+        // A returned question still pending is a tail call whose results
+        // went elsewhere, and its pipelined calls break now.
+        if (!q.returned and p.refs.load(.acquire) == 0) {
             vat.promise_free_now(@intCast(i));
         } else if (p.state == .pending) {
             vat.complete(@intCast(i), none, failure);

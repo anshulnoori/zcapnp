@@ -120,6 +120,11 @@ no locks; any task can hold clients, send requests, and wait on promises.
 Server methods run on the actor and must not wait: one that needs another
 call's result calls `defer_return()` and finishes from a task.
 Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
+A method can end with a tail call, whose results its caller gets:
+`call.tail_request(target, M)` builds it and `call.tail_call(request)` hands
+it over, or `Deferred.tail_call` from a task. A tail call back to the peer
+that called goes out with `sendResultsTo.yourself`, so the results never
+make the round trip.
 `rpc.new_promise(C, vat)` makes a promise capability and its resolver.
 Calls to the promise, local or from a peer it was passed to, wait until
 `resolve` or `reject` runs, then go to the resolution in order.

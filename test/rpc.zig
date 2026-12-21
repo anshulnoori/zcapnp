@@ -253,6 +253,9 @@ const TestMoreStuffImpl = struct {
     handles: [8]HandleImpl = undefined,
     handles_used: u8 = 0,
     never: ?rpc.Deferred(t.TestMoreStuff.Methods.never_return) = null,
+    /// `echo` tail-calls `echo` on its capability, passing none: set by
+    /// the fuzzer, so the vat sends tail calls to the peer.
+    tail_echo: bool = false,
 
     pub const partial = true;
     const Self = @This();
@@ -320,6 +323,7 @@ const TestMoreStuffImpl = struct {
     pub fn echo(self: *Self, call: rpc.Call(MS.echo)) rpc.Error!void {
         _ = self.call_count.fetchAdd(1, .monotonic);
         const cap = try (try call.params()).get_cap();
+        if (self.tail_echo) return call.tail_call(try call.tail_request(cap.raw, MS.echo));
         try (try call.results()).set_cap(cap);
     }
 
@@ -1463,6 +1467,317 @@ fn test_settle_waits_for_deferred_calls(driver: Driver) !void {
     try testing.expectEqualStrings("bar", try (try r.results()).get_s());
 }
 
+const TailCallee = t.TestTailCallee;
+const TailCaller = t.TestTailCaller;
+
+/// `TestTailCalleeImpl` in `test-util.c++`: echoes its params, with a fresh
+/// call order capability.
+const TestTailCalleeImpl = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    count: u32 = 0,
+    order: TestCallOrderImpl = .{},
+
+    pub fn foo(self: *TestTailCalleeImpl, call: rpc.Call(TailCallee.Methods.foo)) rpc.Error!void {
+        self.count += 1;
+        const params = try call.params();
+        const results = try call.results();
+        results.set_i(@bitCast(params.get_i()));
+        try results.set_t(try params.get_t());
+        const c = try self.vat.local_client(self.io, rpc.Server.of(t.TestCallOrder, &self.order));
+        defer c.release(self.io);
+        try results.set_c(.{ .raw = c });
+    }
+};
+
+/// `TestTailCallerImpl` in `test-util.c++`: tail-calls `foo` on its
+/// `callee` param, or on `callee` when set.
+const TestTailCallerImpl = struct {
+    io: Io,
+    count: u32 = 0,
+    callee: rpc.Client = .{},
+
+    pub fn foo(self: *TestTailCallerImpl, call: rpc.Call(TailCaller.Methods.foo)) rpc.Error!void {
+        self.count += 1;
+        const params = try call.params();
+        const callee = if (self.callee.is_null()) (try params.get_callee()).raw else self.callee;
+        const request = try call.tail_request(callee, TailCallee.Methods.foo);
+        errdefer request.deinit(self.io);
+        const tail_params = try request.params();
+        tail_params.set_i(params.get_i());
+        try tail_params.set_t("from TestTailCaller");
+        call.tail_call(request);
+    }
+};
+
+/// `TestHangingTailCallee` in `rpc-test.c++`: never returns. The test
+/// finishes it once the caller canceled it.
+const HangingTailCallee = struct {
+    count: u32 = 0,
+    deferred: ?rpc.Deferred(TailCallee.Methods.foo) = null,
+
+    pub fn foo(self: *HangingTailCallee, call: rpc.Call(TailCallee.Methods.foo)) rpc.Error!void {
+        self.count += 1;
+        assert(self.deferred == null);
+        self.deferred = call.defer_return();
+    }
+};
+
+/// `TestRacingTailCaller` in `rpc-test.c++`: defers, and the test makes the
+/// tail call later, from another task.
+const RacingTailCaller = struct {
+    callee: rpc.Client = .{},
+    deferred: ?rpc.Deferred(TailCaller.Methods.foo) = null,
+
+    pub fn foo(self: *RacingTailCaller, call: rpc.Call(TailCaller.Methods.foo)) rpc.Error!void {
+        self.callee = (try (try call.params()).get_callee()).raw.dup();
+        self.deferred = call.defer_return();
+    }
+};
+
+fn tail_foo(
+    io: Io,
+    caller: TailCaller.Client,
+    callee: rpc.Client,
+) !rpc.Promise(TailCaller.Methods.foo) {
+    var request = try caller.foo(io);
+    const params = try request.params();
+    params.set_i(456);
+    try params.set_callee(.{ .raw = callee });
+    return request.send(io);
+}
+
+/// `Rpc.TailCall` and `Capability.TailCall`: the caller gets the tail
+/// call's results, and calls pipelined on its call before and after the
+/// results reach the callee's capability in order. `where` places the
+/// caller and callee: a caller across the connection that tail-calls back
+/// into the client's callee, which goes as `sendResultsTo.yourself`; both
+/// local; or a caller that tail-calls a third vat, whose results come back
+/// through it.
+fn test_tail_call(driver: Driver, where: enum { remote, local, third }) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    var caller_impl: TestTailCallerImpl = .{ .io = io };
+    var callee_impl: TestTailCalleeImpl = .{ .io = io, .vat = undefined };
+    const caller_server = rpc.Server.of(TailCaller, &caller_impl);
+    const callee_server = rpc.Server.of(TailCallee, &callee_impl);
+    var caller: TailCaller.Client = undefined;
+    var callee: rpc.Client = undefined;
+    var server_vat: *rpc.Vat = undefined;
+    switch (where) {
+        .remote => {
+            server_vat = try chain.add(io, driver, caller_server);
+            const client = try chain.add(io, driver, null);
+            _, const session = try chain.connect(io, 0, 1);
+            caller = .{ .raw = try client.bootstrap(io, session) };
+            callee_impl.vat = client;
+            callee = try client.local_client(io, callee_server);
+        },
+        .local => {
+            const vat = try chain.add(io, driver, null);
+            server_vat = vat;
+            callee_impl.vat = vat;
+            caller = .{ .raw = try vat.local_client(io, caller_server) };
+            callee = try vat.local_client(io, callee_server);
+        },
+        .third => {
+            server_vat = try chain.add(io, driver, caller_server);
+            const far = try chain.add(io, driver, callee_server);
+            const client = try chain.add(io, driver, null);
+            const to_far, _ = try chain.connect(io, 0, 1);
+            _, const session = try chain.connect(io, 0, 2);
+            callee_impl.vat = far;
+            caller_impl.callee = try server_vat.bootstrap(io, to_far);
+            caller = .{ .raw = try client.bootstrap(io, session) };
+            callee = .{};
+        },
+    }
+    errdefer caller_impl.callee.release(io);
+    errdefer caller.raw.release(io);
+
+    var promise = try tail_foo(io, caller, callee);
+    callee.release(io);
+    var c = try promise.pipeline().get_c(io);
+    var call0 = try call_sequence(io, c, 0);
+    {
+        var response = try promise.wait(io);
+        const results = try response.results();
+        try testing.expectEqual(456, results.get_i());
+        try testing.expectEqualStrings("from TestTailCaller", try results.get_t());
+        var call1 = try call_sequence(io, c, 1);
+        try testing.expectEqual(0, try sequence_of(io, &call0));
+        try testing.expectEqual(1, try sequence_of(io, &call1));
+        // As in C++, the response's capability is ordered with nothing
+        // made through the promise: only once those are done.
+        var call2 = try call_sequence(io, try results.get_c(), 2);
+        try testing.expectEqual(2, try sequence_of(io, &call2));
+    }
+    c.raw.release(io);
+    promise.deinit(io);
+    try testing.expectEqual(1, callee_impl.count);
+    try testing.expectEqual(1, caller_impl.count);
+    // The tail call, its pipeline, and the answer it ended are all gone
+    // once the bootstraps are.
+    caller_impl.callee.release(io);
+    caller_impl.callee = .{};
+    caller.raw.release(io);
+    caller.raw = .{};
+    for (0..settle_rounds_max) |_| {
+        if ((try server_vat.sync(io)).promises == 0) break;
+        try settle_pause(io);
+    } else return error.NotSettled;
+}
+
+/// A tail call that fails before it is sent fails the call it ended.
+fn test_tail_call_to_a_broken_capability(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    var caller_impl: TestTailCallerImpl = .{ .io = io };
+    const server = try chain.add(io, driver, rpc.Server.of(TailCaller, &caller_impl));
+    const client = try chain.add(io, driver, null);
+    _, const session = try chain.connect(io, 0, 1);
+    const caller: TailCaller.Client = .{ .raw = try client.bootstrap(io, session) };
+    defer caller.raw.release(io);
+    caller_impl.callee = try server.broken_client(.init(.failed, "callee is gone"));
+    defer caller_impl.callee.release(io);
+    var promise = try tail_foo(io, caller, .{});
+    defer promise.deinit(io);
+    try testing.expectError(error.Failed, promise.wait(io));
+    try testing.expectEqualStrings("callee is gone", promise.failure().?.reason());
+}
+
+/// `Rpc.TailCallCancel`: dropping the call cancels the tail call it ended
+/// with, at the callee across the connection.
+fn test_tail_call_cancel(driver: Driver) !void {
+    const io = testing.io;
+    var caller_impl: TestTailCallerImpl = .{ .io = io };
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(TailCaller, &caller_impl));
+    defer pair.deinit(io);
+    const caller = try pair.bootstrap(io, TailCaller);
+    defer caller.raw.release(io);
+    var callee_impl: HangingTailCallee = .{};
+    const callee = try pair.client.vat.local_client(io, rpc.Server.of(TailCallee, &callee_impl));
+    var promise = try tail_foo(io, caller, callee);
+    callee.release(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, callee_impl.count);
+    try testing.expect(!callee_impl.deferred.?.is_canceled());
+    promise.deinit(io);
+    try settle(io, &pair, 1);
+    try testing.expect(callee_impl.deferred.?.is_canceled());
+    callee_impl.deferred.?.fail(io, .init(.failed, "canceled"));
+    try settle(io, &pair, 0);
+}
+
+/// `Rpc.TailCallCancelRace`: the caller cancels as the server makes its
+/// tail call, from a deferred call. The callee is called once and canceled,
+/// whichever comes first.
+fn test_tail_call_cancel_race(driver: Driver) !void {
+    const io = testing.io;
+    var caller_impl: RacingTailCaller = .{};
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(TailCaller, &caller_impl));
+    defer pair.deinit(io);
+    const caller = try pair.bootstrap(io, TailCaller);
+    defer caller.raw.release(io);
+    var callee_impl: HangingTailCallee = .{};
+    const callee = try pair.client.vat.local_client(io, rpc.Server.of(TailCallee, &callee_impl));
+    var promise = try tail_foo(io, caller, callee);
+    callee.release(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(0, callee_impl.count);
+    // Unblock the server and at the same time cancel the client.
+    const target: TailCallee.Client = .{ .raw = caller_impl.callee };
+    const request = try target.foo(io);
+    promise.deinit(io);
+    caller_impl.deferred.?.tail_call(io, request);
+    caller_impl.callee.release(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, callee_impl.count);
+    try testing.expect(callee_impl.deferred.?.is_canceled());
+    callee_impl.deferred.?.fail(io, .init(.failed, "canceled"));
+    try settle(io, &pair, 0);
+}
+
+/// A tail call back to the peer that asked goes with
+/// `sendResultsTo.yourself`, and the answer returns `takeFromOtherQuestion`
+/// naming it. The tail call's `Return` must then say `resultsSentElsewhere`,
+/// as `rpc.c++` requires, and the question stays open for pipelined calls
+/// until the answer is finished.
+fn test_tail_call_redirects_to_the_caller(driver: Driver) !void {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |sent_elsewhere| {
+        var caller_impl: TestTailCallerImpl = .{ .io = io };
+        var minter: Minter = undefined;
+        try minter.init(io);
+        defer minter.deinit();
+        var raw: Raw = undefined;
+        try raw.init(io, driver, rpc.Server.of(TailCaller, &caller_impl));
+        defer raw.deinit(io);
+        const bootstrap = try raw.bootstrap_export(io);
+        try raw.send_call(io, &minter, .{
+            .question = 1,
+            .target = bootstrap,
+            .interface_id = TailCaller.type_id,
+            .method_id = TailCaller.Methods.foo.id,
+            .caps = &.{.{ .sender_hosted = 5 }},
+        });
+        const tail = blk: {
+            var m = try raw.next_kind(.call);
+            defer m.deinit();
+            const call = try (try m.get_root(rpc.wire.Message)).get_call();
+            try testing.expectEqual(.yourself, call.get_send_results_to().which());
+            try testing.expectEqual(5, (try call.get_target()).get_imported_cap());
+            break :blk call.get_question_id();
+        };
+        {
+            var m = try raw.next_return(1);
+            defer m.deinit();
+            const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+            try testing.expectEqual(tail, ret.get_take_from_other_question());
+        }
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(tail);
+        if (sent_elsewhere) ret.set_results_sent_elsewhere() else _ = try ret.init_results();
+        try raw.send_message(io, &msg);
+        if (!sent_elsewhere) {
+            try raw.expect_violation(io, 9);
+            continue;
+        }
+        // The answer's `Finish` ends the tail call too.
+        try raw.send_finish(io, 1, false);
+        var m = try raw.next_kind(.finish);
+        defer m.deinit();
+        const finish = try (try m.get_root(rpc.wire.Message)).get_finish();
+        try testing.expectEqual(tail, finish.get_question_id());
+        try testing.expect(!finish.get_release_result_caps());
+    }
+}
+
+/// A `resultsSentElsewhere` for a question that was no tail call breaks
+/// the protocol, as in `rpc.c++`.
+fn test_results_sent_elsewhere_needs_a_tail_call(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    const client = try raw.node.vat.bootstrap(io, raw.session);
+    defer client.release(io);
+    const question = try raw.next_bootstrap();
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    ret.set_results_sent_elsewhere();
+    try raw.send_message(io, &msg);
+    try raw.expect_violation(io, 9);
+}
+
 fn test_method_throws_exception(driver: Driver) !void {
     const io = testing.io;
     var count: Counter = .init(0);
@@ -2247,33 +2562,76 @@ fn test_resolve_to_itself_or_of_a_non_promise(driver: Driver) !void {
     }
 }
 
-/// Review blocker 2: `takeFromOtherQuestion` may only name an answer that
-/// sent its results to its caller and finished.
-fn test_take_from_other_question_needs_a_finished_redirect(driver: Driver) !void {
+/// Review blocker 2, as `rpc.c++` rules: `takeFromOtherQuestion` may only
+/// name an answer whose results stay here (`sendResultsTo.yourself`), once,
+/// though it may still be running.
+fn test_take_from_other_question_names_an_untaken_redirect(driver: Driver) !void {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |yourself| {
+        var r: RawMoreStuff = undefined;
+        try r.init(io, driver, Pair.options);
+        defer r.deinit(io);
+        defer if (r.impl.never) |*d| d.fail(io, .init(.failed, "test over"));
+        // Answer 1 never finishes.
+        try r.call(io, .{
+            .question = 1,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.never_return.id,
+            .yourself = yourself,
+        });
+        const vat = &r.raw.node.vat;
+        var questions: [2]u32 = undefined;
+        var clients: [2]rpc.Client = undefined;
+        for (&questions, &clients) |*q, *c| {
+            c.* = try vat.bootstrap(io, r.raw.session);
+            q.* = try r.raw.next_bootstrap();
+        }
+        defer for (clients) |c| c.release(io);
+        for (questions, 0..) |question, i| {
+            var msg: capnp.MessageBuilder = .init(testing.allocator);
+            defer msg.deinit();
+            const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+            ret.set_answer_id(question);
+            ret.set_take_from_other_question(1);
+            try r.raw.send_message(io, &msg);
+            if (!yourself or i == 1) break;
+            // The first take of a redirect is fine.
+            try r.raw.send_bootstrap(io, 9);
+            var reply = try r.raw.next_return(9);
+            reply.deinit();
+        }
+        try r.raw.expect_violation(io, 10);
+    }
+}
+
+/// A peer must not redirect a tail call back to the call that made it: the
+/// two would wait for each other forever, and hold each other.
+fn test_take_from_other_question_cannot_close_a_cycle(driver: Driver) !void {
     const io = testing.io;
     var r: RawMoreStuff = undefined;
     try r.init(io, driver, Pair.options);
     defer r.deinit(io);
-    defer if (r.impl.never) |*d| d.fail(io, .init(.failed, "test over"));
-    // Answer 1 never finishes, and its results would go to its caller.
+    r.impl.tail_echo = true;
+    // `echo` tail-calls this peer's capability 7, with its results to go
+    // where the call's went: back here.
     try r.call(io, .{
         .question = 1,
         .target = 0,
         .interface_id = MoreStuff.type_id,
-        .method_id = MoreStuff.Methods.never_return.id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
         .yourself = true,
     });
-    const vat = &r.raw.node.vat;
-    const client = try vat.bootstrap(io, r.raw.session);
-    defer client.release(io);
-    const question = try r.raw.next_bootstrap();
+    const tail = try r.raw.next_call();
     var msg: capnp.MessageBuilder = .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
-    ret.set_answer_id(question);
+    ret.set_answer_id(tail);
     ret.set_take_from_other_question(1);
     try r.raw.send_message(io, &msg);
     try r.raw.expect_violation(io, 9);
+    try expect_freed_on_disconnect(io, &r);
 }
 
 /// Review blocker 3: a question that got its `Return` before the connection
@@ -2706,6 +3064,7 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         var r: RawMoreStuff = undefined;
         try r.init(io, driver, options);
         defer r.deinit(io);
+        r.impl.tail_echo = random.boolean();
         var f: Fuzzer = .{ .r = &r, .io = io, .random = random, .options = options };
         for (0..steps_per_run) |_| {
             f.step() catch break;
@@ -3000,11 +3359,13 @@ const Fuzzer = struct {
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(q);
-        switch (random.int(u2)) {
+        switch (random.uintLessThan(u3, 5)) {
             0 => return f.answer_with_imports(q),
             1 => try (try ret.init_exception()).set_reason("fuzz"),
             2 => ret.set_canceled(),
             3 => ret.set_take_from_other_question(f.asked.pick(random) orelse q),
+            4 => ret.set_results_sent_elsewhere(),
+            else => unreachable,
         }
         try raw.send_message(f.io, &msg);
     }
@@ -3799,6 +4160,38 @@ test "Cancel" {
     for (drivers) |driver| try test_cancel(driver);
 }
 
+test "TailCall" {
+    for (drivers) |driver| try test_tail_call(driver, .remote);
+}
+
+test "local: Capability.TailCall" {
+    for (drivers) |driver| try test_tail_call(driver, .local);
+}
+
+test "tail call to a third vat" {
+    for (drivers) |driver| try test_tail_call(driver, .third);
+}
+
+test "tail call to a broken capability" {
+    for (drivers) |driver| try test_tail_call_to_a_broken_capability(driver);
+}
+
+test "TailCallCancel" {
+    for (drivers) |driver| try test_tail_call_cancel(driver);
+}
+
+test "TailCallCancelRace" {
+    for (drivers) |driver| try test_tail_call_cancel_race(driver);
+}
+
+test "tail call redirects to the caller" {
+    for (drivers) |driver| try test_tail_call_redirects_to_the_caller(driver);
+}
+
+test "resultsSentElsewhere needs a tail call" {
+    for (drivers) |driver| try test_results_sent_elsewhere_needs_a_tail_call(driver);
+}
+
 test "settle waits for deferred calls" {
     for (drivers) |driver| try test_settle_waits_for_deferred_calls(driver);
 }
@@ -3851,8 +4244,12 @@ test "Resolve to itself or of a non-promise" {
     for (drivers) |driver| try test_resolve_to_itself_or_of_a_non_promise(driver);
 }
 
-test "takeFromOtherQuestion needs a finished redirect" {
-    for (drivers) |driver| try test_take_from_other_question_needs_a_finished_redirect(driver);
+test "takeFromOtherQuestion names an untaken redirect" {
+    for (drivers) |driver| try test_take_from_other_question_names_an_untaken_redirect(driver);
+}
+
+test "takeFromOtherQuestion cannot close a cycle" {
+    for (drivers) |driver| try test_take_from_other_question_cannot_close_a_cycle(driver);
 }
 
 test "returned question outlives its session" {
