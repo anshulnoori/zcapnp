@@ -323,15 +323,26 @@ pub const Slot = struct {
     /// Whether `reader` is set. Once it is, only copies of it are read, so
     /// tasks reading results never race the actor.
     reader_ready: bool = false,
-    /// Set for a probe instead of a call: see `local_server`.
-    probe: ?*Probe = null,
 };
 
-/// What `local_server` waits on: a probe routed like a call, which stops
-/// where a call would run or leave this vat.
+/// A `local_server` in progress: routed like a call, it stops where a call
+/// would run or leave this vat. It waits in the same lists as calls, past
+/// the slots' indexes, but holds no message slot, so probes waiting on a
+/// peer's promise never take one a reader needs.
 const Probe = struct {
-    server: ?Server = null,
-    event: Io.Event = .unset,
+    /// Changes as each probe finishes, so a late cancel finds no other.
+    generation: u32 = 0,
+    target: Client = .{},
+    /// The task's wait, on its stack, until the probe finishes.
+    waiter: ?*Waiter = null,
+    next: u32 = none,
+    /// The list it waits in, for a cancel to take it out.
+    queue: ?*List = null,
+
+    const Waiter = struct {
+        server: ?Server = null,
+        event: Io.Event = .unset,
+    };
 };
 
 pub const WireTarget = union(enum) {
@@ -445,6 +456,8 @@ const PromiseEntry = struct {
     canceled: bool = false,
     /// Calls on this promise's pipeline waiting for a local result.
     queued: List = .{},
+    /// While its call waits in a list, unsent: that list.
+    queue: ?*List = null,
     /// The first of the pipeline clients on this promise: see
     /// `ClientEntry.pipeline_next`.
     pipelines: u32 = none,
@@ -539,6 +552,10 @@ pub const Command = union(enum) {
     /// A promise made by `promise_client` resolves to `to`. Carries a
     /// reference to each.
     resolve: struct { node: Client, to: Client },
+    /// A probe set up by `local_server`.
+    probe: u32,
+    /// Its task was canceled: finish the probe if it still waits.
+    probe_cancel: Handle,
 };
 
 /// What a vat's tables hold at one moment, for tests and monitoring.
@@ -547,6 +564,7 @@ pub const Usage = struct {
     clients: u32 = 0,
     promises: u32 = 0,
     slots: u32 = 0,
+    probes: u32 = 0,
     /// Frames queued for peers and frames handled from them, over the
     /// vat's life: a peer whose counts match has nothing in flight.
     frames_sent: u64 = 0,
@@ -567,6 +585,9 @@ options: Options,
 /// Slots, each for one whole message.
 slots: []Slot,
 slots_free: Io.Queue(u32),
+/// Probes, named in lists by `slots.len` plus their index.
+probes: []Probe,
+probe_free: Io.Queue(u32),
 segments_buffer: [][]const u8,
 caps_buffer: []Client,
 bytes_buffer: []align(word_bytes) u8,
@@ -641,6 +662,12 @@ fn promises_count(o: Options) u32 {
     return index_count((@as(u64, o.sessions_max) + 1) * 2 * @as(u64, o.calls_max));
 }
 
+/// Probes of the whole vat: one per call each way on each session, and as
+/// many again for local use. Past these, `local_server` is overloaded.
+fn probes_count(o: Options) u32 {
+    return index_count((@as(u64, o.sessions_max) + 1) * o.calls_max);
+}
+
 /// A count of entries named by `u32` indexes, which keep `none` free.
 fn index_count(count: u64) u32 {
     assert(count < none);
@@ -680,6 +707,8 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .arena = .init(gpa),
         .slots = &.{},
         .slots_free = undefined,
+        .probes = &.{},
+        .probe_free = undefined,
         .segments_buffer = &.{},
         .caps_buffer = &.{},
         .bytes_buffer = &.{},
@@ -705,8 +734,14 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     @memset(vat.promises, .{});
     vat.promise_free = try free_list(u32, a, io, 0, promises_max);
     vat.wakes = try a.alloc(Handle, promises_max);
-    // Room for a command per slot: a call, a frame, or a write.
-    vat.inbox = .init(try a.alloc(Command, vat.slots.len));
+    const probes_max = probes_count(options);
+    assert(vat.slots.len + probes_max < none);
+    vat.probes = try a.alloc(Probe, probes_max);
+    @memset(vat.probes, .{});
+    vat.probe_free = try free_list(u32, a, io, 0, probes_max);
+    // Room for a command per slot, a call, a frame, or a write, and for
+    // each probe's start and cancel.
+    vat.inbox = .init(try a.alloc(Command, vat.slots.len + 2 * probes_max));
     vat.dropped = .init(try a.alloc(u32, clients_max));
     vat.sessions = try a.alloc(Session, options.sessions_max);
     for (vat.sessions) |*s| try vat.init_session(a, s);
@@ -832,6 +867,8 @@ pub fn apply(vat: *Vat, command: Command) void {
         },
         .sync => |barrier| vat.count_usage(barrier),
         .resolve => |r| vat.resolve_local(r.node, r.to),
+        .probe => |probe| vat.deliver(@intCast(vat.slots.len + probe)),
+        .probe_cancel => |h| vat.cancel_probe(h),
     }
 }
 
@@ -884,6 +921,9 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     }
     for (vat.slots) |*slot| {
         if (slot.state != .free) u.slots += 1;
+    }
+    for (vat.probes) |*probe| {
+        if (probe.waiter != null) u.probes += 1;
     }
     barrier.event.set(vat.io);
 }
@@ -1451,18 +1491,29 @@ fn resolve_local(vat: *Vat, node: Client, to: Client) void {
 /// call made to it before has been delivered, or null when it leads
 /// anywhere else. Waits for promises, pipelines, and embargoes on the way,
 /// as a call would. Any task but the actor's.
+/// Fails with `Overloaded` when every probe is in use.
 pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
     if (c.is_null()) return null;
-    var probe: Probe = .{};
-    const index = try vat.take_big(io);
-    vat.slot_build(index);
-    vat.slots[index].probe = &probe;
-    vat.slots[index].target = c.dup();
-    // The probe points here until the actor finishes it, so this waits
-    // even when canceled.
-    vat.post_uncancelable(io, .{ .call = index });
-    probe.event.waitUncancelable(io);
-    return probe.server;
+    var buffer: [1]u32 = undefined;
+    const n = vat.probe_free.getUncancelable(io, &buffer, 0) catch return error.Closed;
+    if (n == 0) return error.Overloaded;
+    const index = buffer[0];
+    var waiter: Probe.Waiter = .{};
+    const probe = &vat.probes[index];
+    const probe_handle: Handle = .{ .index = index, .generation = probe.generation };
+    probe.target = c.dup();
+    probe.waiter = &waiter;
+    // The probe points at `waiter` until the actor finishes it, so a
+    // canceled wait asks the actor to and waits for that.
+    vat.post_uncancelable(io, .{ .probe = index });
+    waiter.event.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            vat.post_uncancelable(io, .{ .probe_cancel = probe_handle });
+            waiter.event.waitUncancelable(io);
+            return error.Canceled;
+        },
+    };
+    return waiter.server;
 }
 
 /// Serves `c` as the capability a peer's `Bootstrap` gets, instead of
@@ -1581,6 +1632,7 @@ fn promise_free_now(vat: *Vat, index: u32) void {
     assert(p.refs.load(.acquire) == 0);
     assert(p.route != .question or p.route.question.returned);
     assert(p.pipelines == none);
+    assert(p.queue == null);
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     p.state = .free;
@@ -1603,22 +1655,38 @@ fn redeliver(vat: *Vat, list: *List) void {
     list.* = .{};
     var count: u32 = 0;
     while (at != none) : (count += 1) {
-        assert(count < vat.slots.len);
-        const next = vat.slots[at].next;
-        vat.slots[at].next = none;
+        assert(count < vat.slots.len + vat.probes.len);
+        const at_next = vat.next_of(at);
+        const next = at_next.*;
+        at_next.* = none;
+        vat.queue_of(at).* = null;
         vat.deliver(at);
         at = next;
     }
 }
 
 fn list_push(vat: *Vat, list: *List, index: u32) void {
-    assert(vat.slots[index].next == none);
+    assert(vat.next_of(index).* == none);
     if (list.tail == none) {
         list.head = index;
     } else {
-        vat.slots[list.tail].next = index;
+        vat.next_of(list.tail).* = index;
     }
     list.tail = index;
+    vat.queue_of(index).* = list;
+}
+
+/// The link of a list entry: a call's slot, or a probe past the slots.
+fn next_of(vat: *Vat, index: u32) *u32 {
+    if (index < vat.slots.len) return &vat.slots[index].next;
+    return &vat.probes[index - vat.slots.len].next;
+}
+
+/// The list an entry waits in: kept on a call's promise, so `link` can
+/// tell what an unsent call waits for.
+fn queue_of(vat: *Vat, index: u32) *?*List {
+    if (index < vat.slots.len) return &vat.promises[vat.slots[index].promise.index].queue;
+    return &vat.probes[index - vat.slots.len].queue;
 }
 
 // ---------------------------------------------------------------------------
@@ -1832,7 +1900,7 @@ fn finish_deferred(vat: *Vat, index: u32, failed: bool) void {
 fn start_call(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.state == .building);
-    if (slot.probe == null) vat.check_promise(slot.promise);
+    vat.check_promise(slot.promise);
     vat.deliver(index);
 }
 
@@ -1840,10 +1908,10 @@ fn start_call(vat: *Vat, index: u32) void {
 /// peer, or onto a queue until a promise resolves or an embargo lifts. The
 /// call's slot holds a reference to its target and to its promise.
 fn deliver(vat: *Vat, index: u32) void {
+    if (index >= vat.slots.len) return vat.deliver_probe(index);
     const at = vat.walk(vat.slots[index].target.index);
     const e = &vat.clients[at];
     if (e.embargo != null) return vat.list_push(&e.queued, index);
-    if (vat.slots[index].probe != null) return vat.deliver_probe(index, at);
     switch (e.kind) {
         .free, .forward => unreachable,
         .promise => return vat.list_push(&e.queued, index),
@@ -1872,11 +1940,13 @@ fn deliver(vat: *Vat, index: u32) void {
     }
 }
 
-/// A probe reached node `at`, past every embargo: it ends at a local
-/// server or anything not local, and waits behind promises that will
-/// resolve, as calls do.
-fn deliver_probe(vat: *Vat, index: u32, at: u32) void {
+/// Routes probe `index`, a list index past the slots, as a call: it ends at
+/// a local server or anything not local, and waits behind embargoes and
+/// promises that will resolve.
+fn deliver_probe(vat: *Vat, index: u32) void {
+    const at = vat.walk(vat.probes[index - vat.slots.len].target.index);
     const e = &vat.clients[at];
+    if (e.embargo != null) return vat.list_push(&e.queued, index);
     switch (e.kind) {
         .free, .forward => unreachable,
         .promise => vat.list_push(&e.queued, index),
@@ -1892,17 +1962,42 @@ fn deliver_probe(vat: *Vat, index: u32, at: u32) void {
 }
 
 fn finish_probe(vat: *Vat, index: u32, server: ?Server) void {
-    const slot = &vat.slots[index];
-    const probe = slot.probe.?;
-    slot.probe = null;
-    probe.server = server;
-    vat.slot_unref(index);
-    probe.event.set(vat.io);
+    const i: u32 = @intCast(index - vat.slots.len);
+    const probe = &vat.probes[i];
+    assert(probe.next == none and probe.queue == null);
+    const waiter = probe.waiter.?;
+    const target = probe.target;
+    probe.* = .{ .generation = probe.generation +% 1 };
+    vat.probe_free.putOneUncancelable(vat.io, i) catch unreachable;
+    vat.client_unref(target);
+    waiter.server = server;
+    waiter.event.set(vat.io);
+}
+
+/// Finishes probe `h` with nothing if it has not finished: its `probe`
+/// command came first, so it waits in a list.
+fn cancel_probe(vat: *Vat, h: Handle) void {
+    const probe = &vat.probes[h.index];
+    if (probe.generation != h.generation) return;
+    const index: u32 = @intCast(vat.slots.len + h.index);
+    const list = probe.queue.?;
+    var prev: u32 = none;
+    var at = list.head;
+    var count: u32 = 0;
+    while (at != index) : (count += 1) {
+        assert(at != none and count < vat.slots.len + vat.probes.len);
+        prev = at;
+        at = vat.next_of(at).*;
+    }
+    if (prev == none) list.head = probe.next else vat.next_of(prev).* = probe.next;
+    if (list.tail == index) list.tail = prev;
+    probe.next = none;
+    probe.queue = null;
+    vat.finish_probe(index, null);
 }
 
 /// Fails a call before it ran, and frees its slot.
 fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
-    if (vat.slots[index].probe != null) return vat.finish_probe(index, null);
     const p = vat.slots[index].promise.index;
     vat.promises[p].route = .local;
     vat.complete(p, none, failure);
@@ -2765,17 +2860,47 @@ fn follow(vat: *Vat, index: u32, stop: u32, past_embargoes: bool) u32 {
 }
 
 /// Resolves node `index` to `target`, whose reference it takes, unless
-/// `target` leads back to it: the node then breaks instead. The one place
-/// a forward is made, so no forward closes a cycle. Returns whether it
-/// linked.
+/// `target` leads back to it, or to the result of a call that waits for
+/// it: the node then breaks instead. The one place a forward is made, so
+/// no forward closes a cycle. Returns whether it linked.
 fn link(vat: *Vat, index: u32, target: u32) bool {
-    if (vat.leads_to(target, index)) {
+    if (vat.leads_to(target, index) or vat.waits_for(target, index)) {
         vat.client_unref_index(target);
         vat.clients[index].kind = .{ .broken = .init(.failed, "capability resolves to itself") };
         return false;
     }
     vat.clients[index].kind = .{ .forward = target };
     return true;
+}
+
+/// Whether node `from` leads to a pipeline on a call that waits, unsent,
+/// for node `index`: in its list, or behind calls and embargoes that do.
+/// Linking `index` to `from` would leave that call waiting on its own
+/// result.
+fn waits_for(vat: *Vat, from: u32, index: u32) bool {
+    var p = vat.pipeline_promise(from) orelse return false;
+    for (0..vat.promises.len + vat.clients.len) |_| {
+        const queue = vat.promises[p].queue orelse return false;
+        if (queue == &vat.clients[index].queued) return true;
+        // The call waits on another promise's pipeline, or on a node: an
+        // embargo, or a promise that nothing here resolves.
+        const offset = @intFromPtr(queue) -% @intFromPtr(vat.promises.ptr);
+        if (offset < vat.promises.len * @sizeOf(PromiseEntry)) {
+            p = @intCast(offset / @sizeOf(PromiseEntry));
+            assert(&vat.promises[p].queued == queue);
+        } else {
+            const node: *ClientEntry = @alignCast(@fieldParentPtr("queued", queue));
+            const at = (@intFromPtr(node) - @intFromPtr(vat.clients.ptr)) / @sizeOf(ClientEntry);
+            p = vat.pipeline_promise(@intCast(at)) orelse return false;
+        }
+    }
+    unreachable;
+}
+
+/// The promise of the pipeline node `index` leads to, if it leads to one.
+fn pipeline_promise(vat: *Vat, index: u32) ?u32 {
+    const e = &vat.clients[vat.follow(index, none, true)];
+    return if (e.kind == .pipeline) e.kind.pipeline.promise else null;
 }
 
 /// How a message to `session` names `c`, exporting it if the peer does not

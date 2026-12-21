@@ -124,7 +124,9 @@ Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
 Calls to the promise, local or from a peer it was passed to, wait until
 `resolve` or `reject` runs, then go to the resolution in order.
 `Client.local_server(io)` unwraps a client to the server in this program
-it leads to, once it resolves, as C++'s `CapabilityServerSet` does.
+it leads to, once it resolves, as C++'s `CapabilityServerSet` does. Its
+waits take no message buffer, and at most `(sessions_max + 1) * calls_max`
+wait at once.
 
 Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
 `concurrent`. On Linux, `rpc.UringDriver` runs the actor and every

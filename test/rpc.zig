@@ -841,6 +841,98 @@ fn client_local_server(io: Io, c: rpc.Client) rpc.Error!?rpc.Server {
     return c.local_server(io);
 }
 
+/// Unwrapping a peer's promise waits without a message slot, so a peer
+/// whose promises never resolve cannot take the slots readers need, and
+/// the waits can be canceled.
+fn test_unwraps_take_no_slot(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    const promise = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
+    {
+        var request = try client.hold(io);
+        try (try request.params()).set_cap(promise.client);
+        promise.client.raw.release(io);
+        var held = try request.send(io);
+        defer held.deinit(io);
+        _ = try held.wait(io);
+    }
+    const vat = &pair.server.vat;
+    const before = try vat.sync(io);
+    const probes_max = (Pair.options.sessions_max + 1) * Pair.options.calls_max;
+    const half = probes_max / 2;
+    var unwraps: [probes_max]Io.Future(rpc.Error!?rpc.Server) = undefined;
+    for (&unwraps) |*u| u.* = try io.concurrent(client_local_server, .{ io, impl.held });
+    const usage = try probes_waiting(io, vat, probes_max);
+    try testing.expectEqual(before.slots, usage.slots);
+    try testing.expectError(error.Overloaded, impl.held.local_server(io));
+
+    // A canceled unwrap gives its probe back.
+    for (unwraps[0..half]) |*u| try testing.expectError(error.Canceled, u.cancel(io));
+    _ = try probes_waiting(io, vat, probes_max - half);
+
+    // The rest end once the promise resolves, to a capability this vat
+    // imports.
+    var target: TestInterfaceImpl = .{ .call_count = &count };
+    const local = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &target));
+    promise.resolver.resolve(io, local);
+    local.release(io);
+    for (unwraps[half..]) |*u| try testing.expectEqual(null, try u.await(io));
+    _ = try probes_waiting(io, vat, 0);
+}
+
+/// Barriers on `vat` until `count` probes wait.
+fn probes_waiting(io: Io, vat: *rpc.Vat, count: u32) !rpc.Vat.Usage {
+    for (0..settle_rounds_max) |_| {
+        const u = try vat.sync(io);
+        if (u.probes == count) return u;
+        try settle_pause(io);
+    }
+    return error.NotSettled;
+}
+
+/// A local promise resolved to the result of a call queued on it, directly
+/// or behind another call, breaks: the call would wait on itself. C++
+/// leaves such a call waiting forever.
+fn test_promise_resolved_to_its_own_call(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    const before = try vat.sync(io);
+
+    for (0..2) |depth| {
+        const promise = try rpc.new_promise(t.TestMoreStuff.Client, vat);
+        var first = try (try promise.client.echo(io)).send(io);
+        var pipeline = try first.pipeline().get_cap(io);
+        var second: ?@TypeOf(first) = null;
+        if (depth == 1) {
+            const more: t.TestMoreStuff.Client = .{ .raw = pipeline.raw };
+            second = try (try more.echo(io)).send(io);
+            const next = try second.?.pipeline().get_cap(io);
+            pipeline.raw.release(io);
+            pipeline = next;
+        }
+        promise.resolver.resolve(io, pipeline.raw);
+        try testing.expectError(error.Failed, first.wait(io));
+        if (second) |*p| try testing.expectError(error.Failed, p.wait(io));
+        try testing.expectError(error.Failed, expect_foo(io, .{ .raw = promise.client.raw }));
+        pipeline.raw.release(io);
+        promise.client.raw.release(io);
+        first.deinit(io);
+        if (second) |*p| p.deinit(io);
+    }
+    const after = try vat.sync(io);
+    try testing.expectEqual(before.clients, after.clients);
+    try testing.expectEqual(before.promises, after.promises);
+}
+
 /// A resolver used again changes nothing: the first resolution stands.
 fn test_resolver_used_twice(driver: Driver) !void {
     const io = testing.io;
@@ -3299,6 +3391,14 @@ test "EmbargoUnwrap" {
 
 test "CapabilityServerSet" {
     for (drivers) |driver| try test_capability_server_set(driver);
+}
+
+test "unwraps take no slot" {
+    for (drivers) |driver| try test_unwraps_take_no_slot(driver);
+}
+
+test "promise resolved to its own call breaks" {
+    for (drivers) |driver| try test_promise_resolved_to_its_own_call(driver);
 }
 
 test "resolver used twice" {
