@@ -176,6 +176,10 @@ pub fn run(driver: *UringDriver) !void {
     defer ring.deinit();
     const vat = driver.vat;
     driver.registered = blk: {
+        // The kernel faults in every page before it checks the limit, so a
+        // registration bound to fail would leave all of them resident.
+        const limit = posix.getrlimit(.MEMLOCK) catch break :blk false;
+        if (limit.cur != linux.RLIM.INFINITY and vat.bytes_buffer.len > limit.cur) break :blk false;
         const iovec: posix.iovec = .{ .base = vat.bytes_buffer.ptr, .len = vat.bytes_buffer.len };
         ring.register_buffers(&.{iovec}) catch break :blk false;
         break :blk true;
