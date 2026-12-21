@@ -166,6 +166,8 @@ pub fn run(driver: *UringDriver) !void {
         // registration bound to fail would leave all of them resident.
         const limit = posix.getrlimit(.MEMLOCK) catch break :blk false;
         if (limit.cur != linux.RLIM.INFINITY and vat.bytes_buffer.len > limit.cur) break :blk false;
+        // The kernel registers no buffer over 1 GiB (EFAULT).
+        if (vat.bytes_buffer.len > 1 << 30) break :blk false;
         const iovec: posix.iovec = .{ .base = vat.bytes_buffer.ptr, .len = vat.bytes_buffer.len };
         ring.register_buffers(&.{iovec}) catch break :blk false;
         break :blk true;
