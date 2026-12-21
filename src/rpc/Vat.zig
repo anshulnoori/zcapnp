@@ -77,11 +77,12 @@ pub const record_bytes_max = 512;
 const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
-/// How long a task waiting for a result spins before it sleeps, and the
-/// average wait past which it does not spin at all: results that come
-/// later are not worth a core's time, as at one call a millisecond.
-const spin_ns_max = 20 * std.time.ns_per_us;
-const spin_wait_ns_max = 100 * std.time.ns_per_us;
+/// How long a task waiting for a result spins before it sleeps, longer
+/// than a round trip on a local connection, and the average wait past which
+/// it does not spin at all: a spin that ends before the result lands pays
+/// for the core and for the sleep, as at one call a millisecond. Waits
+/// that average less than the spin end in it, so it stays on under load.
+const spin_ns_max = 100 * std.time.ns_per_us;
 /// Spins between looks at the clock.
 const spin_check_count = 64;
 
@@ -1535,7 +1536,7 @@ pub const RawPromise = struct {
     fn wait_slow(vat: *Vat, io: Io, event: *Io.Event) Io.Cancelable!void {
         const start = Io.Clock.awake.now(io).nanoseconds;
         const average = vat.wait_ns.load(.monotonic);
-        if (vat.spin and average <= spin_wait_ns_max) {
+        if (vat.spin and average <= spin_ns_max) {
             spin: while (true) {
                 for (0..spin_check_count) |_| {
                     if (event.isSet()) break :spin;

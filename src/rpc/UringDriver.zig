@@ -56,6 +56,11 @@ wake_armed: bool = false,
 /// write the eventfd to wake it. Otherwise the loop applies the post on
 /// its next turn without one, sparing a syscall on each side.
 sleeping: std.atomic.Value(bool) = .init(false),
+/// Whether every post writes the eventfd. On one core the write is what
+/// lets the scheduler run the loop while a task is still posting, so
+/// results pile up ahead of the task; without it, the loop runs only once
+/// the task sleeps, and each wake then carries a single result.
+wake_always: bool,
 /// Whether the slots are one registered buffer. Registering fails when the
 /// slots exceed the memory-lock limit; plain reads and writes then serve.
 registered: bool = false,
@@ -105,18 +110,20 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
         .SUCCESS => {},
         else => |e| return posix.unexpectedErrno(e),
     }
+    const cores = std.Thread.getCpuCount() catch 1;
     driver.* = .{
         .vat = vat,
         .gpa = gpa,
         .connections = connections,
         .event_fd = @intCast(rc),
+        .wake_always = cores == 1,
     };
     vat.wake = .{ .ctx = driver, .function = wake };
     // The loop has a thread of its own, so a task waiting for a result may
     // spin while it runs on another core. With every thread pinned to one
     // core, spinning would only delay the loop. The std.Io driver's tasks
     // need the cores more than its waiters would gain.
-    vat.spin = (std.Thread.getCpuCount() catch 1) > 1;
+    vat.spin = cores > 1;
 }
 
 pub fn deinit(driver: *UringDriver) void {
@@ -130,7 +137,8 @@ pub fn deinit(driver: *UringDriver) void {
 fn wake(ctx: *anyopaque) void {
     const driver: *UringDriver = @ptrCast(@alignCast(ctx));
     // One poster writes; the loop clears the flag itself once it runs.
-    if (driver.sleeping.cmpxchgStrong(true, false, .acq_rel, .monotonic) != null) return;
+    if (!driver.wake_always and
+        driver.sleeping.cmpxchgStrong(true, false, .acq_rel, .monotonic) != null) return;
     const one: u64 = 1;
     // A full counter already wakes the loop, so a failed write loses nothing.
     _ = linux.write(driver.event_fd, std.mem.asBytes(&one), @sizeOf(u64));
