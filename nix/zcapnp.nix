@@ -1,5 +1,6 @@
 {inputs, ...}: {
   perSystem = {
+    config,
     lib,
     pkgs,
     system,
@@ -40,7 +41,9 @@
       installPhase = "touch $out";
     };
 
-    devShells.zcapnp = pkgs.mkShellNoCC {
+    # pre-commit.devShell installs the Git hooks and their tools.
+    devShells.default = pkgs.mkShellNoCC {
+      inputsFrom = [config.pre-commit.devShell];
       packages = [zig pkgs.capnproto];
     };
   };

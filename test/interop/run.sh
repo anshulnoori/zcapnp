@@ -48,6 +48,8 @@ pair() {
     kill "$pid"
     return 1
   fi
+  # CLIENT is a command and its arguments, so it splits on purpose.
+  # shellcheck disable=SC2086
   if ! timeout 60 $client "127.0.0.1:$port" >"$tmp/client.log" 2>&1 ||
     [ "$(grep -c PASS "$tmp/client.log")" -ne "$passes" ]; then
     echo "FAIL $name"

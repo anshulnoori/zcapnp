@@ -56,6 +56,7 @@
       "inputs": {
         "flake-compat": "flake-compat",
         "nixpkgs": [
+          "template",
           "nixpkgs"
         ]
       },
@@ -107,10 +108,9 @@
     "root": {
       "inputs": {
         "flake-parts": "flake-parts",
-        "git-hooks-nix": "git-hooks-nix",
         "import-tree": "import-tree",
         "nixpkgs": "nixpkgs",
-        "treefmt-nix": "treefmt-nix",
+        "template": "template",
         "zig": "zig"
       }
     },
@@ -130,9 +130,35 @@
         "type": "github"
       }
     },
+    "template": {
+      "inputs": {
+        "flake-parts": [
+          "flake-parts"
+        ],
+        "git-hooks-nix": "git-hooks-nix",
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "treefmt-nix": "treefmt-nix"
+      },
+      "locked": {
+        "lastModified": 1797881451,
+        "narHash": "sha256-J9uPfohMROZ2FL/WDp6QAmXtyZ80q74URNDOw0QtsO0=",
+        "owner": "anshulnoori",
+        "repo": "template",
+        "rev": "f7444a7f301d2c1a06f352b00487f1eff8f48a98",
+        "type": "github"
+      },
+      "original": {
+        "owner": "anshulnoori",
+        "repo": "template",
+        "type": "github"
+      }
+    },
     "treefmt-nix": {
       "inputs": {
         "nixpkgs": [
+          "template",
           "nixpkgs"
         ]
       },

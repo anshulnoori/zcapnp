@@ -11,14 +11,10 @@
 
     import-tree.url = "github:vic/import-tree";
 
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
+    template = {
+      url = "github:anshulnoori/template";
       inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    git-hooks-nix = {
-      url = "github:cachix/git-hooks.nix";
-      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-parts.follows = "flake-parts";
     };
 
     zig = {
@@ -28,6 +24,10 @@
   };
 
   outputs = inputs:
-    inputs.flake-parts.lib.mkFlake {inherit inputs;}
-    (inputs.import-tree ./nix);
+    inputs.flake-parts.lib.mkFlake {inherit inputs;} {
+      imports = [
+        inputs.template.flakeModules.default
+        (inputs.import-tree ./nix)
+      ];
+    };
 }

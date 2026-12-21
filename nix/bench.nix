@@ -1,6 +1,7 @@
 {inputs, ...}: {
   perSystem = {
     config,
+    lib,
     pkgs,
     system,
     ...
@@ -21,19 +22,21 @@
       installPhase = "install -Dm755 bench-cpp -t $out/bin";
     };
 
-    # Everything test/bench/run.sh needs.
-    devShells.bench = pkgs.mkShellNoCC {
-      packages = [
-        inputs.zig.packages.${system}."0.17.1"
-        pkgs.capnproto
-        config.packages.bench-cpp
-        pkgs.perf
-        pkgs.strace
-        pkgs.procps
-        pkgs.bc
-        pkgs.util-linux
-        pkgs.gawk
-      ];
+    # Everything test/bench/run.sh needs. perf and strace are Linux-only.
+    devShells = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      bench = pkgs.mkShellNoCC {
+        packages = [
+          inputs.zig.packages.${system}."0.17.1"
+          pkgs.capnproto
+          config.packages.bench-cpp
+          pkgs.perf
+          pkgs.strace
+          pkgs.procps
+          pkgs.bc
+          pkgs.util-linux
+          pkgs.gawk
+        ];
+      };
     };
   };
 }
