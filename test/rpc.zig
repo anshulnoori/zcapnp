@@ -1675,6 +1675,11 @@ const Raw = struct {
                 .sender_hosted => |id| d.set_sender_hosted(id),
                 .sender_promise => |id| d.set_sender_promise(id),
                 .receiver_answer => |q| (try d.init_receiver_answer()).set_question_id(q),
+                .receiver_answer_field => |a| {
+                    const pa = try d.init_receiver_answer();
+                    pa.set_question_id(a.question);
+                    (try pa.init_transform(1)).get(0).set_get_pointer_field(a.field);
+                },
             }
         }
         try raw.send_message(io, &msg);
@@ -1695,6 +1700,38 @@ const Raw = struct {
             },
         } else {
             try (try r.init_exception()).set_reason("broken");
+        }
+        try raw.send_message(io, &msg);
+    }
+
+    /// Answers question `question` with a struct whose pointer fields hold
+    /// `caps`, in order.
+    fn send_return_caps(
+        raw: *Raw,
+        io: Io,
+        minter: *Minter,
+        question: u32,
+        caps: []const Descriptor,
+    ) !void {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        var buffer: [64]rpc.Client = undefined;
+        var table: capnp.CapTable = .{ .clients = &buffer };
+        msg.cap_table = &table;
+        defer for (table.items()) |c| c.release(io);
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(question);
+        const results = try ret.init_results();
+        const content = try results.get_content().init_struct(0, @intCast(caps.len));
+        const descriptors = try results.init_cap_table(@intCast(caps.len));
+        for (caps, 0..) |cap, i| {
+            try content.get_pointer(@intCast(i)).set_capability(minter.client);
+            const d = descriptors.get(@intCast(i));
+            switch (cap) {
+                .sender_hosted => |id| d.set_sender_hosted(id),
+                .receiver_hosted => |id| d.set_receiver_hosted(id),
+                .receiver_answer => |q| (try d.init_receiver_answer()).set_question_id(q),
+            }
         }
         try raw.send_message(io, &msg);
     }
@@ -1809,6 +1846,8 @@ const CallSpec = struct {
         sender_promise: u32,
         /// The results of one of the vat's answers, with no transform.
         receiver_answer: u32,
+        /// Pointer field `field` of the results of one of its answers.
+        receiver_answer_field: struct { question: u32, field: u16 },
     } = &.{},
     yourself: bool = false,
     /// Targets this question's results instead of `target`: their pointer
@@ -3274,6 +3313,132 @@ fn test_forwarded_answer_keeps_e_order(driver: Driver) !void {
     }
 }
 
+/// A near peer Z cannot use embargoes on a forwarded answer to fill the
+/// far peer Y's: one message naming many paths of the answer starts at
+/// most Z's share of embargoes on Y, and Y's own still find room.
+fn test_forwarded_embargoes_keep_their_own_share(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var z: RawMoreStuff = undefined;
+    try z.init(io, driver, options);
+    defer z.deinit(io);
+    const y = try z.second(io);
+    defer z.second_end(io, y);
+    const calls_max = Pair.options.calls_max;
+
+    // Z calls Y's capability 7 through the vat, and pipelines on the call.
+    const bootstrap_y = try y.bootstrap_export(io);
+    try y.send_call(io, &z.minter, .{
+        .question = 1,
+        .target = bootstrap_y,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var reply = try y.next_return(1);
+    reply.deinit();
+    try z.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_held.id,
+    });
+    reply = try z.raw.next_return(1);
+    const held = blk: {
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        break :blk (try (try ret.get_results()).get_cap_table()).get(0).get_sender_hosted();
+    };
+    try z.raw.send_call(io, &z.minter, .{
+        .question = 2,
+        .target = held,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 3 }},
+    });
+    try z.raw.send_call(io, &z.minter, .{
+        .question = 3,
+        .target = 0,
+        .promised = 2,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    var forwarded = try y.next_kind(.call);
+    const question, const z_at_y = blk: {
+        defer forwarded.deinit();
+        const call = try (try forwarded.get_root(rpc.wire.Message)).get_call();
+        const caps = try (try call.get_params()).get_cap_table();
+        break :blk .{ call.get_question_id(), caps.get(0).get_sender_hosted() };
+    };
+    var pipelined = try y.next_kind(.call);
+    pipelined.deinit();
+    // Y answers with more paths to Z's capability than Y has embargoes.
+    var paths: [calls_max + 1]Descriptor = undefined;
+    for (&paths) |*d| d.* = .{ .receiver_hosted = z_at_y };
+    try y.send_return_caps(io, &z.minter, question, &paths);
+    reply = try z.raw.next_return(2);
+    reply.deinit();
+    // One message from Z names every path, each a new pipeline.
+    var caps: [calls_max + 1]@typeInfo(@FieldType(CallSpec, "caps")).pointer.child = undefined;
+    for (&caps, 0..) |*c, i| c.* = .{ .receiver_answer_field = .{
+        .question = 2,
+        .field = @intCast(i),
+    } };
+    try z.call(io, .{
+        .question = 4,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &caps,
+    });
+    reply = try z.raw.next_return(4);
+    reply.deinit();
+    // They start at most Z's share of embargoes on Y.
+    try testing.expectEqual(calls_max, try disembargoes_before_return(y, io, 8));
+
+    // Z calls a promise of Y's through the vat, and Y resolves it to the
+    // vat's own bootstrap: the vat must embargo it on Y.
+    try y.send_call(io, &z.minter, .{
+        .question = 2,
+        .target = bootstrap_y,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 6 }},
+    });
+    reply = try y.next_return(2);
+    reply.deinit();
+    const promise = try get_held_promise(&z.raw, io, &z.minter, z.bootstrap, 5);
+    try z.raw.send_call(io, &z.minter, .{
+        .question = 6,
+        .target = promise,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    _ = try y.next_call();
+    try y.send_resolve(io, 6, .{ .receiver_hosted = bootstrap_y });
+
+    // Y is not aborted, and gets the disembargo for its own embargo.
+    try testing.expectEqual(1, try disembargoes_before_return(y, io, 9));
+}
+
+/// Bootstraps the vat as `question` and counts the disembargoes that come
+/// before the answer. The vat must not abort.
+fn disembargoes_before_return(raw: *Raw, io: Io, question: u32) !u32 {
+    try raw.send_bootstrap(io, question);
+    var count: u32 = 0;
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        try testing.expect(root.which() != .abort);
+        if (root.which() == .disembargo) count += 1;
+        if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == question) {
+            return count;
+        }
+    }
+}
+
 /// The method of the vat's next `Call`, which must come before any
 /// `Disembargo`.
 fn next_call_method(raw: *Raw) !u16 {
@@ -3595,6 +3760,10 @@ test "promise cap resolves between starting request and sending it" {
 
 test "Dropping capability during call doesn't destroy server" {
     for (drivers) |driver| try test_dropping_capability_during_call(driver);
+}
+
+test "forwarded embargoes keep their own share" {
+    for (drivers) |driver| try test_forwarded_embargoes_keep_their_own_share(driver);
 }
 
 test "a forwarded answer keeps E-order" {

@@ -447,6 +447,7 @@ const ClientEntry = struct {
         session: u16,
         /// The promise kept so the disembargo can name its question.
         promise: u32,
+        forwarded: bool = false,
     } = null,
     /// Calls held until the embargo lifts.
     queued: List = .{},
@@ -566,6 +567,10 @@ const Session = struct {
     exports: std.AutoHashMapUnmanaged(u32, Export) = .empty,
     /// Nodes waiting for an embargo on the peer.
     embargoes: u16 = 0,
+    /// Of those, the ones on answers another peer had this vat forward:
+    /// see `embargo_forwarded`. They have a share of their own, so that
+    /// peer cannot fill this one's.
+    embargoes_forwarded: u16 = 0,
     /// The peer's disembargoes waiting to be reflected: see `Probe`.
     reflections: u16 = 0,
     /// Nodes its messages made: see `nodes_per_session`.
@@ -736,10 +741,10 @@ fn index_count(count: u64) u32 {
 
 /// Records a session may have unwritten, beyond its slots: one finish or
 /// return per call each way, one release per import, one resolve per
-/// export, one disembargo per embargo, and a few more. Records past these
+/// export, one disembargo per embargo of either share, and a few more. Records past these
 /// come from a peer that sends faster than it reads, which aborts.
 fn records_per_session(o: Options) u32 {
-    return 3 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4;
+    return 4 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4;
 }
 
 /// Entries a session's outbox and waiting list can hold: records are
@@ -865,6 +870,7 @@ fn reset_session(s: *Session) void {
     s.imports.clearRetainingCapacity();
     s.exports.clearRetainingCapacity();
     s.embargoes = 0;
+    s.embargoes_forwarded = 0;
     s.nodes = 0;
     s.waiting = .{ .items = s.waiting.items };
     s.questions = 0;
@@ -3164,18 +3170,25 @@ fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: Wir
     _ = vat.client_dup_index(client);
     assert(vat.clients[client].embargo == null);
     vat.clients[client].embargo = .{ .session = session, .promise = promise };
+    vat.send_disembargo(session, client, target);
+    return true;
+}
+
+/// Sends the `Disembargo` that lifts node `client`'s embargo once the peer
+/// on `session` reflects it.
+fn send_disembargo(vat: *Vat, session: u16, client: u32, target: WireTarget) void {
     vat.queue_record_ordered(session, .{ .disembargo = .{
         .target = target,
         .context = .{ .sender_loopback = client },
     } });
-    return true;
 }
 
 fn lift_embargo(vat: *Vat, client: u32) void {
     const e = &vat.clients[client];
     const emb = e.embargo.?;
     e.embargo = null;
-    vat.sessions[emb.session].embargoes -= 1;
+    const s = &vat.sessions[emb.session];
+    if (emb.forwarded) s.embargoes_forwarded -= 1 else s.embargoes -= 1;
     if (emb.promise != none) switch (vat.promises[emb.promise].route) {
         .question => |*q| if (q.embargo == client) {
             q.embargo = none;
@@ -3249,6 +3262,9 @@ fn reflect(vat: *Vat, session: u16, at: u32, id: u32) bool {
 /// calls come back through this vat, and must not be overtaken. As
 /// `rpc.c++` keeps one pipeline client per answer, the first such node
 /// starts the embargo and later ones on the same path forward to it.
+/// These embargoes have their own share of the far session's, `calls_max`;
+/// past it, calls go on unordered, which only the peer that asked for
+/// them sees.
 fn embargo_forwarded(vat: *Vat, session: u16, index: u32, p: u32, ops: Ops) void {
     const promise = &vat.promises[p];
     if (promise.state != .done or promise.failed or promise.route != .question) return;
@@ -3264,13 +3280,15 @@ fn embargo_forwarded(vat: *Vat, session: u16, index: u32, p: u32, ops: Ops) void
     }
     if (q.embargo == none and !q.pipelined) return;
     if (vat.clients[vat.walk(index)].embargo != null) return;
-    // Without room for one, calls go on unordered, as before this vat
-    // pipelined: the other peer is the one holding the embargoes.
+    // Calls that go back over the far session follow the earlier ones.
+    if (vat.reaches_session(index, q.session)) return;
     const s = &vat.sessions[q.session];
-    if (s.state != .open or s.embargoes == vat.options.calls_max) return;
+    if (s.state != .open or s.embargoes_forwarded == vat.options.calls_max) return;
+    s.embargoes_forwarded += 1;
     vat.promise_ref(p);
-    const target: WireTarget = .{ .promised = .{ .question = p, .ops = ops } };
-    assert(vat.start_embargo(q.session, index, p, target));
+    _ = vat.client_dup_index(index);
+    vat.clients[index].embargo = .{ .session = q.session, .promise = p, .forwarded = true };
+    vat.send_disembargo(q.session, index, .{ .promised = .{ .question = p, .ops = ops } });
     if (q.embargo != none) return;
     // The `Disembargo` goes after every call pipelined so far.
     q.pipelined = false;
