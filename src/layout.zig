@@ -455,7 +455,7 @@ pub const PointerReader = struct {
 
     fn get_bytes(self: PointerReader) Error!?[]const u8 {
         const t = (try self.resolve()) orelse return null;
-        if (self.nesting == 0) return error.NestingLimitExceeded;
+        // Blobs hold no pointers, so as in C++ they spend no nesting.
         if (kind_of(t.tag) != .list) return error.UnexpectedPointerType;
         const lp: ListPointer = @bitCast(t.tag);
         if (lp.element_size != .byte) return error.IncompatibleListType;
