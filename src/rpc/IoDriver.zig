@@ -73,13 +73,13 @@ fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
     var buffer: [16 * 1024]u8 = undefined;
     var reader = stream.reader(io, &buffer);
     while (true) {
-        const slot = vat.big_free.getOne(io) catch return;
+        const slot = vat.slots_free.getOne(io) catch return;
         read_frame(vat, &reader.interface, slot) catch {
-            vat.big_free.putOneUncancelable(io, slot) catch unreachable;
+            vat.slots_free.putOneUncancelable(io, slot) catch unreachable;
             return;
         };
         vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch {
-            vat.big_free.putOneUncancelable(io, slot) catch unreachable;
+            vat.slots_free.putOneUncancelable(io, slot) catch unreachable;
             return;
         };
     }

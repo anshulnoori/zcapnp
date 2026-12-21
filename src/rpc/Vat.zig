@@ -527,7 +527,7 @@ pub const Usage = struct {
     sessions: u32 = 0,
     clients: u32 = 0,
     promises: u32 = 0,
-    big_slots: u32 = 0,
+    slots: u32 = 0,
     /// Frames queued for peers and frames handled from them, over the
     /// vat's life: a peer whose counts match has nothing in flight.
     frames_sent: u64 = 0,
@@ -545,10 +545,9 @@ const Sync = struct {
 allocator: Allocator,
 io: Io,
 options: Options,
-slots: []Slot,
 /// Slots, each for one whole message.
-big_count: u32,
-big_free: Io.Queue(u32),
+slots: []Slot,
+slots_free: Io.Queue(u32),
 segments_buffer: [][]const u8,
 caps_buffer: []Client,
 bytes_buffer: []align(word_bytes) u8,
@@ -595,7 +594,7 @@ arena: std.heap.ArenaAllocator,
 
 /// Slots for whole messages: for each session, two per question and answer
 /// (the call or params, and the results) and two spares, plus the local ones.
-pub fn big_slots_count(o: Options) u32 {
+pub fn slots_count(o: Options) u32 {
     const per_session = 2 * (@as(u32, o.questions_max) + o.answers_max) + 2;
     return @as(u32, o.sessions_max) * per_session + o.local_slots;
 }
@@ -610,15 +609,15 @@ fn records_per_session(o: Options) u32 {
 }
 
 /// Entries a session's outbox and waiting list can hold: records are
-/// admitted only while both together hold fewer than `big_count` plus
+/// admitted only while both together hold fewer than the slots plus
 /// `records_per_session`, every slot is in at most one of them once, and
 /// an abort needs no room.
 fn queue_count(vat: *const Vat) u32 {
-    return 2 * vat.big_count + records_per_session(vat.options) + 1;
+    return 2 * @as(u32, @intCast(vat.slots.len)) + records_per_session(vat.options) + 1;
 }
 
 /// Bytes of segment table room before a slot's first segment.
-fn big_header_room(o: Options) u32 {
+fn header_room(o: Options) u32 {
     return @intCast(std.mem.alignForward(usize, 4 + 4 * @as(usize, o.segments_per_frame_max), 8));
 }
 
@@ -635,8 +634,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .options = options,
         .arena = .init(gpa),
         .slots = &.{},
-        .big_count = big_slots_count(options),
-        .big_free = undefined,
+        .slots_free = undefined,
         .segments_buffer = &.{},
         .caps_buffer = &.{},
         .bytes_buffer = &.{},
@@ -684,7 +682,7 @@ fn free_list(comptime T: type, a: Allocator, io: Io, first: u32, count: u32) !Io
 
 fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     const o = vat.options;
-    const count = vat.big_count;
+    const count = slots_count(o);
     const bytes = @as(usize, count) * o.message_bytes_max;
     vat.bytes_buffer = try a.alignedAlloc(u8, .@"8", bytes);
     vat.slots = try a.alloc(Slot, count);
@@ -696,12 +694,12 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
         slot.* = .{
             .list_bytes = @alignCast(lists[i * list_bytes ..][0..list_bytes]),
             .bytes = @alignCast(vat.bytes_buffer[i * o.message_bytes_max ..][0..o.message_bytes_max]),
-            .header_room = big_header_room(o),
+            .header_room = header_room(o),
             .caps = .{ .clients = vat.caps_buffer[i * o.caps_per_message_max ..][0..o.caps_per_message_max] },
             .segments = vat.segments_buffer[i * segs_max ..][0..segs_max],
         };
     }
-    vat.big_free = try free_list(u32, a, vat.io, 0, count);
+    vat.slots_free = try free_list(u32, a, vat.io, 0, count);
 }
 
 fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
@@ -838,8 +836,8 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     for (vat.promises) |*p| {
         if (p.state != .free) u.promises += 1;
     }
-    for (vat.slots[0..vat.big_count]) |*slot| {
-        if (slot.state != .free) u.big_slots += 1;
+    for (vat.slots) |*slot| {
+        if (slot.state != .free) u.slots += 1;
     }
     barrier.event.set(vat.io);
 }
@@ -848,7 +846,7 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
 // Slots
 
 fn take_big(vat: *Vat, io: Io) Error!u32 {
-    return vat.big_free.getOne(io) catch |err| switch (err) {
+    return vat.slots_free.getOne(io) catch |err| switch (err) {
         error.Closed => error.Closed,
         error.Canceled => error.Canceled,
     };
@@ -857,7 +855,7 @@ fn take_big(vat: *Vat, io: Io) Error!u32 {
 /// A free big slot if one is free now. Actor only.
 fn try_take_big(vat: *Vat) ?u32 {
     var buffer: [1]u32 = undefined;
-    const n = vat.big_free.getUncancelable(vat.io, &buffer, 0) catch return null;
+    const n = vat.slots_free.getUncancelable(vat.io, &buffer, 0) catch return null;
     return if (n == 1) buffer[0] else null;
 }
 
@@ -945,7 +943,7 @@ fn slot_free(vat: *Vat, index: u32) void {
     assert(slot.refs == 0 and !slot.writing);
     assert(slot.caps.count == 0);
     slot.state = .free;
-    vat.big_free.putOneUncancelable(vat.io, index) catch unreachable;
+    vat.slots_free.putOneUncancelable(vat.io, index) catch unreachable;
 }
 
 /// Writes the segment table of a built message before its first segment.
@@ -1062,7 +1060,7 @@ fn record_admitted(vat: *Vat, session: u16) bool {
     const s = &vat.sessions[session];
     if (s.state != .open or s.abort != null) return false;
     const queued = vat.queue_len(&s.outbox) + s.waiting.count;
-    if (queued < vat.big_count + records_per_session(vat.options)) return true;
+    if (queued < vat.slots.len + records_per_session(vat.options)) return true;
     vat.abort_later(session, .init(.overloaded, "too many unwritten messages"));
     return false;
 }
