@@ -325,16 +325,23 @@ pub const Slot = struct {
     reader_ready: bool = false,
 };
 
-/// A `local_server` in progress: routed like a call, it stops where a call
-/// would run or leave this vat. It waits in the same lists as calls, past
-/// the slots' indexes, but holds no message slot, so probes waiting on a
-/// peer's promise never take one a reader needs.
+/// Something that waits for a capability to resolve, routed like a call:
+/// it stops where a call would run or leave this vat. It waits in the same
+/// lists as calls, past the slots' indexes, but holds no message slot, so
+/// probes waiting on a peer's promise never take one a reader needs.
 const Probe = struct {
     /// Changes as each probe finishes, so a late cancel finds no other.
     generation: u32 = 0,
     target: Client = .{},
-    /// The task's wait, on its stack, until the probe finishes.
-    waiter: ?*Waiter = null,
+    /// What finishing it does.
+    then: union(enum) {
+        free,
+        /// Wakes a `local_server` task waiting on its stack.
+        wake: *Waiter,
+        /// Reflects a peer's `Disembargo` once the capability resolves,
+        /// behind the calls made to it before, as `rpc.c++` does.
+        reflect: struct { session: u16, id: u32 },
+    } = .free,
     next: u32 = none,
     /// The list it waits in, for a cancel to take it out.
     queue: ?*List = null,
@@ -468,6 +475,11 @@ const Question = struct {
     returned: bool = false,
     finish_sent: bool = false,
     no_finish_needed: bool = false,
+    /// Whether calls went out on its results that no embargo covers yet,
+    /// and the node of the embargo that covers them meanwhile: see
+    /// `embargo_forwarded`.
+    pipelined: bool = false,
+    embargo: u32 = none,
 
     /// Whether the peer is done with the id: it sent the `Return`, and
     /// needs no `Finish` or has it.
@@ -512,6 +524,8 @@ const Session = struct {
     exports: std.AutoHashMapUnmanaged(u32, Export) = .empty,
     /// Nodes waiting for an embargo on the peer.
     embargoes: u16 = 0,
+    /// The peer's disembargoes waiting to be reflected: see `Probe`.
+    reflections: u16 = 0,
     /// Nodes its messages made: see `nodes_per_session`.
     nodes: u32 = 0,
     /// What the driver writes, in order.
@@ -588,6 +602,8 @@ slots_free: Io.Queue(u32),
 /// Probes, named in lists by `slots.len` plus their index.
 probes: []Probe,
 probe_free: Io.Queue(u32),
+/// Probes `local_server` holds: see `probes_count`.
+probes_local: std.atomic.Value(u32) = .init(0),
 segments_buffer: [][]const u8,
 caps_buffer: []Client,
 bytes_buffer: []align(word_bytes) u8,
@@ -662,10 +678,15 @@ fn promises_count(o: Options) u32 {
     return index_count((@as(u64, o.sessions_max) + 1) * 2 * @as(u64, o.calls_max));
 }
 
-/// Probes of the whole vat: one per call each way on each session, and as
-/// many again for local use. Past these, `local_server` is overloaded.
-fn probes_count(o: Options) u32 {
+/// Probes `local_server` may hold at once. More are overloaded.
+fn probes_local_max(o: Options) u32 {
     return index_count((@as(u64, o.sessions_max) + 1) * o.calls_max);
+}
+
+/// Probes of the whole vat: the local ones, and a reflection per call each
+/// way on each session, which more aborts.
+fn probes_count(o: Options) u32 {
+    return index_count(probes_local_max(o) + @as(u64, o.sessions_max) * o.calls_max);
 }
 
 /// A count of entries named by `u32` indexes, which keep `none` free.
@@ -923,7 +944,7 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
         if (slot.state != .free) u.slots += 1;
     }
     for (vat.probes) |*probe| {
-        if (probe.waiter != null) u.probes += 1;
+        if (probe.then != .free) u.probes += 1;
     }
     barrier.event.set(vat.io);
 }
@@ -1494,15 +1515,17 @@ fn resolve_local(vat: *Vat, node: Client, to: Client) void {
 /// Fails with `Overloaded` when every probe is in use.
 pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
     if (c.is_null()) return null;
-    var buffer: [1]u32 = undefined;
-    const n = vat.probe_free.getUncancelable(io, &buffer, 0) catch return error.Closed;
-    if (n == 0) return error.Overloaded;
-    const index = buffer[0];
+    if (vat.probes_local.fetchAdd(1, .acquire) >= probes_local_max(vat.options)) {
+        _ = vat.probes_local.fetchSub(1, .release);
+        return error.Overloaded;
+    }
+    // Reflections never take the local share, so one is free.
+    const index = vat.probe_take().?;
     var waiter: Probe.Waiter = .{};
     const probe = &vat.probes[index];
     const probe_handle: Handle = .{ .index = index, .generation = probe.generation };
     probe.target = c.dup();
-    probe.waiter = &waiter;
+    probe.then = .{ .wake = &waiter };
     // The probe points at `waiter` until the actor finishes it, so a
     // canceled wait asks the actor to and waits for that.
     vat.post_uncancelable(io, .{ .probe = index });
@@ -1928,6 +1951,7 @@ fn deliver(vat: *Vat, index: u32) void {
             switch (p.route) {
                 .question => |q| {
                     e.received_call = true;
+                    p.route.question.pipelined = true;
                     const target: WireTarget = .{ .promised = .{
                         .question = pl.promise,
                         .ops = pl.ops,
@@ -1940,46 +1964,88 @@ fn deliver(vat: *Vat, index: u32) void {
     }
 }
 
+/// A free probe, if there is one now. Any task.
+fn probe_take(vat: *Vat) ?u32 {
+    var buffer: [1]u32 = undefined;
+    const n = vat.probe_free.getUncancelable(vat.io, &buffer, 0) catch unreachable;
+    return if (n == 1) buffer[0] else null;
+}
+
 /// Routes probe `index`, a list index past the slots, as a call: it ends at
 /// a local server or anything not local, and waits behind embargoes and
 /// promises that will resolve.
 fn deliver_probe(vat: *Vat, index: u32) void {
-    const at = vat.walk(vat.probes[index - vat.slots.len].target.index);
-    const e = &vat.clients[at];
-    if (e.embargo != null) return vat.list_push(&e.queued, index);
-    switch (e.kind) {
-        .free, .forward => unreachable,
-        .promise => vat.list_push(&e.queued, index),
-        .local => |server| vat.finish_probe(index, server),
-        .broken => vat.finish_probe(index, null),
-        // A promise the peer hosts resolves with a `Resolve`.
-        .import => |imp| if (imp.promise)
-            vat.list_push(&e.queued, index)
-        else
-            vat.finish_probe(index, null),
-        .pipeline => |pl| vat.list_push(&vat.promises[pl.promise].queued, index),
-    }
+    const probe = &vat.probes[index - vat.slots.len];
+    const at = vat.walk(probe.target.index);
+    const list = if (probe.then == .reflect) vat.calls_wait_at(at) else vat.waits_at(at);
+    if (list) |l| return vat.list_push(l, index);
+    vat.finish_probe(index, at);
 }
 
-fn finish_probe(vat: *Vat, index: u32, server: ?Server) void {
+/// Where an unwrap reaching node `at`, the end of a walk, waits for it to
+/// resolve to a server, or null when it has: where calls wait, and on a
+/// promise the peer hosts, which resolves with a `Resolve`.
+fn waits_at(vat: *Vat, at: u32) ?*List {
+    const e = &vat.clients[at];
+    if (e.embargo != null) return &e.queued;
+    return switch (e.kind) {
+        .free, .forward => unreachable,
+        .promise => &e.queued,
+        .import => |imp| if (imp.promise) &e.queued else null,
+        .pipeline => |pl| &vat.promises[pl.promise].queued,
+        .local, .broken => null,
+    };
+}
+
+/// Where calls reaching node `at`, the end of a walk, wait in this vat, or
+/// null when they go on at once: a reflected disembargo waits there, behind
+/// them.
+fn calls_wait_at(vat: *Vat, at: u32) ?*List {
+    const e = &vat.clients[at];
+    if (e.embargo != null) return &e.queued;
+    return switch (e.kind) {
+        .free, .forward => unreachable,
+        .promise => &e.queued,
+        .pipeline => |pl| switch (vat.promises[pl.promise].route) {
+            .none, .local => &vat.promises[pl.promise].queued,
+            .question => null,
+        },
+        .import, .local, .broken => null,
+    };
+}
+
+/// Frees probe `index` once it reached node `at`, or with nothing when
+/// `at` is null: it was canceled, or its session ended.
+fn finish_probe(vat: *Vat, index: u32, at: ?u32) void {
     const i: u32 = @intCast(index - vat.slots.len);
     const probe = &vat.probes[i];
     assert(probe.next == none and probe.queue == null);
-    const waiter = probe.waiter.?;
+    const then = probe.then;
     const target = probe.target;
     probe.* = .{ .generation = probe.generation +% 1 };
     vat.probe_free.putOneUncancelable(vat.io, i) catch unreachable;
+    switch (then) {
+        .free => unreachable,
+        .wake => |waiter| {
+            _ = vat.probes_local.fetchSub(1, .release);
+            const e = if (at) |node| &vat.clients[node] else null;
+            waiter.server = if (e != null and e.?.kind == .local) e.?.kind.local else null;
+            waiter.event.set(vat.io);
+        },
+        .reflect => |r| {
+            vat.sessions[r.session].reflections -= 1;
+            if (at) |node| if (!vat.reflect(r.session, node, r.id)) {
+                vat.abort_later(r.session, .init(.failed, reflect_violation));
+            };
+        },
+    }
     vat.client_unref(target);
-    waiter.server = server;
-    waiter.event.set(vat.io);
 }
 
-/// Finishes probe `h` with nothing if it has not finished: its `probe`
-/// command came first, so it waits in a list.
-fn cancel_probe(vat: *Vat, h: Handle) void {
-    const probe = &vat.probes[h.index];
-    if (probe.generation != h.generation) return;
-    const index: u32 = @intCast(vat.slots.len + h.index);
+/// Takes probe `i` out of the list it waits in, and frees it with nothing.
+fn drop_probe(vat: *Vat, i: u32) void {
+    const probe = &vat.probes[i];
+    const index: u32 = @intCast(vat.slots.len + i);
     const list = probe.queue.?;
     var prev: u32 = none;
     var at = list.head;
@@ -1994,6 +2060,13 @@ fn cancel_probe(vat: *Vat, h: Handle) void {
     probe.next = none;
     probe.queue = null;
     vat.finish_probe(index, null);
+}
+
+/// Finishes probe `h` with nothing if it has not finished: its `probe`
+/// command came first, so it waits in a list.
+fn cancel_probe(vat: *Vat, h: Handle) void {
+    if (vat.probes[h.index].generation != h.generation) return;
+    vat.drop_probe(h.index);
 }
 
 /// Fails a call before it ran, and frees its slot.
@@ -2730,6 +2803,17 @@ fn answer_client(
         ) }) orelse return error.Overloaded;
         return vat.client_handle(c);
     };
+    const ops = try vat.read_ops(pa);
+    vat.promise_ref(p);
+    const c = vat.client_new_for(session, .{ .pipeline = .{ .promise = p, .ops = ops } }) orelse {
+        vat.promise_unref(p);
+        return error.Overloaded;
+    };
+    vat.pipeline_link(c);
+    return vat.client_handle(c);
+}
+
+fn read_ops(vat: *Vat, pa: wire.PromisedAnswer.Reader) (Error || Violation)!Ops {
     var ops: Ops = .{};
     const transform = try pa.get_transform();
     for (0..transform.len()) |i| {
@@ -2743,13 +2827,7 @@ fn answer_client(
             _ => return vat.violate("unknown pipeline op"),
         }
     }
-    vat.promise_ref(p);
-    const c = vat.client_new_for(session, .{ .pipeline = .{ .promise = p, .ops = ops } }) orelse {
-        vat.promise_unref(p);
-        return error.Overloaded;
-    };
-    vat.pipeline_link(c);
-    return vat.client_handle(c);
+    return ops;
 }
 
 /// A client for a capability the peer hosts, sharing one import per id.
@@ -3058,6 +3136,12 @@ fn lift_embargo(vat: *Vat, client: u32) void {
     const emb = e.embargo.?;
     e.embargo = null;
     vat.sessions[emb.session].embargoes -= 1;
+    if (emb.promise != none) switch (vat.promises[emb.promise].route) {
+        .question => |*q| if (q.embargo == client) {
+            q.embargo = none;
+        },
+        else => {},
+    };
     vat.redeliver(&e.queued);
     vat.export_resolved(client);
     if (emb.promise != none) vat.promise_unref(emb.promise);
@@ -3068,14 +3152,36 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
     const ctx = d.get_context();
     switch (ctx.which()) {
         .sender_loopback => {
-            const c = try vat.read_target(session, try d.get_target());
+            const t = try d.get_target();
+            const c = try vat.read_target(session, t);
             defer vat.client_unref(c);
-            const target = vat.loopback_target(session, c.index) orelse
-                return vat.violate("disembargo target does not point back to the sender");
-            vat.queue_record_ordered(session, .{ .disembargo = .{
-                .target = target,
-                .context = .{ .receiver_loopback = ctx.get_sender_loopback() },
-            } });
+            const id = ctx.get_sender_loopback();
+            // The reflection must not overtake calls made to the target
+            // before: it waits where they wait in this vat, behind an
+            // embargo or a promise, as `rpc.c++` waits for the target to
+            // resolve. When the target is an answer this vat forwarded and
+            // pipelined calls on, those calls come back to the sender
+            // through here, so it waits behind an embargo started now.
+            const forwarded = if (t.which() == .promised_answer)
+                try vat.embargo_forwarded(session, c.index, try t.get_promised_answer())
+            else
+                null;
+            const at = forwarded orelse vat.walk(c.index);
+            const list = vat.calls_wait_at(at) orelse {
+                if (!vat.reflect(session, at, id)) return vat.violate(reflect_violation);
+                return;
+            };
+            const s = &vat.sessions[session];
+            if (s.reflections == vat.options.calls_max) {
+                return vat.violate("too many disembargoes waiting");
+            }
+            // The session's share of probes is free: see `probes_count`.
+            const i = vat.probe_take().?;
+            s.reflections += 1;
+            const probe = &vat.probes[i];
+            probe.target = c.dup();
+            probe.then = .{ .reflect = .{ .session = session, .id = id } };
+            vat.list_push(list, @intCast(vat.slots.len + i));
         },
         .receiver_loopback => {
             const id = ctx.get_receiver_loopback();
@@ -3087,6 +3193,52 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
         },
         else => return vat.violate("unsupported disembargo"),
     }
+}
+
+const reflect_violation = "disembargo target does not point back to the sender";
+
+/// Sends `session` the reflection of its disembargo `id` through node
+/// `at`, the end of a walk. Returns false when `at` does not lead back to
+/// the peer.
+fn reflect(vat: *Vat, session: u16, at: u32, id: u32) bool {
+    const target = vat.loopback_target(session, at) orelse return false;
+    vat.queue_record_ordered(session, .{ .disembargo = .{
+        .target = target,
+        .context = .{ .receiver_loopback = id },
+    } });
+    return true;
+}
+
+/// The embargoed node a disembargo through `pa`, which resolved to node
+/// `index`, waits behind, when the answer was a call this vat forwarded
+/// to another peer and pipelined calls on: those calls come back through
+/// this vat, and the embargo lifts once they have. Starts the embargo on
+/// `index` unless one for the answer waits already.
+fn embargo_forwarded(
+    vat: *Vat,
+    session: u16,
+    index: u32,
+    pa: wire.PromisedAnswer.Reader,
+) (Error || Violation)!?u32 {
+    const p = vat.sessions[session].answers.get(pa.get_question_id()) orelse return null;
+    const promise = &vat.promises[p];
+    if (promise.state != .done or promise.failed or promise.route != .question) return null;
+    const q = &promise.route.question;
+    if (q.session == session) return null;
+    if (q.embargo != none) return q.embargo;
+    if (!q.pipelined or vat.clients[vat.walk(index)].embargo != null) return null;
+    const s = &vat.sessions[q.session];
+    // Without room for one the reflection goes now, as before calls
+    // pipelined: the other peer is the one holding the embargoes.
+    if (s.state != .open or s.embargoes == vat.options.calls_max) return null;
+    const ops = try vat.read_ops(pa);
+    vat.promise_ref(p);
+    const target: WireTarget = .{ .promised = .{ .question = p, .ops = ops } };
+    assert(vat.start_embargo(q.session, index, p, target));
+    // The `Disembargo` goes after every call pipelined so far.
+    q.pipelined = false;
+    q.embargo = index;
+    return index;
 }
 
 /// Where a capability the peer resolved into one of its own lives on the
@@ -3246,6 +3398,12 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
 
 fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
+    // Its disembargoes wait for nothing now.
+    for (vat.probes, 0..) |*probe, i| switch (probe.then) {
+        .reflect => |r| if (r.session == session) vat.drop_probe(@intCast(i)),
+        else => {},
+    };
+    assert(s.reflections == 0);
     var imports = s.imports.valueIterator();
     while (imports.next()) |c| vat.clients[c.*].kind = .{ .broken = failure };
     // Probes waiting for a promise now see it broken. Each import is broken

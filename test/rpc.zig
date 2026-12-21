@@ -1708,6 +1708,39 @@ const Raw = struct {
         try raw.send_message(io, &msg);
     }
 
+    /// Skips messages up to the next one of kind `which`.
+    fn next_kind(raw: *Raw, which: rpc.wire.Message.Which) !capnp.Message {
+        while (true) {
+            var m = (try raw.next()) orelse return error.ConnectionClosed;
+            if ((try m.get_root(rpc.wire.Message)).which() == which) return m;
+            m.deinit();
+        }
+    }
+
+    /// Sends a `Disembargo` with sender loopback `id` to the results of
+    /// `question`, or reflects `id` to export `target` as a receiver
+    /// loopback.
+    fn send_disembargo(raw: *Raw, io: Io, to: union(enum) {
+        sender_loopback: struct { question: u32, id: u32 },
+        receiver_loopback: struct { target: u32, id: u32 },
+    }) !void {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const d = try (try msg.init_root(rpc.wire.Message)).init_disembargo();
+        const target = try d.init_target();
+        switch (to) {
+            .sender_loopback => |l| {
+                (try target.init_promised_answer()).set_question_id(l.question);
+                d.get_context().set_sender_loopback(l.id);
+            },
+            .receiver_loopback => |l| {
+                target.set_imported_cap(l.target);
+                d.get_context().set_receiver_loopback(l.id);
+            },
+        }
+        try raw.send_message(io, &msg);
+    }
+
     /// Waits for the vat's next `Call` and returns its question id.
     fn next_call(raw: *Raw) !u32 {
         while (true) {
@@ -3118,6 +3151,110 @@ fn test_resolve_cycle_through_an_embargo(driver: Driver) !void {
     try b.expect_violation(io, 9);
 }
 
+/// `Two-hop embargo` with the far peer held back: the vat forwards A's
+/// call to B, and a call A pipelines on it. B answers with A's own
+/// capability but returns the pipelined call only after A's disembargoes
+/// reached the vat. The vat must reflect them only after the call came
+/// back through it, as `rpc.c++` does: it embargoes on B first.
+fn test_disembargo_waits_for_a_forwarded_answer(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+
+    // The vat holds B's capability 7 and exports it to A.
+    const bootstrap_b = try b.bootstrap_export(io);
+    try b.send_call(io, &a.minter, .{
+        .question = 1,
+        .target = bootstrap_b,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var reply = try b.next_return(1);
+    reply.deinit();
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_held.id,
+    });
+    reply = try a.raw.next_return(1);
+    const held = blk: {
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        break :blk (try (try ret.get_results()).get_cap_table()).get(0).get_sender_hosted();
+    };
+
+    // A calls it with A's capability 3, and pipelines a call on the result.
+    try a.raw.send_call(io, &a.minter, .{
+        .question = 2,
+        .target = held,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 3 }},
+    });
+    try a.raw.send_call(io, &a.minter, .{
+        .question = 3,
+        .target = 0,
+        .promised = 2,
+        .promised_field = null,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    var forwarded = try b.next_kind(.call);
+    const question, const a_at_b = blk: {
+        defer forwarded.deinit();
+        const call = try (try forwarded.get_root(rpc.wire.Message)).get_call();
+        const caps = try (try call.get_params()).get_cap_table();
+        break :blk .{ call.get_question_id(), caps.get(0).get_sender_hosted() };
+    };
+    var pipelined = try b.next_kind(.call);
+    pipelined.deinit();
+    // B answers with A's capability, and A embargoes it.
+    try b.send_return_cap(io, &a.minter, question, .{ .receiver_hosted = a_at_b });
+    reply = try a.raw.next_return(2);
+    reply.deinit();
+    // Two of A's pipelines embargo, so two disembargoes come.
+    try a.raw.send_disembargo(io, .{ .sender_loopback = .{ .question = 2, .id = 77 } });
+    try a.raw.send_disembargo(io, .{ .sender_loopback = .{ .question = 2, .id = 78 } });
+    _ = try settle_raw(io, &a.raw.node.vat, a.raw.frames_sent + b.frames_sent, 0);
+
+    // Only now B sends the pipelined call back, to A's capability.
+    try b.send_call(io, &a.minter, .{
+        .question = 2,
+        .target = a_at_b,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    while (true) {
+        var m = (try a.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .call) break;
+        try testing.expect(root.which() != .disembargo);
+    }
+    // The vat's own disembargo to B comes back, and then A's, in order.
+    var embargo = try b.next_kind(.disembargo);
+    const id = blk: {
+        defer embargo.deinit();
+        const d = try (try embargo.get_root(rpc.wire.Message)).get_disembargo();
+        break :blk d.get_context().get_sender_loopback();
+    };
+    try b.send_disembargo(io, .{ .receiver_loopback = .{ .target = a_at_b, .id = id } });
+    for ([_]u32{ 77, 78 }) |expected| {
+        var reflected = try a.raw.next_kind(.disembargo);
+        defer reflected.deinit();
+        const d = try (try reflected.get_root(rpc.wire.Message)).get_disembargo();
+        try testing.expectEqual(expected, d.get_context().get_receiver_loopback());
+        try testing.expectEqual(3, (try d.get_target()).get_imported_cap());
+    }
+}
+
 /// Calls `getHeld` on `bootstrap` as `question` and returns the promise
 /// export it gives.
 fn get_held_promise(raw: *Raw, io: Io, minter: *Minter, bootstrap: u32, question: u32) !u32 {
@@ -3427,6 +3564,10 @@ test "promise cap resolves between starting request and sending it" {
 
 test "Dropping capability during call doesn't destroy server" {
     for (drivers) |driver| try test_dropping_capability_during_call(driver);
+}
+
+test "disembargo waits for a forwarded answer" {
+    for (drivers) |driver| try test_disembargo_waits_for_a_forwarded_answer(driver);
 }
 
 test "Two-hop embargo" {

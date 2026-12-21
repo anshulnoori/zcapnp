@@ -151,9 +151,10 @@ An RPC peer is held to more: a frame over `message_bytes_max` (256 KiB) or
 32 segments ends the connection before it is read, and everything it can
 grow has a fixed bound: calls in flight each way (`calls_max`, 16),
 capabilities each way (`caps_max`, 256), caps per message
-(`caps_per_message_max`, 64), and pipeline path length (8). The vat sizes
-its tables, message slots, and queues from these and `sessions_max`. A
-message that breaks the protocol gets `Abort`, as in C++.
+(`caps_per_message_max`, 64), pipeline path length (8), and disembargoes
+waiting to be reflected (`calls_max`). The vat sizes its tables, message
+slots, and queues from these and `sessions_max`. A message that breaks the
+protocol gets `Abort`, as in C++.
 
 ## Testing
 
