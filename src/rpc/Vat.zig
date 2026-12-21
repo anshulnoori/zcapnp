@@ -4239,7 +4239,9 @@ fn import_drop(vat: *Vat, imp: Import) void {
     assert(imp.remote_refs > 0);
     // A teardown drops answers before it breaks imports, which can free an
     // import's node: `queue_record` sends nothing on the closed session.
-    vat.queue_record(imp.session, .{ .release = .{ .id = imp.id, .count = imp.remote_refs } });
+    // Behind calls still waiting for a question, which may name the import.
+    const release: Record = .{ .release = .{ .id = imp.id, .count = imp.remote_refs } };
+    vat.queue_record_ordered(imp.session, release);
     const removed = vat.sessions[imp.session].imports.swapRemove(imp.id);
     assert(removed);
 }

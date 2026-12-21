@@ -6903,3 +6903,91 @@ fn test_take_chain_frees(driver: Driver) !void {
 test "a peer's chain of takeFromOtherQuestion links frees in a loop" {
     for (drivers) |driver| try test_take_chain_frees(driver);
 }
+
+/// R1: The vat holds promise 7 imported from A and has calls on it waiting
+/// for a free question (calls_max to A in flight). A resolves 7 to its
+/// export 8. rpc.c++ requires every message that names import 7 to come
+/// before the `Release` of 7: once the export's refcount reaches zero,
+/// `getMessageTarget` fails with "Message target is not a current export ID"
+/// and the connection aborts.
+fn test_release_after_waiting_calls(driver: Driver, local: bool) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    // A gives the vat promise 7, which the vat holds.
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 7 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+    // B makes calls_max calls of `callHeld`: calls_max `foo` calls to A on 7.
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+    const bootstrap_b = try b.bootstrap_export(io);
+    for (0..options.calls_max) |i| {
+        try b.send_call(io, &a.minter, .{
+            .question = @intCast(10 + i),
+            .target = bootstrap_b,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.call_held.id,
+        });
+    }
+    var questions: [64]u32 = undefined;
+    var n: usize = 0;
+    while (n < options.calls_max) : (n += 1) questions[n] = try a.raw.next_call();
+    const before = try settle_raw(io, &a.raw.node.vat, a.raw.frames_sent + b.frames_sent, options.calls_max);
+    // One more from A itself: it waits for a question.
+    try a.call(io, .{
+        .question = 2,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.call_held.id,
+    });
+    // Its task's `foo` call is queued: one promise for the answer, one for foo.
+    while ((try settle_raw(io, &a.raw.node.vat, a.raw.frames_sent + b.frames_sent, options.calls_max + 1)).promises < before.promises + 2) try settle_pause(io);
+    // A resolves 7 to its own export 8.
+    try a.raw.send_resolve(io, 7, if (local) .{ .receiver_hosted = a.bootstrap } else .{ .sender_hosted = 8 });
+    _ = try settle_raw(io, &a.raw.node.vat, a.raw.frames_sent + b.frames_sent, options.calls_max + 1);
+    // A answers one foo call, which frees a question for the waiting call.
+    try a.raw.send_return_caps(io, &a.minter, questions[0], &.{});
+    var released_7 = false;
+    while (true) {
+        var m = (try a.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .release => {
+                const r = try root.get_release();
+                if (r.get_id() == 7) released_7 = true;
+            },
+            .call => {
+                const c = try root.get_call();
+                const target = try c.get_target();
+                if (target.which() == .imported_cap) {
+                    if (target.get_imported_cap() == 7 and released_7) return error.ReleaseOvertookCall;
+                    return;
+                }
+            },
+            .disembargo => {
+                const d = try root.get_disembargo();
+                const target = try d.get_target();
+                if (target.which() == .imported_cap and target.get_imported_cap() == 7 and released_7) return error.ReleaseOvertookDisembargo;
+            },
+            else => {},
+        }
+    }
+}
+
+test "a resolved import's Release waits behind calls that name it" {
+    for (drivers) |driver| {
+        try test_release_after_waiting_calls(driver, false);
+        try test_release_after_waiting_calls(driver, true);
+    }
+}
