@@ -125,6 +125,10 @@ A method can end with a tail call, whose results its caller gets:
 it over, or `Deferred.tail_call` from a task. A tail call back to the peer
 that called goes out with `sendResultsTo.yourself`, so the results never
 make the round trip.
+A deferred call can also set a pipeline, as C++'s `setPipeline` does:
+`call.pipeline()` builds results holding only capabilities, and
+`call.set_pipeline()` sends calls pipelined on the call there before it
+returns (`Deferred.pipeline` and `Deferred.set_pipeline` from a task).
 `rpc.new_promise(C, vat)` makes a promise capability and its resolver.
 Calls to the promise, local or from a peer it was passed to, wait until
 `resolve` or `reject` runs, then go to the resolution in order.

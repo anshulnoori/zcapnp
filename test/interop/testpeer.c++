@@ -6,6 +6,8 @@
 //   testpeer client 127.0.0.1:N   prints PASS for each scenario
 //   testpeer tail-server 127.0.0.1:0, testpeer tail-client 127.0.0.1:N
 //                                 the same, for TestTailCallerImpl
+//   testpeer pipeline-server, testpeer pipeline-client
+//                                 the same, for TestPipelineImpl
 //
 // The client's scenarios are ports of rpc-test.c++ cases that a TestMoreStuff
 // bootstrap can carry; test/interop/testpeer.zig runs the same ones.
@@ -21,6 +23,7 @@ namespace {
 using capnp::_::TestCallOrderImpl;
 using capnp::_::TestInterfaceImpl;
 using capnp::_::TestMoreStuffImpl;
+using capnp::_::TestPipelineImpl;
 using capnp::_::TestTailCalleeImpl;
 using capnp::_::TestTailCallerImpl;
 namespace test = capnp::_::test;
@@ -220,6 +223,26 @@ int runTailClient(const char* address) {
   return 0;
 }
 
+// The rpc-test.c++ case "RPC context.setPipeline", against a peer serving
+// TestPipelineImpl.
+int runPipelineClient(const char* address) {
+  capnp::EzRpcClient rpc(address);
+  auto& waitScope = rpc.getWaitScope();
+  auto client = rpc.getMain<test::TestPipeline>();
+  auto promise = client.getCapPipelineOnlyRequest().send();
+  auto pipelineRequest = promise.getOutBox().getCap().fooRequest();
+  pipelineRequest.setI(321);
+  auto pipelinePromise = pipelineRequest.send();
+  auto extends = promise.getOutBox().getCap().castAs<test::TestExtends>();
+  auto pipelinePromise2 = extends.graultRequest().send();
+  KJ_ASSERT(pipelinePromise.wait(waitScope).getX() == "bar");
+  KJ_ASSERT(pipelinePromise2.wait(waitScope).getInt32Field() == -12345678);
+  // The original call never completes.
+  KJ_ASSERT(!promise.poll(waitScope));
+  pass("set pipeline");
+  return 0;
+}
+
 int runServer(const char* address, kj::Own<capnp::Capability::Server> main) {
   capnp::EzRpcServer server(kj::mv(main), address);
   auto& waitScope = server.getWaitScope();
@@ -232,7 +255,7 @@ int runServer(const char* address, kj::Own<capnp::Capability::Server> main) {
 
 int main(int argc, const char* argv[]) {
   if (argc != 3) {
-    std::cerr << "usage: testpeer (server|client|tail-server|tail-client) HOST:PORT" << std::endl;
+    std::cerr << "usage: testpeer MODE HOST:PORT" << std::endl;
     return 1;
   }
   int callCount = 0;
@@ -244,6 +267,10 @@ int main(int argc, const char* argv[]) {
   if (mode == "client") return runClient(argv[2]);
   if (mode == "tail-server") return runServer(argv[2], kj::heap<TestTailCallerImpl>(callCount));
   if (mode == "tail-client") return runTailClient(argv[2]);
-  std::cerr << "usage: testpeer (server|client|tail-server|tail-client) HOST:PORT" << std::endl;
+  if (mode == "pipeline-server") {
+    return runServer(argv[2], kj::heap<TestPipelineImpl>(callCount));
+  }
+  if (mode == "pipeline-client") return runPipelineClient(argv[2]);
+  std::cerr << "usage: testpeer MODE HOST:PORT" << std::endl;
   return 1;
 }

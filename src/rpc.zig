@@ -329,6 +329,22 @@ pub fn Call(comptime M: type) type {
             self.ctx.tail_call(request.raw);
         }
 
+        /// The pipeline: results with only their capabilities, for calls
+        /// pipelined on this call before it returns. Started empty on first
+        /// use, in a message slot taken without waiting: fails with
+        /// `Overloaded` when none is free, and the call goes on without one.
+        pub fn pipeline(self: Self) Error!M.Results.Builder {
+            return capnp.get_as(M.Results, try self.ctx.pipeline_content(null));
+        }
+
+        /// Calls pipelined on this call go to the pipeline's capabilities
+        /// once the method returns, as C++'s `setPipeline` does, so they
+        /// need not wait for a deferred call's results. Those results
+        /// should hold the same capabilities.
+        pub fn set_pipeline(self: Self) void {
+            self.ctx.set_pipeline();
+        }
+
         /// Keeps the call open after the method returns, to finish it from
         /// another task with the returned handle.
         pub fn defer_return(self: Self) Deferred(M) {
@@ -368,6 +384,17 @@ pub fn Deferred(comptime M: type) type {
 
         pub fn finish(self: *Self, io: Io) void {
             self.raw.finish(io, null);
+        }
+
+        /// The pipeline, as `Call.pipeline` builds it, in a slot that may
+        /// be waited for. Set it with `set_pipeline` before finishing.
+        pub fn pipeline(self: *Self, io: Io) Error!M.Results.Builder {
+            return capnp.get_as(M.Results, try self.raw.pipeline_content(io));
+        }
+
+        /// Hands the pipeline to the vat, as `Call.set_pipeline` does.
+        pub fn set_pipeline(self: *Self, io: Io) void {
+            self.raw.set_pipeline(io);
         }
 
         /// Ends the call with `request`, from `Client.request`, as

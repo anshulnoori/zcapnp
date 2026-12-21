@@ -512,6 +512,9 @@ const PromiseEntry = struct {
     } = null,
     /// The params of a call a local server is running.
     params: u32 = none,
+    /// Until the result comes, a slot whose results hold the capabilities
+    /// pipelines resolve to: see `pipeline_start`.
+    pipeline: u32 = none,
     /// Whether the result slot went to the peer as a `Return`, so its cap
     /// table names exports that a `Finish` may release.
     returned: bool = false,
@@ -628,6 +631,8 @@ pub const Command = union(enum) {
     deferred_return: struct { promise: Handle, failed: bool },
     /// A deferred call ended with the call built in `slot`: see `tail_start`.
     tail: struct { promise: Handle, slot: u32 },
+    /// A deferred call's pipeline, built in `slot`: see `pipeline_start`.
+    pipeline: struct { promise: Handle, slot: u32 },
     frame: struct { session: u16, slot: u32 },
     written: u32,
     /// A driver took the session from the free list.
@@ -974,6 +979,10 @@ pub fn apply(vat: *Vat, command: Command) void {
         .dropped => vat.drain_dropped(),
         .discard => |slot| vat.slot_unref(slot),
         .deferred_return => |d| vat.finish_deferred(d.promise.index, d.failed),
+        .pipeline => |p| {
+            vat.check_promise(p.promise);
+            vat.pipeline_start(p.promise.index, p.slot);
+        },
         .tail => |t| {
             vat.check_promise(t.promise);
             assert(vat.deferred > 0);
@@ -1501,7 +1510,7 @@ fn pipeline_link(vat: *Vat, index: u32) void {
         pl.promise = end;
     }
     const p = &vat.promises[pl.promise];
-    if (p.state == .done) return vat.resolve_pipeline(index);
+    if (p.state == .done or p.pipeline != none) return vat.resolve_pipeline(index);
     const e = &vat.clients[index];
     assert(e.pipeline_prev == none and e.pipeline_next == none);
     assert(p.pipelines != index);
@@ -1532,7 +1541,7 @@ fn pipeline_unlink(vat: *Vat, index: u32) void {
 /// Promise `index` is done: every pipeline on it resolves.
 fn resolve_pipelines(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
-    assert(p.state == .done);
+    assert(p.state == .done or p.pipeline != none);
     // Each resolution unlinks the head, and frees nothing on the list: a
     // pipeline holds the promise, which holds the list.
     while (p.pipelines != none) vat.resolve_pipeline(p.pipelines);
@@ -1796,6 +1805,7 @@ fn promise_free_now(vat: *Vat, index: u32) void {
     }
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
+    if (p.pipeline != none) vat.slot_unref(p.pipeline);
     p.state = .free;
     p.generation +%= 1;
     vat.promise_free.putOneUncancelable(vat.io, index) catch unreachable;
@@ -1989,6 +1999,9 @@ pub const CallContext = struct {
     deferred: bool = false,
     /// The call the method ended with: see `tail_call`.
     tail_slot: u32 = none,
+    /// See `pipeline_content`.
+    pipeline_slot: u32 = none,
+    pipeline_set: bool = false,
 
     pub fn params_content(self: *CallContext) Error!layout.PointerReader {
         const call = try (try self.params_reader.get_root(wire.Message)).get_call();
@@ -1998,17 +2011,25 @@ pub const CallContext = struct {
     /// The results' pointer, in a slot taken on first use: from the actor
     /// without waiting (`io` null), or from another task, waiting.
     pub fn results_content(self: *CallContext, io: ?Io) Error!layout.PointerBuilder {
-        const vat = self.vat;
-        if (self.results_slot == none) {
-            const index = if (io) |i| try vat.take_big(i) else vat.try_take_big() orelse
-                return error.Overloaded;
-            vat.slot_build(index);
-            self.results_slot = index;
-            const ret = try (try vat.slots[index].builder.init_root(wire.Message)).init_return();
-            _ = try ret.init_results();
-        }
-        const root = try vat.slots[self.results_slot].builder.get_root(wire.Message);
-        return (try (try root.get_return()).get_results()).get_content();
+        return self.vat.return_content(&self.results_slot, io);
+    }
+
+    /// The pipeline's pointer: results with only their capabilities, for
+    /// calls pipelined on this one before it returns. In a slot taken on
+    /// first use, as `results_content` takes one. `set_pipeline` hands it
+    /// to the actor.
+    pub fn pipeline_content(self: *CallContext, io: ?Io) Error!layout.PointerBuilder {
+        assert(!self.pipeline_set);
+        return self.vat.return_content(&self.pipeline_slot, io);
+    }
+
+    /// Calls pipelined on this one go where the pipeline's capabilities
+    /// lead from when the method returns, without waiting for its results,
+    /// as C++'s `setPipeline` does. Only a deferred call can use it.
+    pub fn set_pipeline(self: *CallContext) void {
+        assert(self.pipeline_slot != none);
+        assert(!self.pipeline_set);
+        self.pipeline_set = true;
     }
 
     /// Starts a call whose results become this call's, built without
@@ -2043,7 +2064,11 @@ pub const CallContext = struct {
         self.deferred = true;
         self.vat.deferred += 1;
         self.vat.promise_ref(self.promise.index);
-        return .{ .ctx = self.* };
+        // A pipeline built so far is the method's, set as it returns.
+        var ctx = self.*;
+        ctx.pipeline_slot = none;
+        ctx.pipeline_set = false;
+        return .{ .ctx = ctx };
     }
 
     pub fn is_canceled(self: *CallContext) bool {
@@ -2066,11 +2091,27 @@ pub const RawDeferred = struct {
         return self.ctx.is_canceled();
     }
 
+    pub fn pipeline_content(self: *RawDeferred, io: Io) Error!layout.PointerBuilder {
+        return self.ctx.pipeline_content(io);
+    }
+
+    /// Hands the pipeline to the actor: see `CallContext.set_pipeline`.
+    pub fn set_pipeline(self: *RawDeferred, io: Io) void {
+        assert(self.ctx.pipeline_slot != none);
+        const slot = self.ctx.pipeline_slot;
+        self.ctx.pipeline_slot = none;
+        self.ctx.vat.post_uncancelable(io, .{ .pipeline = .{
+            .promise = self.ctx.promise,
+            .slot = slot,
+        } });
+    }
+
     /// Ends the call with `request`, a call from another task's
     /// `request_start`: as `CallContext.tail_call` does.
     pub fn tail_call(self: *RawDeferred, io: Io, request: RawRequest) void {
         assert(!request.actor);
         assert(self.ctx.results_slot == none);
+        assert(self.ctx.pipeline_slot == none);
         self.ctx.vat.post_uncancelable(io, .{ .tail = .{
             .promise = self.ctx.promise,
             .slot = request.slot,
@@ -2083,6 +2124,8 @@ pub const RawDeferred = struct {
         const vat = self.ctx.vat;
         const p = &vat.promises[self.ctx.promise.index];
         assert(p.state == .pending and p.route == .local);
+        // A pipeline built is set: its slot would be lost.
+        assert(self.ctx.pipeline_slot == none);
         p.result = self.ctx.results_slot;
         if (failure) |f| p.failure = f;
         vat.post_uncancelable(io, .{ .deferred_return = .{
@@ -2091,6 +2134,22 @@ pub const RawDeferred = struct {
         } });
     }
 };
+
+/// A `Return` with results, in the slot `slot` names, taken on first use:
+/// from the actor without waiting (`io` null), or from another task,
+/// waiting. Returns the results' content pointer.
+fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
+    if (slot.* == none) {
+        const index = if (io) |i| try vat.take_big(i) else vat.try_take_big() orelse
+            return error.Overloaded;
+        vat.slot_build(index);
+        slot.* = index;
+        const ret = try (try vat.slots[index].builder.init_root(wire.Message)).init_return();
+        _ = try ret.init_results();
+    }
+    const root = try vat.slots[slot.*].builder.get_root(wire.Message);
+    return (try (try root.get_return()).get_results()).get_content();
+}
 
 fn finish_deferred(vat: *Vat, index: u32, failed: bool) void {
     const p = &vat.promises[index];
@@ -2137,7 +2196,7 @@ fn deliver(vat: *Vat, index: u32) void {
         .pipeline => |pl| {
             const p = &vat.promises[pl.promise];
             // Pipelines resolve as their promise completes.
-            assert(p.state != .done);
+            assert(p.state != .done and p.pipeline == none);
             switch (p.route) {
                 .question => |q| {
                     e.received_call = true;
@@ -2303,6 +2362,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32) void {
     p.params = index;
     server.vtable.dispatch(server.ptr, &ctx) catch |err| {
         if (ctx.tail_slot != none) vat.slot_unref(ctx.tail_slot);
+        if (ctx.pipeline_slot != none) vat.slot_unref(ctx.pipeline_slot);
         if (ctx.deferred) {
             // The method kept the call and failed anyway: it may not finish it.
             vat.deferred -= 1;
@@ -2312,12 +2372,35 @@ fn dispatch(vat: *Vat, server: Server, index: u32) void {
         vat.complete(p_index, none, .from_error(err));
         return vat.promise_unref(p_index);
     };
+    if (ctx.pipeline_slot != none) {
+        // A pipeline is for calls that wait while the call runs on.
+        if (ctx.pipeline_set and ctx.deferred) {
+            vat.pipeline_start(p_index, ctx.pipeline_slot);
+        } else {
+            vat.slot_unref(ctx.pipeline_slot);
+        }
+    }
     if (ctx.tail_slot != none) {
         vat.tail_start(p_index, ctx.tail_slot);
     } else if (!ctx.deferred) {
         vat.complete(p_index, ctx.results_slot, null);
     }
     vat.promise_unref(p_index);
+}
+
+/// Promise `index`'s local call set a pipeline in `slot`: its pipelines
+/// resolve to the capabilities there, and so will later ones, until its
+/// results come.
+fn pipeline_start(vat: *Vat, index: u32, slot: u32) void {
+    const p = &vat.promises[index];
+    // The call may have finished or failed first, from the same task, or
+    // ended with a tail call, whose pipeline its pipelines are.
+    if (p.state != .pending or p.pipeline != none or p.tail != none) return vat.slot_unref(slot);
+    assert(p.route == .local);
+    vat.slot_publish(slot);
+    p.pipeline = slot;
+    vat.resolve_pipelines(index);
+    vat.redeliver(&p.queued);
 }
 
 /// The local call of promise `index` ended with the call built in `slot`,
@@ -2330,10 +2413,15 @@ fn tail_start(vat: *Vat, index: u32, slot: u32) void {
     const p = &vat.promises[index];
     assert(p.state == .pending and p.route == .local);
     assert(p.tail == none and p.result == none);
-    // The method is done reading them.
+    // The method is done reading them, and later pipelines are the tail
+    // call's.
     if (p.params != none) {
         vat.slot_unref(p.params);
         p.params = none;
+    }
+    if (p.pipeline != none) {
+        vat.slot_unref(p.pipeline);
+        p.pipeline = none;
     }
     const t = vat.promise_new() orelse {
         vat.slot_unref(slot);
@@ -2568,6 +2656,10 @@ fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
     if (p.params != none) {
         vat.slot_unref(p.params);
         p.params = none;
+    }
+    if (p.pipeline != none) {
+        vat.slot_unref(p.pipeline);
+        p.pipeline = none;
     }
     // Resolving the pipelines drops their references to the promise, and
     // what follows finds them resolved.
@@ -3425,12 +3517,15 @@ fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
 // ---------------------------------------------------------------------------
 // Promise resolution and embargoes
 
-/// The client a promise's results hold at `ops`, with a new reference.
+/// The client a promise's results hold at `ops`, with a new reference: or
+/// its pipeline's, until the results come.
 fn follow_ops(vat: *Vat, p_index: u32, ops: Ops) Error!Client {
     const p = &vat.promises[p_index];
-    assert(p.state == .done and !p.failed);
-    if (p.result == none) return .{};
-    var reader = vat.slots[p.result].reader;
+    assert(!p.failed);
+    const from = if (p.state == .done) p.result else p.pipeline;
+    assert(p.state == .done or from != none);
+    if (from == none) return .{};
+    var reader = vat.slots[from].reader;
     const ret = try (try reader.get_root(wire.Message)).get_return();
     var ptr = (try ret.get_results()).get_content();
     for (ops.slice()) |field| {
@@ -3442,7 +3537,8 @@ fn follow_ops(vat: *Vat, p_index: u32, ops: Ops) Error!Client {
     return c.dup();
 }
 
-/// Turns a pipeline client whose promise is done into what it resolved to.
+/// Turns a pipeline client whose promise is done, or has a pipeline, into
+/// what it resolved to.
 /// When calls already went to the peer through it and the resolution is not
 /// on that peer, new calls wait behind an embargo until the peer has
 /// delivered the earlier ones.
@@ -3451,7 +3547,7 @@ fn resolve_pipeline(vat: *Vat, index: u32) void {
     const pl = e.kind.pipeline;
     vat.pipeline_unlink(index);
     const p = &vat.promises[pl.promise];
-    assert(p.state == .done);
+    assert(p.state == .done or p.pipeline != none);
     // The promise's reference goes at the end, or with the embargo.
     defer if (e.embargo == null) vat.promise_unref(pl.promise);
     defer if (e.embargo == null) vat.export_resolved(index);

@@ -93,4 +93,18 @@ for driver in "" --uring; do
   pair "tail peer: zig client ($d), zig server ($d)" \
     "$p tail-server $driver" "$p tail-client $driver" 2
 done
+
+# context.setPipeline, against a peer serving TestPipelineImpl.
+pair "pipeline peer: c++ client, c++ server" \
+  "$peer/testpeer pipeline-server" "$peer/testpeer pipeline-client" 1
+for driver in "" --uring; do
+  d=${driver:-std.Io}
+  d=${d#--}
+  pair "pipeline peer: zig client ($d), c++ server" \
+    "$peer/testpeer pipeline-server" "$p pipeline-client $driver" 1
+  pair "pipeline peer: c++ client, zig server ($d)" \
+    "$p pipeline-server $driver" "$peer/testpeer pipeline-client" 1
+  pair "pipeline peer: zig client ($d), zig server ($d)" \
+    "$p pipeline-server $driver" "$p pipeline-client $driver" 1
+done
 echo "interop passed"

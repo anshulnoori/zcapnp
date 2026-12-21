@@ -206,10 +206,51 @@ const TestPipelineImpl = struct {
     call_count: *Counter,
     extends: TestExtendsImpl,
     tasks: Io.Group = .init,
+    /// `get_cap_pipeline_only` sets its pipeline from a task, through the
+    /// deferred call.
+    pipeline_from_task: bool = false,
+    /// The call `get_cap_pipeline_only` never finishes, until the test
+    /// fails it.
+    pipeline_only: ?rpc.Deferred(PO) = null,
 
     pub const partial = true;
 
     const M = t.TestPipeline.Methods.get_cap;
+    const PO = t.TestPipeline.Methods.get_cap_pipeline_only;
+
+    /// Sets a pipeline whose `outBox.cap` is a `TestExtendsImpl`, and never
+    /// returns.
+    pub fn get_cap_pipeline_only(self: *TestPipelineImpl, call: rpc.Call(PO)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const extends = rpc.Server.of(t.TestExtends, &self.extends);
+        const client = try self.vat.local_client(self.io, extends);
+        if (self.pipeline_from_task) {
+            const deferred = call.defer_return();
+            self.tasks.concurrent(self.io, set_pipeline_later, .{ self, deferred, client }) catch {
+                client.release(self.io);
+                return error.Overloaded;
+            };
+            return;
+        }
+        defer client.release(self.io);
+        try (try (try call.pipeline()).init_out_box()).set_cap(.{ .raw = client });
+        call.set_pipeline();
+        self.pipeline_only = call.defer_return();
+    }
+
+    fn set_pipeline_later(
+        self: *TestPipelineImpl,
+        deferred: rpc.Deferred(PO),
+        client: rpc.Client,
+    ) Io.Cancelable!void {
+        defer client.release(self.io);
+        self.pipeline_only = deferred;
+        const d = &self.pipeline_only.?;
+        const pipeline = d.pipeline(self.io) catch return;
+        const box = pipeline.init_out_box() catch return;
+        box.set_cap(.{ .raw = client }) catch return;
+        d.set_pipeline(self.io);
+    }
 
     pub fn get_cap(self: *TestPipelineImpl, call: rpc.Call(M)) rpc.Error!void {
         _ = self.call_count.fetchAdd(1, .monotonic);
@@ -253,9 +294,11 @@ const TestMoreStuffImpl = struct {
     handles: [8]HandleImpl = undefined,
     handles_used: u8 = 0,
     never: ?rpc.Deferred(t.TestMoreStuff.Methods.never_return) = null,
-    /// `echo` tail-calls `echo` on its capability, passing none: set by
-    /// the fuzzer, so the vat sends tail calls to the peer.
-    tail_echo: bool = false,
+    /// How `echo` answers, set by the fuzzer: at once; with a tail call of
+    /// `echo` on its capability, passing none, so the vat sends tail calls
+    /// to the peer; or by setting a pipeline with its capability and
+    /// returning it later from a task.
+    echo_mode: enum { plain, tail, pipeline } = .plain,
 
     pub const partial = true;
     const Self = @This();
@@ -323,8 +366,23 @@ const TestMoreStuffImpl = struct {
     pub fn echo(self: *Self, call: rpc.Call(MS.echo)) rpc.Error!void {
         _ = self.call_count.fetchAdd(1, .monotonic);
         const cap = try (try call.params()).get_cap();
-        if (self.tail_echo) return call.tail_call(try call.tail_request(cap.raw, MS.echo));
-        try (try call.results()).set_cap(cap);
+        switch (self.echo_mode) {
+            .plain => try (try call.results()).set_cap(cap),
+            .tail => return call.tail_call(try call.tail_request(cap.raw, MS.echo)),
+            .pipeline => {
+                // Without a free slot, the call goes on without a pipeline.
+                if (call.pipeline()) |pipeline| {
+                    try pipeline.set_cap(cap);
+                    call.set_pipeline();
+                } else |_| {}
+                const held = cap.raw.dup();
+                const deferred = call.defer_return();
+                self.tasks.concurrent(self.io, EchoFinish.run, .{ self, deferred, held }) catch {
+                    held.release(self.io);
+                    return error.Overloaded;
+                };
+            },
+        }
     }
 
     pub fn never_return(self: *Self, call: rpc.Call(MS.never_return)) rpc.Error!void {
@@ -353,6 +411,18 @@ const TestMoreStuffImpl = struct {
         _ = call;
         return error.Failed;
     }
+
+    /// Returns `echo`'s capability from a task.
+    const EchoFinish = struct {
+        fn run(self: *Self, deferred: rpc.Deferred(MS.echo), cap: rpc.Client) Io.Cancelable!void {
+            var d = deferred;
+            defer cap.release(self.io);
+            const results = d.results(self.io) catch
+                return d.fail(self.io, .init(.failed, "results"));
+            results.set_cap(.{ .raw = cap }) catch return d.fail(self.io, .init(.failed, "cap"));
+            d.finish(self.io);
+        }
+    };
 
     fn spawn_foo(self: *Self, deferred: anytype, cap: rpc.Client) rpc.Error!void {
         const finish = FooFinish(@TypeOf(deferred)).run;
@@ -1406,6 +1476,60 @@ fn test_local_pipelining(driver: Driver, wait_first: bool) !void {
     try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
     try testing.expectEqual(3, count.load(.monotonic));
     try testing.expectEqual(1, chained.load(.monotonic));
+}
+
+/// `context.setPipeline` in `capability-test.c++` and `rpc-test.c++`: calls
+/// pipelined on a call that never returns reach the capability its method
+/// put in the pipeline. The method sets it as it returns, or `from_task`
+/// sets it later through the deferred call.
+fn test_set_pipeline(driver: Driver, remote: bool, from_task: bool) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    var count: Counter = .init(0);
+    var impl: TestPipelineImpl = .{
+        .io = io,
+        .call_count = &count,
+        .extends = .{ .call_count = &count },
+        .vat = undefined,
+        .pipeline_from_task = from_task,
+    };
+    defer impl.tasks.cancel(io);
+    const server = rpc.Server.of(t.TestPipeline, &impl);
+    var client: t.TestPipeline.Client = undefined;
+    if (remote) {
+        impl.vat = try chain.add(io, driver, server);
+        const vat = try chain.add(io, driver, null);
+        _, const session = try chain.connect(io, 0, 1);
+        client = .{ .raw = try vat.bootstrap(io, session) };
+    } else {
+        impl.vat = try chain.add(io, driver, null);
+        client = .{ .raw = try impl.vat.local_client(io, server) };
+    }
+    defer client.raw.release(io);
+
+    var promise = try (try client.get_cap_pipeline_only(io)).send(io);
+    defer promise.deinit(io);
+    const out_cap = try promise.pipeline().get_out_box().get_cap(io);
+    defer out_cap.raw.release(io);
+    var foo = try out_cap.foo(io);
+    (try foo.params()).set_i(321);
+    var foo_promise = try foo.send(io);
+    defer foo_promise.deinit(io);
+    const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
+    var grault_promise = try (try extends.grault(io)).send(io);
+    defer grault_promise.deinit(io);
+
+    var response = try foo_promise.wait(io);
+    try testing.expectEqualStrings("bar", try (try response.results()).get_x());
+    var grault = try grault_promise.wait(io);
+    try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
+    try testing.expectEqual(3, count.load(.monotonic));
+    // The original call never completed.
+    const vat = promise.raw.vat;
+    try testing.expect(!vat.promises[promise.raw.handle.index].event.isSet());
+    impl.pipeline_only.?.fail(io, .init(.failed, "test over"));
+    try testing.expectError(error.Failed, promise.wait(io));
 }
 
 fn test_cancel(driver: Driver) !void {
@@ -2640,7 +2764,7 @@ fn test_tail_call_to_its_own_pipeline(driver: Driver) !void {
         var r: RawMoreStuff = undefined;
         try r.init(io, driver, Pair.options);
         defer r.deinit(io);
-        r.impl.tail_echo = true;
+        r.impl.echo_mode = .tail;
         try r.call(io, .{
             .question = 1,
             .target = 0,
@@ -2670,7 +2794,7 @@ fn test_take_from_other_question_cannot_close_a_cycle(driver: Driver) !void {
     var r: RawMoreStuff = undefined;
     try r.init(io, driver, Pair.options);
     defer r.deinit(io);
-    r.impl.tail_echo = true;
+    r.impl.echo_mode = .tail;
     // `echo` tail-calls this peer's capability 7, with its results to go
     // where the call's went: back here.
     try r.call(io, .{
@@ -3122,7 +3246,7 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         var r: RawMoreStuff = undefined;
         try r.init(io, driver, options);
         defer r.deinit(io);
-        r.impl.tail_echo = random.boolean();
+        r.impl.echo_mode = random.enumValue(@TypeOf(r.impl.echo_mode));
         var f: Fuzzer = .{ .r = &r, .io = io, .random = random, .options = options };
         for (0..steps_per_run) |_| {
             f.step() catch break;
@@ -4222,6 +4346,18 @@ test "local: use pipeline after dropping response" {
 
 test "Cancel" {
     for (drivers) |driver| try test_cancel(driver);
+}
+
+test "local: context.setPipeline" {
+    for (drivers) |driver| try test_set_pipeline(driver, false, false);
+}
+
+test "RPC context.setPipeline" {
+    for (drivers) |driver| try test_set_pipeline(driver, true, false);
+}
+
+test "context.setPipeline from a deferred call" {
+    for (drivers) |driver| try test_set_pipeline(driver, true, true);
 }
 
 test "TailCall" {

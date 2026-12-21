@@ -6,10 +6,13 @@
 //!     testpeer client [--uring] 127.0.0.1:N   prints PASS for each scenario
 //!     testpeer tail-server, testpeer tail-client   the same, for
 //!                                     TestTailCallerImpl
+//!     testpeer pipeline-server, testpeer pipeline-client   the same, for
+//!                                     TestPipelineImpl
 //!
 //! The scenarios are ports of rpc-test.c++ cases: Basic, Embargo,
 //! PromiseResolve, CallBrokenPromise, EmbargoNull, SendTwice, and a method
-//! that throws; and, against a tail caller, TailCall and TailCallCancel.
+//! that throws; against a tail caller, TailCall and TailCallCancel; and
+//! against a pipeline server, "RPC context.setPipeline".
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,6 +25,8 @@ const t = @import("test_schema");
 const TestInterface = t.TestInterface;
 const TestCallOrder = t.TestCallOrder;
 const MoreStuff = t.TestMoreStuff;
+const TestPipeline = t.TestPipeline;
+const TestExtends = t.TestExtends;
 const TailCaller = t.TestTailCaller;
 const TailCallee = t.TestTailCallee;
 const Counter = std.atomic.Value(u32);
@@ -53,12 +58,18 @@ pub fn main(init: std.process.Init) !void {
         return serve(io, address, driver, rpc.Server.of(TailCaller, &impl));
     }
     if (std.mem.eql(u8, mode, "tail-client")) return run_tail_client(io, address, driver);
+    if (std.mem.eql(u8, mode, "pipeline-server")) {
+        var node: Node = .{ .driver = driver };
+        var impl: TestPipelineImpl = .{ .io = io, .vat = &node.vat };
+        return serve_node(io, address, &node, rpc.Server.of(TestPipeline, &impl));
+    }
+    if (std.mem.eql(u8, mode, "pipeline-client")) return run_pipeline_client(io, address, driver);
     return usage();
 }
 
 fn usage() error{Usage} {
     std.debug.print(
-        "usage: testpeer (server|client|tail-server|tail-client) [--uring] HOST:PORT\n",
+        "usage: testpeer MODE [--uring] HOST:PORT\n",
         .{},
     );
     return error.Usage;
@@ -254,10 +265,60 @@ const TestTailCallerImpl = struct {
     }
 };
 
+/// `TestExtendsImpl` in `test-util.c++`, for `foo` and `grault`.
+const TestExtendsImpl = struct {
+    pub const partial = true;
+
+    pub fn foo(self: *TestExtendsImpl, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = self;
+        const params = try call.params();
+        if (params.get_i() != 321 or params.get_j()) return error.Failed;
+        try (try call.results()).set_x("bar");
+    }
+
+    pub fn grault(
+        self: *TestExtendsImpl,
+        call: rpc.Call(TestExtends.Methods.grault),
+    ) rpc.Error!void {
+        _ = self;
+        const results = try call.results();
+        results.set_int32_field(-12345678);
+        try results.set_text_field("foo");
+    }
+};
+
+/// `TestPipelineImpl` in `test-util.c++`, for `getCapPipelineOnly`: it sets
+/// a pipeline whose `outBox.cap` is a `TestExtendsImpl`, and never returns.
+/// The deferred calls stay open until the process ends.
+const TestPipelineImpl = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    extends: TestExtendsImpl = .{},
+
+    pub const partial = true;
+
+    pub fn get_cap_pipeline_only(
+        self: *TestPipelineImpl,
+        call: rpc.Call(TestPipeline.Methods.get_cap_pipeline_only),
+    ) rpc.Error!void {
+        const extends = rpc.Server.of(TestExtends, &self.extends);
+        const client = try self.vat.local_client(self.io, extends);
+        defer client.release(self.io);
+        try (try (try call.pipeline()).init_out_box()).set_cap(.{ .raw = client });
+        call.set_pipeline();
+        _ = call.defer_return();
+    }
+};
+
 fn serve(io: Io, address: Io.net.IpAddress, driver: Driver, bootstrap: rpc.Server) !void {
+    var node: Node = .{ .driver = driver };
+    return serve_node(io, address, &node, bootstrap);
+}
+
+/// Serves `bootstrap` on `node`, for a server that needs its vat.
+fn serve_node(io: Io, address: Io.net.IpAddress, node: *Node, bootstrap: rpc.Server) !void {
     var o = options;
     o.bootstrap = bootstrap;
-    var node: Node = .{ .driver = driver };
     try node.start(io, o);
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
@@ -337,6 +398,46 @@ fn run_tail_client(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
         try out.interface.print("PASS {s}\n", .{scenario.name});
         try out.interface.flush();
     }
+}
+
+fn run_pipeline_client(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
+    var node: Node = .{ .driver = driver };
+    try node.start(io, options);
+    defer node.stop(io);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    const session = try node.attach(io, stream);
+    const client: TestPipeline.Client = .{ .raw = try node.vat.bootstrap(io, session) };
+    defer client.raw.release(io);
+    set_pipeline(io, client) catch |err| {
+        std.debug.print("FAIL set pipeline: {t}\n", .{err});
+        return err;
+    };
+    var out_buffer: [64]u8 = undefined;
+    var out = Io.File.stdout().writer(io, &out_buffer);
+    try out.interface.print("PASS set pipeline\n", .{});
+    try out.interface.flush();
+}
+
+/// "RPC context.setPipeline": calls pipelined on a call that never returns
+/// reach the capability its method put in the pipeline.
+fn set_pipeline(io: Io, client: TestPipeline.Client) !void {
+    var promise = try (try client.get_cap_pipeline_only(io)).send(io);
+    defer promise.deinit(io);
+    const cap = try promise.pipeline().get_out_box().get_cap(io);
+    defer cap.raw.release(io);
+    var foo = try cap.foo(io);
+    (try foo.params()).set_i(321);
+    var foo_promise = try foo.send(io);
+    defer foo_promise.deinit(io);
+    const extends: TestExtends.Client = .{ .raw = cap.raw };
+    var grault_promise = try (try extends.grault(io)).send(io);
+    defer grault_promise.deinit(io);
+    var response = try foo_promise.wait(io);
+    if (!std.mem.eql(u8, "bar", try (try response.results()).get_x())) return error.Failed;
+    var grault = try grault_promise.wait(io);
+    if ((try grault.results()).get_int32_field() != -12345678) return error.Failed;
+    // The original call never completes.
+    if (promise.failure() != null) return error.Failed;
 }
 
 /// `TestTailCalleeImpl` in `test-util.c++`: echoes its params, with a fresh
