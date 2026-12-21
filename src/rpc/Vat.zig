@@ -1313,6 +1313,12 @@ pub fn apply(vat: *Vat, command: Command) void {
                 s.outbox.close(vat.io);
                 s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
             }
+            // Nothing would apply a resolution posted later: calls waiting
+            // on a local promise fail now.
+            for (vat.clients) |*e| if (e.kind == .promise) {
+                e.kind = .{ .broken = .init(.disconnected, "vat shut down") };
+                vat.redeliver(&e.queued);
+            };
             vat.fail_deferred();
         },
         .sync => |barrier| vat.count_usage(barrier),

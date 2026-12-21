@@ -7170,3 +7170,27 @@ fn test_local_server_after_shutdown(driver: Driver) !void {
 test "local_server after shutdown fails" {
     for (drivers) |driver| try test_local_server_after_shutdown(driver);
 }
+
+/// A call waits on a local promise when its vat shuts down: nothing would
+/// resolve the promise after that, so the call fails.
+fn test_local_promise_call_at_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var pair: Pair = undefined;
+    try pair.init(io, driver, null);
+    defer pair.deinit(io);
+    const p = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
+    defer p.client.raw.release(io);
+    var request = try p.client.foo(io);
+    (try request.params()).set_i(123);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    try settle(io, &pair, 0);
+    pair.client.stop(io);
+    if (driver == .io) rpc.IoDriver.shutdown(&pair.client.vat, io);
+    try testing.expectError(error.Disconnected, promise.wait(io));
+    p.resolver.reject(io, .init(.failed, "late"));
+}
+
+test "a call on a local promise fails at shutdown" {
+    for (drivers) |driver| try test_local_promise_call_at_shutdown(driver);
+}
