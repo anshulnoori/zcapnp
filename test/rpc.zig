@@ -5751,3 +5751,68 @@ fn test_call_with_bad_params(driver: Driver) !void {
 test "a call with a malformed params pointer frees its answer" {
     for (drivers) |driver| try test_call_with_bad_params(driver);
 }
+
+/// The vat fills its questions to the raw peer, pipelines a call on the
+/// first one's results, which waits for a free question, and drops the
+/// first promise: the waiting call holds the question's last reference.
+/// The peer then returns it with no caps and `noFinishNeeded`, as
+/// `rpc.c++` does for results without capabilities, or echoes the call
+/// back as `unimplemented`.
+fn test_return_frees_held_question(driver: Driver, unimplemented: bool) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: t.TestMoreStuff.Client = .{
+        .raw = try raw.node.vat.bootstrap(io, raw.session),
+    };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    _ = try raw.sync(io, 0);
+    var finish = try raw.next_kind(.finish);
+    finish.deinit();
+
+    var promises: [Pair.options.calls_max]rpc.Promise(t.TestMoreStuff.Methods.get_held) = undefined;
+    var questions: [Pair.options.calls_max]u32 = undefined;
+    for (&promises, &questions) |*p, *q| {
+        p.* = try (try client.get_held(io)).send(io);
+        q.* = try raw.next_call();
+    }
+    defer for (promises[1..]) |*p| p.deinit(io);
+    const cap = try promises[0].pipeline().get_cap(io);
+    var foo = try (try cap.foo(io)).send(io);
+    defer foo.deinit(io);
+    cap.raw.release(io);
+    _ = try raw.sync(io, 0);
+    promises[0].deinit(io);
+    _ = try raw.sync(io, 0);
+
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const root = try msg.init_root(rpc.wire.Message);
+    if (unimplemented) {
+        const c = try (try root.init_unimplemented()).init_call();
+        c.set_question_id(questions[0]);
+        _ = try c.init_target();
+    } else {
+        const ret = try root.init_return();
+        ret.set_answer_id(questions[0]);
+        ret.set_no_finish_needed(true);
+        _ = try ret.init_results();
+    }
+    try raw.send_message(io, &msg);
+    _ = try raw.sync(io, 0);
+    // The question's turn ended, so the waiting call went out.
+    _ = try raw.next_call();
+}
+
+test "a Return for a question only a waiting call holds" {
+    for (drivers) |driver| try test_return_frees_held_question(driver, false);
+}
+
+test "an unimplemented echo of a question only a waiting call holds" {
+    for (drivers) |driver| try test_return_frees_held_question(driver, true);
+}

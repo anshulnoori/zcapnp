@@ -3755,6 +3755,11 @@ fn handle_return(
     const q = vat.question_waiting(session, ret.get_answer_id()) orelse
         return vat.violate("return for a question not in flight");
     const wanted = vat.question_wanted(q);
+    // `question_returned` sends the calls waiting for a free question,
+    // which may hold this one's last references.
+    const held = vat.promises[q].refs.load(.acquire) > 0;
+    if (held) vat.promise_ref(q);
+    defer if (held) vat.promise_unref(q);
     const no_finish_needed = ret.get_no_finish_needed();
     const redirected = vat.promises[q].route.question.redirected;
     // The question stays waiting until the return proves valid, so that an
@@ -3942,6 +3947,10 @@ fn handle_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) (Error 
     if (m.which() != .call) return;
     const q = vat.question_waiting(session, (try m.get_call()).get_question_id()) orelse return;
     const wanted = vat.question_wanted(q);
+    // As in `handle_return`.
+    const held = vat.promises[q].refs.load(.acquire) > 0;
+    if (held) vat.promise_ref(q);
+    defer if (held) vat.promise_unref(q);
     vat.question_returned(q, true);
     if (wanted) vat.complete(q, none, .init(.unimplemented, "the peer does not implement calls"));
 }
