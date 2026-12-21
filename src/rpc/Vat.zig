@@ -1324,7 +1324,12 @@ pub fn apply(vat: *Vat, command: Command) void {
 pub fn sync(vat: *Vat, io: Io) Error!Usage {
     var s: Sync = .{};
     try vat.post(io, .{ .sync = &s });
-    try s.event.wait(io);
+    // The actor writes into `s` once it applies the barrier, so a canceled
+    // wait still waits for that.
+    s.event.wait(io) catch |err| {
+        s.event.waitUncancelable(io);
+        return err;
+    };
     return s.usage;
 }
 

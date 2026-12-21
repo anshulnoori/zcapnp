@@ -5948,3 +5948,29 @@ test "the io_uring driver opens more connections at once than its ring holds" {
     driver.shutdown(io);
     try loop.await(io);
 }
+
+fn sync_task(vat: *rpc.Vat, io: Io) rpc.Error!rpc.Vat.Usage {
+    return vat.sync(io);
+}
+
+/// An actor that starts late: applies the first commands posted.
+fn late_actor(vat: *rpc.Vat, io: Io) void {
+    io.sleep(.fromMilliseconds(50), .awake) catch {};
+    var buffer: [4]rpc.Vat.Command = undefined;
+    const n = vat.inbox.getUncancelable(io, &buffer, 1) catch return;
+    for (buffer[0..n]) |command| vat.apply(command);
+}
+
+test "a canceled sync returns only after the actor applied its barrier" {
+    const io = testing.io;
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, Pair.options);
+    defer vat.deinit();
+    var actor = try io.concurrent(late_actor, .{ &vat, io });
+    defer actor.await(io);
+    var task = try io.concurrent(sync_task, .{ &vat, io });
+    while (!vat.inbox_pending()) try io.sleep(.fromMicroseconds(100), .awake);
+    // The actor writes the barrier's usage into the task's frame.
+    try testing.expectError(error.Canceled, task.cancel(io));
+    try testing.expect(!vat.inbox_pending());
+}
