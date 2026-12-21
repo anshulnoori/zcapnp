@@ -6263,3 +6263,28 @@ fn test_echoed_resolve(driver: Driver) !void {
 test "an echoed Resolve releases its export" {
     for (drivers) |driver| try test_echoed_resolve(driver);
 }
+
+/// A message of many small objects fills its slot: no room is stranded at
+/// the end of a segment the builder moved past.
+fn test_many_small_objects_fill_a_slot(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+    // Only built, never sent.
+    const extends: t.TestExtends.Client = .{ .raw = client.raw };
+    var request = try extends.corge(io);
+    defer request.deinit(io);
+    // About 48 KiB of 64 KiB: 1500 texts of three words and their pointers.
+    comptime assert(Pair.options.message_bytes_max == 64 * 1024);
+    const list = try (try request.params()).init_text_list(1500);
+    for (0..list.len()) |i| try list.set(@intCast(i), "0123456789abcdef");
+}
+
+test "a message of many small objects fills its slot" {
+    for (drivers) |driver| try test_many_small_objects_fill_a_slot(driver);
+}

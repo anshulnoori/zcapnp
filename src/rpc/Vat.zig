@@ -69,15 +69,12 @@ pub const segments_per_frame_max = 32;
 pub const pipeline_ops_max = 8;
 /// Bytes of an exception's reason that a vat keeps.
 pub const reason_bytes_max = 120;
-/// Bytes for a built message's list of segments: room for the segments of
-/// the largest message.
-const list_bytes = 1024;
+/// Bytes for a built message's list of segments, which holds its one segment.
+const list_bytes = 256;
 /// Bytes of the largest record's frame: a `Return` with an exception, or a
 /// `Disembargo` or `Resolve` with the longest pipeline path. A test builds
 /// each of them.
 pub const record_bytes_max = 512;
-/// Words of the first segment of a built message. Later segments double.
-const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
 /// Slots the actor keeps free for itself: see `Vat.slots_cache`.
@@ -463,8 +460,6 @@ pub const Slot = struct {
     /// Room for the builder's list of segments.
     list_bytes: []align(word_bytes) u8,
     list_fba: std.heap.FixedBufferAllocator = undefined,
-    rest_fba: std.heap.FixedBufferAllocator = undefined,
-    segment_fba_allocator: SegmentAllocator = undefined,
     /// References held by the actor: promises, answers, and queued calls.
     refs: u32 = 0,
     /// Whether a driver still uses the slot's buffer: it is writing the
@@ -516,30 +511,6 @@ const Probe = struct {
 pub const WireTarget = union(enum) {
     imported: u32,
     promised: struct { question: u32, ops: Ops },
-};
-
-/// Gives a builder's segment list and later segments separate buffers, so a
-/// segment never lands between the list's allocations.
-const SegmentAllocator = struct {
-    list: Allocator,
-    rest: Allocator,
-
-    fn allocator(self: *SegmentAllocator) Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable: Allocator.VTable = .{
-        .alloc = alloc,
-        .resize = Allocator.noResize,
-        .remap = Allocator.noRemap,
-        .free = Allocator.noFree,
-    };
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *SegmentAllocator = @ptrCast(@alignCast(ctx));
-        const from = if (len >= first_segment_words * word_bytes) self.rest else self.list;
-        return from.rawAlloc(len, alignment, ra);
-    }
 };
 
 /// A node of the capability graph. Tasks hold references to it; only the
@@ -1087,7 +1058,7 @@ const header_room = std.mem.alignForward(u32, 4 + 4 * segments_per_frame_max, 8)
 /// Initializes the vat in place. Everything it will use is allocated here,
 /// from `gpa`, and freed by `deinit`; nothing is allocated later.
 pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
-    assert(options.message_bytes_max >= 2 * first_segment_words * word_bytes);
+    assert(options.message_bytes_max >= 16 * 1024);
     assert(options.message_bytes_max % word_bytes == 0);
     assert(options.sessions_max > 0 and options.sessions_max < orphan_owner);
     assert(options.calls_max > 0 and options.caps_max > 0);
@@ -1423,16 +1394,11 @@ fn slot_build(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.state == .free);
     assert(slot.refs == 0 and !slot.writing);
-    const first = slot.bytes[header_room..];
-    const first_len = @min(first.len, first_segment_words * word_bytes);
+    // The message is one segment, the whole slot: the builder only ever
+    // allocates in its last segment, so a second one would strand the room
+    // left in the first. The allocator holds only the list of segments.
     slot.list_fba = .init(slot.list_bytes);
-    slot.rest_fba = .init(first[first_len..]);
-    slot.segment_fba_allocator = .{
-        .list = slot.list_fba.allocator(),
-        .rest = slot.rest_fba.allocator(),
-    };
-    const allocator = slot.segment_fba_allocator.allocator();
-    slot.builder = .init_buffer(allocator, @alignCast(first[0..first_len]));
+    slot.builder = .init_buffer(slot.list_fba.allocator(), @alignCast(slot.bytes[header_room..]));
     slot.builder.cap_table = &slot.caps;
     slot.builder.bounded = true;
     slot.caps.count = 0;
