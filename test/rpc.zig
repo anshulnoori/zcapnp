@@ -1370,15 +1370,14 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
     try testing.expectError(error.Disconnected, promise.wait(io));
 }
 
-/// P9: the `Release` for an import beyond the vat's table can find no
-/// control slot free and abort the session while the vat still reads the
-/// `Return` that carried it. The vat must stop there instead of touching
-/// the torn-down question and import tables.
+/// P9: the `Release` for an import beyond the vat's table once found no
+/// control slot free and aborted the session while the vat still read the
+/// `Return` that carried it, whose handler then touched torn-down tables.
+/// Records that find no room now abort only after the message is handled.
 fn test_return_aborts_its_session_midway(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
-    // Twelve control slots, and room for one import, so the excess
-    // descriptors' releases use them all up within one `Return`.
+    // Room for one import, so all but one descriptor need a `Release`.
     options.questions_max = 2;
     options.answers_max = 2;
     options.imports_max = 1;
@@ -1399,12 +1398,17 @@ fn test_return_aborts_its_session_midway(driver: Driver) !void {
     const caps = try (try ret.init_results()).init_cap_table(options.caps_per_message_max);
     for (0..caps.len()) |i| caps.get(@intCast(i)).set_sender_hosted(@intCast(i));
     try raw.send_message(io, &msg);
-    // Before the fix the vat crashed here.
+    // Before the fix the vat crashed here. Now it releases the excess, or
+    // aborts once the `Return` is handled, never midway.
+    try raw.send_bootstrap(io, 9);
     while (try raw.next()) |m| {
         var reply = m;
-        reply.deinit();
+        defer reply.deinit();
+        const root = try reply.get_root(rpc.wire.Message);
+        if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == 9) break;
     }
     // The vat still serves a new connection.
+    raw.stream.close(io);
     try raw.connect(io);
     try raw.send_bootstrap(io, 0);
     var probe = try raw.next_return(0);
@@ -1653,8 +1657,8 @@ fn test_pipelines_resolved_to_each_other(driver: Driver) !void {
 /// returns for the vat's real questions, pipelined calls on its own open
 /// ones, finishes, resolves of promises it sent. Some are not: random ids,
 /// cap tables over the limit, floods of bootstraps, and stretches where
-/// the peer reads nothing, so the vat's tight tables and control slots run
-/// out mid-message. The vat must never panic or hang: after each run it
+/// the peer reads nothing, so the vat's tight tables run out mid-message
+/// and its unwritten messages pile up. The vat must never panic or hang: after each run it
 /// still answers a `Bootstrap`, or it aborted, and once the connection
 /// ends it holds nothing for it.
 fn test_fuzz(driver: Driver) !void {
@@ -1677,8 +1681,8 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         options.imports_max = 1 + random.uintLessThan(u16, 4);
         options.exports_max = 1 + random.uintLessThan(u16, 4);
         options.embargoes_max = 1 + random.uintLessThan(u16, 2);
-        // Up to 64, so one message can carry more new imports than the
-        // vat has control slots to release them with.
+        // Up to 64, so one message can carry many more new imports than
+        // the vat's table holds, each of which it releases.
         options.caps_per_message_max = 4 + random.uintLessThan(u16, 61);
         var r: RawMoreStuff = undefined;
         try r.init(io, driver, options);
@@ -2291,6 +2295,51 @@ fn test_shutdown_with_a_full_outbox(driver: Driver) !void {
     raw.stream = spare;
 }
 
+/// A peer that sends without reading makes the vat's unwritten messages
+/// pile up once the socket buffers fill: the vat aborts it, after the
+/// message it is handling, and frees everything it held for it. The peer
+/// may never see the `Abort`: it is still sending when the vat closes,
+/// and closing with its messages unread resets the connection.
+fn test_peer_that_stops_reading_is_aborted(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    // Each `Return` is several times the `Bootstrap` it answers, so the
+    // replies fill both socket buffers long before the requests do.
+    var sent: u32 = 0;
+    while (sent < 200_000) : (sent += 1) {
+        raw.send_bootstrap(io, sent) catch break;
+    }
+    var returns: u32 = 0;
+    while (try raw.next()) |m| {
+        var reply = m;
+        defer reply.deinit();
+        const root = try reply.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .@"return" => {
+                try testing.expectEqual(returns, (try root.get_return()).get_answer_id());
+                returns += 1;
+            },
+            .abort => {
+                const reason = try (try root.get_abort()).get_reason();
+                try testing.expectEqualStrings("too many unwritten messages", reason);
+            },
+            else => return error.UnexpectedMessage,
+        }
+    }
+    // The vat stopped answering and ended the connection.
+    try testing.expect(returns < sent);
+    const vat = &raw.node.vat;
+    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    const u = try vat.sync(io);
+    const freed: rpc.Vat.Usage = .{
+        .frames_sent = u.frames_sent,
+        .frames_received = u.frames_received,
+    };
+    try testing.expectEqual(freed, u);
+}
+
 /// Review follow-up 5: shutting a std.Io vat down ends its connections'
 /// writers, so its tasks finish without being canceled.
 fn test_shutdown_ends_writers(driver: Driver) !void {
@@ -2310,6 +2359,66 @@ fn test_shutdown_ends_writers(driver: Driver) !void {
     try pair.connections.await(io);
     pair.server.deinit();
     pair.client.deinit();
+}
+
+// Every record at its largest builds into a record buffer, and reads back.
+test "records fit their buffer" {
+    const Vat = rpc.Vat;
+    var ops: Vat.Ops = .{};
+    for (0..Vat.pipeline_ops_max) |i| ops.push(@intCast(1000 + i));
+    // A longer reason, which the vat cuts.
+    const long: [Vat.reason_bytes_max + 3]u8 = @splat('r');
+    const reason = long[0..Vat.reason_bytes_max];
+    const failure: Vat.Failure = .init(.overloaded, &long);
+    const largest = [_]Vat.Record{
+        .{ .@"return" = .{ .id = 0xffff_fffe, .result = .{ .failure = failure } } },
+        .{ .resolve = .{ .id = 7, .to = .{ .failure = failure } } },
+        .{ .resolve = .{ .id = 7, .to = .{ .cap = .{ .receiver_answer = .{
+            .question = 9,
+            .ops = ops,
+        } } } } },
+        .{ .disembargo = .{
+            .target = .{ .promised = .{ .question = 9, .ops = ops } },
+            .context = .{ .receiver_loopback = 3 },
+        } },
+        .{ .abort = failure },
+    };
+    for (&largest) |*record| {
+        var buffer: Vat.RecordBuffer = .{};
+        const frame = Vat.encode_record(record, &buffer);
+        var r: Io.Reader = .fixed(frame);
+        var m = try capnp.read_message(testing.allocator, &r, .{});
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        switch (record.*) {
+            .@"return" => |ret| {
+                const e = try (try root.get_return()).get_exception();
+                try testing.expectEqual(ret.id, (try root.get_return()).get_answer_id());
+                try testing.expectEqualStrings(reason, try e.get_reason());
+            },
+            .resolve => |res| switch (res.to) {
+                .failure => try testing.expectEqualStrings(
+                    reason,
+                    try (try (try root.get_resolve()).get_exception()).get_reason(),
+                ),
+                .cap => {
+                    const d = try (try root.get_resolve()).get_cap();
+                    const t2 = try (try d.get_receiver_answer()).get_transform();
+                    try testing.expectEqual(Vat.pipeline_ops_max, t2.len());
+                    const last = Vat.pipeline_ops_max - 1;
+                    try testing.expectEqual(1000 + last, t2.get(last).get_get_pointer_field());
+                },
+            },
+            .disembargo => {
+                const d = try root.get_disembargo();
+                try testing.expectEqual(3, d.get_context().get_receiver_loopback());
+                const pa = try (try d.get_target()).get_promised_answer();
+                try testing.expectEqual(Vat.pipeline_ops_max, (try pa.get_transform()).len());
+            },
+            .abort => try testing.expectEqualStrings(reason, try (try root.get_abort()).get_reason()),
+            else => unreachable,
+        }
+    }
 }
 
 test "Basic" {
@@ -2430,6 +2539,10 @@ test "Return without caps needs no Finish" {
 
 test "shutdown with a full outbox" {
     for (drivers) |driver| try test_shutdown_with_a_full_outbox(driver);
+}
+
+test "peer that stops reading is aborted" {
+    for (drivers) |driver| try test_peer_that_stops_reading_is_aborted(driver);
 }
 
 test "shutdown ends writers" {

@@ -106,14 +106,17 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
     var buffer: [16 * 1024]u8 = undefined;
     var writer = stream.writer(io, &buffer);
     const outbox = &vat.sessions[session].outbox;
-    var batch: [write_batch_count]u32 = undefined;
+    var batch: [write_batch_count]Vat.Entry = undefined;
+    // The writer copies or sends what it is given before it returns, so
+    // one buffer serves every record.
+    var record: Vat.RecordBuffer = .{};
     var failed = false;
     while (true) {
         const n = outbox.getUncancelable(io, &batch, 1) catch break;
-        for (batch[0..n]) |slot| {
+        for (batch[0..n]) |*entry| {
             if (failed) continue;
             var parts_buffer: [64][]const u8 = undefined;
-            const parts = vat.frame_parts(slot, &parts_buffer);
+            const parts = vat.entry_parts(entry, &record, &parts_buffer);
             writer.interface.writeVecAll(parts) catch {
                 failed = true;
             };
@@ -121,7 +124,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
         if (!failed) writer.interface.flush() catch {
             failed = true;
         };
-        for (batch[0..n]) |slot| vat.post_uncancelable(io, .{ .written = slot });
+        for (batch[0..n]) |entry| written(vat, io, entry);
         // A failed write ends the connection: the reader sees it next.
         if (failed) stream.shutdown(io, .both) catch {};
     }
@@ -132,9 +135,17 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
 /// Returns every queued slot to the actor, for a writer that never ran.
 fn drain(vat: *Vat, io: Io, session: u16) void {
     const outbox = &vat.sessions[session].outbox;
-    var batch: [write_batch_count]u32 = undefined;
+    var batch: [write_batch_count]Vat.Entry = undefined;
     while (true) {
         const n = outbox.getUncancelable(io, &batch, 1) catch return;
-        for (batch[0..n]) |slot| vat.post_uncancelable(io, .{ .written = slot });
+        for (batch[0..n]) |entry| written(vat, io, entry);
+    }
+}
+
+/// Hands a slot back to the vat once its frame is out. Records hold nothing.
+fn written(vat: *Vat, io: Io, entry: Vat.Entry) void {
+    switch (entry) {
+        .slot => |slot| vat.post_uncancelable(io, .{ .written = slot }),
+        .record => {},
     }
 }

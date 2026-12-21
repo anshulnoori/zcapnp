@@ -76,11 +76,15 @@ const Connection = struct {
     reading: bool = false,
     /// The peer closed, or a read failed.
     read_ended: bool = false,
-    /// Slots of the write in flight, and one taken from the outbox that did
-    /// not fit the batch.
-    write_slots: [write_batch_count]u32 = undefined,
+    /// Entries of the write in flight, the frames of its records, and an
+    /// entry taken from the outbox that did not fit the batch.
+    write_entries: [write_batch_count]Vat.Entry = undefined,
     write_count: u32 = 0,
-    carry: u32 = none,
+    records: [write_batch_count]Vat.RecordBuffer = undefined,
+    /// Whether the batch has a record, whose frame is outside the
+    /// registered buffer.
+    write_records: bool = false,
+    carry: ?Vat.Entry = null,
     iovecs: [write_iovecs_max]posix.iovec_const = undefined,
     iovec_count: u32 = 0,
     /// The first iovec not yet fully written.
@@ -329,14 +333,14 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
     c.iovec_count = 0;
     c.iovec_at = 0;
     const outbox = &vat.sessions[session].outbox;
+    c.write_records = false;
     while (c.write_count < write_batch_count) {
-        const slot = if (c.carry != none) blk: {
-            const s = c.carry;
-            c.carry = none;
-            break :blk s;
+        const entry = if (c.carry) |e| blk: {
+            c.carry = null;
+            break :blk e;
         } else blk: {
             if (c.outbox_closed) break;
-            var buffer: [1]u32 = undefined;
+            var buffer: [1]Vat.Entry = undefined;
             const n = outbox.getUncancelable(vat.io, &buffer, 0) catch {
                 c.outbox_closed = true;
                 break;
@@ -344,18 +348,20 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
             if (n == 0) break;
             break :blk buffer[0];
         };
+        const at = c.write_count;
+        c.write_entries[at] = entry;
         var parts_buffer: [write_iovecs_max][]const u8 = undefined;
-        const parts = vat.frame_parts(slot, &parts_buffer);
+        const parts = vat.entry_parts(&c.write_entries[at], &c.records[at], &parts_buffer);
         if (c.iovec_count + parts.len > write_iovecs_max) {
             assert(c.write_count > 0);
-            c.carry = slot;
+            c.carry = entry;
             break;
         }
         for (parts) |part| {
             c.iovecs[c.iovec_count] = .{ .base = part.ptr, .len = part.len };
             c.iovec_count += 1;
         }
-        c.write_slots[c.write_count] = slot;
+        if (entry == .record) c.write_records = true;
         c.write_count += 1;
     }
     if (c.write_count == 0) return false;
@@ -371,7 +377,7 @@ fn submit_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u
     assert(c.iovec_at < c.iovec_count);
     const rest = c.iovecs[c.iovec_at..c.iovec_count];
     const data = user_data(.write, session);
-    if (rest.len == 1 and driver.registered) {
+    if (rest.len == 1 and driver.registered and !c.write_records) {
         var iovec: posix.iovec = .{ .base = @constCast(rest[0].base), .len = rest[0].len };
         _ = try ring.write_fixed(data, c.fd, &iovec, 0, 0);
     } else {
@@ -421,7 +427,10 @@ fn written(driver: *UringDriver, c: *Connection, res: i32) void {
 
 fn write_done(driver: *UringDriver, c: *Connection) void {
     const vat = driver.vat;
-    for (c.write_slots[0..c.write_count]) |slot| vat.apply(.{ .written = slot });
+    for (c.write_entries[0..c.write_count]) |entry| switch (entry) {
+        .slot => |slot| vat.apply(.{ .written = slot }),
+        .record => {},
+    };
     c.write_count = 0;
     c.iovec_count = 0;
     c.iovec_at = 0;
@@ -516,7 +525,7 @@ fn release_read_slot(driver: *UringDriver, c: *Connection) void {
 /// session.
 fn close(driver: *UringDriver, c: *Connection, session: u16) void {
     assert(c.state == .closing);
-    assert(c.write_count == 0 and c.carry == none);
+    assert(c.write_count == 0 and c.carry == null);
     driver.release_read_slot(c);
     driver.release_tail(c);
     _ = linux.close(c.fd);

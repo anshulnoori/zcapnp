@@ -66,13 +66,13 @@ pub const Options = struct {
 pub const pipeline_ops_max = 8;
 /// Bytes of an exception's reason that a vat keeps.
 pub const reason_bytes_max = 120;
-/// Bytes of a slot for control messages: finish, release, resolve,
-/// disembargo, and exceptions.
-const control_bytes = 1024;
 /// Bytes for a built message's list of segments: room for the segments of
-/// the largest message, or the one segment of a control message.
-const list_bytes_big = 1024;
-const list_bytes_control = 256;
+/// the largest message.
+const list_bytes = 1024;
+/// Bytes of the largest record's frame: a `Return` with an exception, or a
+/// `Disembargo` or `Resolve` with the longest pipeline path. A test builds
+/// each of them.
+pub const record_bytes_max = 512;
 /// Words of the first segment of a built message. Later segments double.
 const first_segment_words = 1024;
 const word_bytes = 8;
@@ -86,7 +86,7 @@ const spin_wait_ns_max = 100 * std.time.ns_per_us;
 const spin_check_count = 64;
 
 comptime {
-    assert(reason_bytes_max + 128 < control_bytes);
+    assert(reason_bytes_max + 128 < record_bytes_max);
     assert(pipeline_ops_max <= std.math.maxInt(u8));
 }
 
@@ -145,6 +145,143 @@ pub const Failure = struct {
     }
 };
 
+/// A capability as a message names it: `CapDescriptor`, decided when the
+/// message is queued, so writing it later needs no tables.
+pub const Descriptor = union(enum) {
+    none,
+    sender_hosted: u32,
+    sender_promise: u32,
+    receiver_hosted: u32,
+    receiver_answer: struct { question: u32, ops: Ops },
+
+    fn write(d: Descriptor, b: wire.CapDescriptor.Builder) layout.Error!void {
+        switch (d) {
+            .none => b.set_none(),
+            .sender_hosted => |id| b.set_sender_hosted(id),
+            .sender_promise => |id| b.set_sender_promise(id),
+            .receiver_hosted => |id| b.set_receiver_hosted(id),
+            .receiver_answer => |ra| try write_promised(
+                try b.init_receiver_answer(),
+                ra.question,
+                ra.ops,
+            ),
+        }
+    }
+
+    /// The export a descriptor this vat wrote added to, if any.
+    fn export_id(d: Descriptor) ?u32 {
+        return switch (d) {
+            .sender_hosted, .sender_promise => |id| id,
+            else => null,
+        };
+    }
+};
+
+/// A message with no payload, as plain values: the writer builds its frame.
+/// Records hold no references, so dropping one unwritten frees nothing.
+pub const Record = union(enum) {
+    bootstrap: u32,
+    finish: struct { question: u32, release: bool },
+    @"return": struct {
+        id: u32,
+        result: union(enum) { empty, sent_elsewhere, canceled, failure: Failure },
+        no_finish_needed: bool = false,
+    },
+    release: struct { id: u32, count: u32 },
+    resolve: struct { id: u32, to: union(enum) { cap: Descriptor, failure: Failure } },
+    disembargo: struct {
+        target: WireTarget,
+        context: union(enum) { sender_loopback: u32, receiver_loopback: u32 },
+    },
+    abort: Failure,
+
+    fn build(record: *const Record, m: wire.Message.Builder) layout.Error!void {
+        switch (record.*) {
+            .bootstrap => |q| (try m.init_bootstrap()).set_question_id(q),
+            .finish => |f| {
+                const finish = try m.init_finish();
+                finish.set_question_id(f.question);
+                finish.set_release_result_caps(f.release);
+                finish.set_require_early_cancellation_workaround(false);
+            },
+            .@"return" => |r| {
+                const ret = try m.init_return();
+                ret.set_answer_id(r.id);
+                ret.set_release_param_caps(false);
+                ret.set_no_finish_needed(r.no_finish_needed);
+                switch (r.result) {
+                    .empty => _ = try ret.init_results(),
+                    .sent_elsewhere => ret.set_results_sent_elsewhere(),
+                    .canceled => ret.set_canceled(),
+                    .failure => |*f| try write_exception(try ret.init_exception(), f),
+                }
+            },
+            .release => |r| {
+                const release = try m.init_release();
+                release.set_id(r.id);
+                release.set_reference_count(r.count);
+            },
+            .resolve => |r| {
+                const resolve = try m.init_resolve();
+                resolve.set_promise_id(r.id);
+                switch (r.to) {
+                    .cap => |d| try d.write(try resolve.init_cap()),
+                    .failure => |*f| try write_exception(try resolve.init_exception(), f),
+                }
+            },
+            .disembargo => |d| {
+                const b = try m.init_disembargo();
+                try write_target(try b.init_target(), d.target);
+                const ctx = b.init_context();
+                switch (d.context) {
+                    .sender_loopback => |id| ctx.set_sender_loopback(id),
+                    .receiver_loopback => |id| ctx.set_receiver_loopback(id),
+                }
+            },
+            .abort => |*f| try write_exception(try m.init_abort(), f),
+        }
+    }
+};
+
+/// What a session's outbox holds: a message built in a slot, or a record.
+pub const Entry = union(enum) {
+    slot: u32,
+    record: Record,
+};
+
+/// Room for a driver to build one record's frame.
+pub const RecordBuffer = struct {
+    list: [256]u8 align(word_bytes) = undefined,
+    frame: [record_bytes_max]u8 align(word_bytes) = undefined,
+};
+
+/// An actor-only FIFO of entries in a fixed buffer.
+const Ring = struct {
+    items: []Entry,
+    head: u32 = 0,
+    count: u32 = 0,
+
+    fn push(ring: *Ring, entry: Entry) void {
+        assert(ring.count < ring.items.len);
+        const at = (ring.head + ring.count) % ring.items.len;
+        ring.items[at] = entry;
+        ring.count += 1;
+    }
+
+    fn peek(ring: *const Ring) ?*const Entry {
+        if (ring.count == 0) return null;
+        return &ring.items[ring.head];
+    }
+
+    fn pop(ring: *Ring) Entry {
+        assert(ring.count > 0);
+        const entry = ring.items[ring.head];
+        ring.head = @intCast((ring.head + 1) % ring.items.len);
+        ring.count -= 1;
+        return entry;
+    }
+};
+
 /// An intrusive FIFO of slots, linked through `Slot.next`.
 const List = struct {
     head: u32 = none,
@@ -191,11 +328,9 @@ pub const Slot = struct {
     /// Whether `reader` is set. Once it is, only copies of it are read, so
     /// tasks reading results never race the actor.
     reader_ready: bool = false,
-    /// A control message waiting in `calls_waiting` behind earlier calls.
-    ordered: bool = false,
 };
 
-const WireTarget = union(enum) {
+pub const WireTarget = union(enum) {
     imported: u32,
     promised: struct { question: u32, ops: Ops },
 };
@@ -314,8 +449,9 @@ const Session = struct {
     state: enum { free, open, closed } = .free,
     questions: []Question,
     question_free: std.ArrayList(u16),
-    /// Calls waiting for a free question, in order.
-    calls_waiting: List = .{},
+    /// Calls waiting for a free question, in order, and the disembargoes
+    /// that must not overtake them.
+    waiting: Ring,
     answers: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     imports: []Import,
     import_free: std.ArrayList(u16),
@@ -326,10 +462,13 @@ const Session = struct {
     export_ids: std.AutoHashMapUnmanaged(u32, u16) = .empty,
     embargoes: []Embargo,
     embargo_free: std.ArrayList(u16),
-    control_free: std.ArrayList(u32),
-    /// Slots for the driver to write, in order.
-    outbox: Io.Queue(u32),
-    outbox_buffer: []u32,
+    /// What the driver writes, in order.
+    outbox: Io.Queue(Entry),
+    outbox_buffer: []Entry,
+    /// Why the session aborts once the actor finishes what it is doing:
+    /// a record found no room, or the peer broke the protocol where the
+    /// actor could not stop.
+    abort: ?Failure = null,
 };
 
 pub const Command = union(enum) {
@@ -363,7 +502,6 @@ pub const Usage = struct {
     clients: u32 = 0,
     promises: u32 = 0,
     big_slots: u32 = 0,
-    control_slots: u32 = 0,
     /// Frames queued for peers and frames handled from them, over the
     /// vat's life: a peer whose counts match has nothing in flight.
     frames_sent: u64 = 0,
@@ -379,8 +517,7 @@ allocator: Allocator,
 io: Io,
 options: Options,
 slots: []Slot,
-/// Slots `0..big_count` hold whole messages; the rest are control slots,
-/// a fixed share for each session.
+/// Slots, each for one whole message.
 big_count: u32,
 big_free: Io.Queue(u32),
 segments_buffer: [][]const u8,
@@ -419,6 +556,8 @@ wait_ns: std.atomic.Value(u32) = .init(0),
 /// again for each result.
 wakes: []Handle = &.{},
 wakes_count: u32 = 0,
+/// Whether a session has an abort waiting: see `Session.abort`.
+aborts_pending: bool = false,
 /// Frames queued for every peer, and frames handled from them.
 frames_sent: u64 = 0,
 frames_received: u64 = 0,
@@ -433,15 +572,24 @@ pub fn big_slots_count(o: Options) u32 {
     return @as(u32, o.sessions_max) * per_session + o.local_slots;
 }
 
-/// Control messages a session can have unwritten at once: one finish per
-/// question, one return per answer, one release per import, one resolve per
-/// export, one disembargo per embargo, and room for an abort.
-fn control_slots_per_session(o: Options) u32 {
+/// Records a session may have unwritten, beyond its slots: one finish per
+/// question, one return per answer, one release per import, one resolve
+/// per export, one disembargo per embargo, and a few more. Records past
+/// these come from a peer that sends faster than it reads, which aborts.
+fn records_per_session(o: Options) u32 {
     return @as(u32, o.questions_max) + o.answers_max + o.imports_max + o.exports_max +
         o.embargoes_max + 4;
 }
 
-/// Bytes of segment table room before a big slot's first segment.
+/// Entries a session's outbox and waiting list can hold: records are
+/// admitted only while both together hold fewer than `big_count` plus
+/// `records_per_session`, every slot is in at most one of them once, and
+/// an abort needs no room.
+fn queue_count(vat: *const Vat) u32 {
+    return 2 * vat.big_count + records_per_session(vat.options) + 1;
+}
+
+/// Bytes of segment table room before a slot's first segment.
 fn big_header_room(o: Options) u32 {
     return @intCast(std.mem.alignForward(usize, 4 + 4 * @as(usize, o.segments_per_frame_max), 8));
 }
@@ -473,6 +621,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .inbox = undefined,
         .dropped = undefined,
     };
+    comptime assert(@sizeOf(Entry) <= 160);
     errdefer vat.arena.deinit();
     const a = vat.arena.allocator();
     try vat.init_slots(a);
@@ -487,7 +636,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     vat.dropped = .init(try a.alloc(u32, options.clients_max));
     vat.wire_pipelines = try .initCapacity(a, options.clients_max);
     vat.sessions = try a.alloc(Session, options.sessions_max);
-    for (vat.sessions, 0..) |*s, i| try vat.init_session(a, s, @intCast(i));
+    for (vat.sessions) |*s| try vat.init_session(a, s);
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
 }
 
@@ -505,71 +654,50 @@ fn free_list(comptime T: type, a: Allocator, io: Io, first: u32, count: u32) !Io
 
 fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     const o = vat.options;
-    const controls = @as(u32, o.sessions_max) * control_slots_per_session(o);
-    const count = vat.big_count + controls;
-    const bytes = @as(usize, vat.big_count) * o.message_bytes_max +
-        @as(usize, controls) * control_bytes;
+    const count = vat.big_count;
+    const bytes = @as(usize, count) * o.message_bytes_max;
     vat.bytes_buffer = try a.alignedAlloc(u8, .@"8", bytes);
     vat.slots = try a.alloc(Slot, count);
     vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * o.segments_per_frame_max);
     vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
-    const lists = try a.alignedAlloc(
-        u8,
-        .@"8",
-        @as(usize, vat.big_count) * list_bytes_big + @as(usize, controls) * list_bytes_control,
-    );
-    var lists_offset: usize = 0;
-    var offset: usize = 0;
+    const lists = try a.alignedAlloc(u8, .@"8", @as(usize, count) * list_bytes);
     for (vat.slots, 0..) |*slot, i| {
-        const big = i < vat.big_count;
-        const size: usize = if (big) o.message_bytes_max else control_bytes;
         const segs_max = o.segments_per_frame_max;
-        const segs = vat.segments_buffer[i * segs_max ..][0..segs_max];
-        const caps = vat.caps_buffer[i * o.caps_per_message_max ..][0..o.caps_per_message_max];
-        const list_size: usize = if (big) list_bytes_big else list_bytes_control;
         slot.* = .{
-            .list_bytes = @alignCast(lists[lists_offset..][0..list_size]),
-            .bytes = @alignCast(vat.bytes_buffer[offset..][0..size]),
-            .header_room = if (big) big_header_room(o) else word_bytes,
-            .caps = .{ .clients = caps },
-            .segments = segs,
+            .list_bytes = @alignCast(lists[i * list_bytes ..][0..list_bytes]),
+            .bytes = @alignCast(vat.bytes_buffer[i * o.message_bytes_max ..][0..o.message_bytes_max]),
+            .header_room = big_header_room(o),
+            .caps = .{ .clients = vat.caps_buffer[i * o.caps_per_message_max ..][0..o.caps_per_message_max] },
+            .segments = vat.segments_buffer[i * segs_max ..][0..segs_max],
         };
-        offset += size;
-        lists_offset += list_size;
     }
-    assert(offset == bytes);
-    assert(lists_offset == lists.len);
-    vat.big_free = try free_list(u32, a, vat.io, 0, vat.big_count);
+    vat.big_free = try free_list(u32, a, vat.io, 0, count);
 }
 
-fn init_session(vat: *Vat, a: Allocator, s: *Session, index: u16) Allocator.Error!void {
+fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
     const o = vat.options;
-    const per = control_slots_per_session(o);
     s.* = .{
         .questions = try a.alloc(Question, o.questions_max),
         .question_free = try .initCapacity(a, o.questions_max),
+        .waiting = .{ .items = try a.alloc(Entry, vat.queue_count() - 1) },
         .imports = try a.alloc(Import, o.imports_max),
         .import_free = try .initCapacity(a, o.imports_max),
         .exports = try a.alloc(Export, o.exports_max),
         .export_free = try .initCapacity(a, o.exports_max),
         .embargoes = try a.alloc(Embargo, o.embargoes_max),
         .embargo_free = try .initCapacity(a, o.embargoes_max),
-        .control_free = try .initCapacity(a, per),
         .outbox = undefined,
-        .outbox_buffer = try a.alloc(u32, vat.big_count + per),
+        .outbox_buffer = try a.alloc(Entry, vat.queue_count()),
     };
     try s.answers.ensureTotalCapacity(a, o.answers_max);
     try s.import_ids.ensureTotalCapacity(a, o.imports_max);
     try s.export_ids.ensureTotalCapacity(a, o.exports_max);
-    const first_control = vat.big_count + @as(u32, index) * per;
-    for (0..per) |i| s.control_free.appendAssumeCapacity(first_control + @as(u32, @intCast(i)));
     vat.reset_session(s);
 }
 
-/// Empties a session's tables. Its control slots must all be free.
+/// Empties a session's tables.
 fn reset_session(vat: *Vat, s: *Session) void {
     const o = vat.options;
-    assert(s.control_free.items.len == control_slots_per_session(o));
     @memset(s.questions, .{});
     @memset(s.imports, .{});
     @memset(s.exports, .{});
@@ -581,8 +709,9 @@ fn reset_session(vat: *Vat, s: *Session) void {
     s.answers.clearRetainingCapacity();
     s.import_ids.clearRetainingCapacity();
     s.export_ids.clearRetainingCapacity();
-    s.calls_waiting = .{};
+    s.waiting = .{ .items = s.waiting.items };
     s.outbox = .init(s.outbox_buffer);
+    s.abort = null;
     s.state = .free;
 }
 
@@ -626,6 +755,7 @@ pub fn inbox_pending(vat: *Vat) bool {
 
 /// Applies one command. Actor only.
 pub fn apply(vat: *Vat, command: Command) void {
+    defer vat.run_aborts();
     switch (command) {
         .call => |slot| vat.start_call(slot),
         .bootstrap => |b| vat.start_bootstrap(b.session, b.promise.index),
@@ -692,8 +822,6 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     vat.drain_dropped();
     for (vat.sessions) |*s| {
         if (s.state != .free) u.sessions += 1;
-        u.control_slots += control_slots_per_session(vat.options) -
-            @as(u32, @intCast(s.control_free.items.len));
     }
     for (vat.clients) |*e| {
         if (e.kind != .free) u.clients += 1;
@@ -722,19 +850,6 @@ fn try_take_big(vat: *Vat) ?u32 {
     var buffer: [1]u32 = undefined;
     const n = vat.big_free.getUncancelable(vat.io, &buffer, 0) catch return null;
     return if (n == 1) buffer[0] else null;
-}
-
-/// A free control slot of `session`, keeping the last one for an abort.
-fn take_control(vat: *Vat, session: u16, for_abort: bool) ?u32 {
-    const free = &vat.sessions[session].control_free;
-    if (free.items.len == 0) return null;
-    if (free.items.len == 1 and !for_abort) return null;
-    return free.pop().?;
-}
-
-fn session_of_control(vat: *Vat, index: u32) u16 {
-    assert(index >= vat.big_count);
-    return @intCast((index - vat.big_count) / control_slots_per_session(vat.options));
 }
 
 /// Starts building a message in a free slot, with one reference.
@@ -821,12 +936,7 @@ fn slot_free(vat: *Vat, index: u32) void {
     assert(slot.refs == 0 and !slot.writing);
     assert(slot.caps.count == 0);
     slot.state = .free;
-    if (index < vat.big_count) {
-        vat.big_free.putOneUncancelable(vat.io, index) catch unreachable;
-    } else {
-        const s = &vat.sessions[vat.session_of_control(index)];
-        s.control_free.appendAssumeCapacity(index);
-    }
+    vat.big_free.putOneUncancelable(vat.io, index) catch unreachable;
 }
 
 /// Writes the segment table of a built message before its first segment.
@@ -898,64 +1008,111 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
     const slot = &vat.slots[index];
     assert(!slot.writing);
     slot.writing = true;
-    s.outbox.putOneUncancelable(vat.io, index) catch {
-        // The driver closed the outbox: the connection is gone.
-        slot.writing = false;
-        return;
-    };
+    if (!vat.outbox_put(s, .{ .slot = index })) slot.writing = false;
+}
+
+/// Queues an entry for the driver. False once the driver closed the outbox:
+/// the connection is gone.
+fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
+    // The bound `queue_count` computes: a full outbox would block the actor.
+    assert(vat.queue_len(&s.outbox) < s.outbox_buffer.len);
+    s.outbox.putOneUncancelable(vat.io, entry) catch return false;
     vat.frames_sent += 1;
+    return true;
 }
 
-/// Builds a control message for `session` with `build`, then sends it.
-fn send_control(
-    vat: *Vat,
-    session: u16,
-    context: anytype,
-    comptime build: fn (@TypeOf(context), wire.Message.Builder) layout.Error!void,
-) void {
-    const index = vat.build_control(session, context, build) orelse return;
-    vat.send_slot(session, index);
-    vat.slot_unref(index);
+/// Entries in an outbox, which its driver takes from: read under its lock.
+fn queue_len(vat: *Vat, q: *Io.Queue(Entry)) usize {
+    const erased = &q.type_erased;
+    erased.mutex.lockUncancelable(vat.io);
+    defer erased.mutex.unlock(vat.io);
+    // The queue counts bytes.
+    assert(erased.len % @sizeOf(Entry) == 0);
+    return erased.len / @sizeOf(Entry);
 }
 
-/// Like `send_control`, but behind the calls still waiting for a question,
-/// for a `Disembargo`, which must not overtake them.
-fn send_control_ordered(
-    vat: *Vat,
-    session: u16,
-    context: anytype,
-    comptime build: fn (@TypeOf(context), wire.Message.Builder) layout.Error!void,
-) void {
-    const index = vat.build_control(session, context, build) orelse return;
+/// Queues a record for `session`. When the peer has left too many unread,
+/// the record is dropped and the session aborts once the actor finishes
+/// what it is doing, so no handler sees its session end midway.
+fn queue_record(vat: *Vat, session: u16, record: Record) void {
     const s = &vat.sessions[session];
-    if (s.state != .open or s.calls_waiting.is_empty()) {
-        vat.send_slot(session, index);
-        return vat.slot_unref(index);
-    }
-    vat.slots[index].ordered = true;
-    vat.list_push(&s.calls_waiting, index);
+    if (!vat.record_admitted(session)) return;
+    _ = vat.outbox_put(s, .{ .record = record });
 }
 
-fn build_control(
+/// Like `queue_record`, but behind the calls still waiting for a question,
+/// for a `Disembargo`, which must not overtake them.
+fn queue_record_ordered(vat: *Vat, session: u16, record: Record) void {
+    const s = &vat.sessions[session];
+    if (s.waiting.count == 0) return vat.queue_record(session, record);
+    if (!vat.record_admitted(session)) return;
+    s.waiting.push(.{ .record = record });
+}
+
+fn record_admitted(vat: *Vat, session: u16) bool {
+    const s = &vat.sessions[session];
+    if (s.state != .open or s.abort != null) return false;
+    const queued = vat.queue_len(&s.outbox) + s.waiting.count;
+    if (queued < vat.big_count + records_per_session(vat.options)) return true;
+    vat.abort_later(session, .init(.overloaded, "too many unwritten messages"));
+    return false;
+}
+
+/// Aborts `session` once the actor finishes the command or frame it is on.
+fn abort_later(vat: *Vat, session: u16, failure: Failure) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open or s.abort != null) return;
+    s.abort = failure;
+    vat.aborts_pending = true;
+}
+
+fn run_aborts(vat: *Vat) void {
+    if (!vat.aborts_pending) return;
+    vat.aborts_pending = false;
+    for (vat.sessions, 0..) |*s, i| {
+        const failure = s.abort orelse continue;
+        s.abort = null;
+        vat.abort_session(@intCast(i), failure);
+    }
+}
+
+/// The frame of an outbox entry, in pieces to write in order: a slot's
+/// segment table with its first segment, then its other segments, or a
+/// record built into `buffer`. Drivers call it for each entry they take.
+pub fn entry_parts(
     vat: *Vat,
-    session: u16,
-    context: anytype,
-    comptime build: fn (@TypeOf(context), wire.Message.Builder) layout.Error!void,
-) ?u32 {
-    if (vat.sessions[session].state != .open) return null;
-    const index = vat.take_control(session, false) orelse {
-        vat.abort_session(session, .init(.overloaded, "too many unwritten messages"));
-        return null;
-    };
-    vat.slot_build(index);
+    entry: *const Entry,
+    buffer: *RecordBuffer,
+    parts: [][]const u8,
+) [][]const u8 {
+    switch (entry.*) {
+        .slot => |index| return vat.frame_parts(index, parts),
+        .record => |*record| {
+            parts[0] = encode_record(record, buffer);
+            return parts[0..1];
+        },
+    }
+}
+
+/// Builds a record's frame: one segment, behind its segment table.
+pub fn encode_record(record: *const Record, buffer: *RecordBuffer) []const u8 {
+    var fba: std.heap.FixedBufferAllocator = .init(&buffer.list);
+    var builder: layout.MessageBuilder = .init_buffer(fba.allocator(), buffer.frame[word_bytes..]);
+    builder.bounded = true;
     const ok = blk: {
-        const root = vat.slots[index].builder.init_root(wire.Message) catch break :blk false;
-        build(context, root) catch break :blk false;
+        const root = builder.init_root(wire.Message) catch break :blk false;
+        record.build(root) catch break :blk false;
         break :blk true;
     };
-    // Control messages are small and fixed in shape; one always fits.
+    // Records are small and fixed in shape: `record_bytes_max` fits the
+    // largest, which a test builds.
     assert(ok);
-    return index;
+    assert(builder.segment_count() == 1);
+    const segment = builder.segment(0);
+    assert(segment.ptr == buffer.frame[word_bytes..].ptr);
+    std.mem.writeInt(u32, buffer.frame[0..4], 0, .little);
+    std.mem.writeInt(u32, buffer.frame[4..8], @intCast(segment.len / word_bytes), .little);
+    return buffer.frame[0 .. word_bytes + segment.len];
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +1157,7 @@ pub fn drain_dropped(vat: *Vat) void {
         const n = vat.dropped.getUncancelable(vat.io, &batch, 0) catch unreachable;
         if (n == 0) return;
         for (batch[0..n]) |index| vat.client_unref_zero(index);
+        vat.run_aborts();
     }
 }
 
@@ -1539,28 +1697,23 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
     const slot = &vat.slots[index];
     slot.wire_target = target;
     slot.session = session;
-    if (!s.calls_waiting.is_empty() or s.question_free.items.len == 0) {
-        return vat.list_push(&s.calls_waiting, index);
+    if (s.waiting.count > 0 or s.question_free.items.len == 0) {
+        return s.waiting.push(.{ .slot = index });
     }
     vat.send_call_now(session, index);
 }
 
-/// Sends the calls that waited for questions, while questions are free.
+/// Sends the calls that waited for questions, while questions are free,
+/// and the records queued behind them.
 fn send_calls_waiting(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
-    while (s.state == .open and !s.calls_waiting.is_empty()) {
-        const index = s.calls_waiting.head;
-        const ordered = vat.slots[index].ordered;
-        if (!ordered and s.question_free.items.len == 0) return;
-        s.calls_waiting.head = vat.slots[index].next;
-        if (s.calls_waiting.head == none) s.calls_waiting.tail = none;
-        vat.slots[index].next = none;
-        if (ordered) {
-            vat.slots[index].ordered = false;
-            vat.send_slot(session, index);
-            vat.slot_unref(index);
-        } else {
-            vat.send_call_now(session, index);
+    while (s.state == .open) {
+        const next = s.waiting.peek() orelse return;
+        if (next.* == .slot and s.question_free.items.len == 0) return;
+        switch (s.waiting.pop()) {
+            .slot => |index| vat.send_call_now(session, index),
+            // Admitted when it was queued, so it has room now too.
+            .record => |record| _ = vat.outbox_put(s, .{ .record = record }),
         }
     }
 }
@@ -1598,17 +1751,10 @@ fn write_call(vat: *Vat, session: u16, index: u32, question: u16) Error!void {
     try vat.write_cap_table(session, try call.get_params(), index, false);
 }
 
-fn write_target(b: wire.MessageTarget.Builder, target: WireTarget) Error!void {
+fn write_target(b: wire.MessageTarget.Builder, target: WireTarget) layout.Error!void {
     switch (target) {
         .imported => |id| b.set_imported_cap(id),
-        .promised => |pa| {
-            const builder = try b.init_promised_answer();
-            builder.set_question_id(pa.question);
-            const transform = try builder.init_transform(pa.ops.count);
-            for (pa.ops.slice(), 0..) |field, i| {
-                transform.get(@intCast(i)).set_get_pointer_field(field);
-            }
-        },
+        .promised => |pa| try write_promised(try b.init_promised_answer(), pa.question, pa.ops),
     }
 }
 
@@ -1704,33 +1850,23 @@ fn send_return(vat: *Vat, index: u32) void {
     const a = p.answer.?;
     if (vat.sessions[a.session].state != .open) return;
     if (a.finished and !a.sent_elsewhere) {
-        return vat.send_control(a.session, ReturnControl{
-            .id = a.id,
-            .canceled = true,
-        }, ReturnControl.build);
+        return vat.queue_record(a.session, .{ .@"return" = .{ .id = a.id, .result = .canceled } });
     }
     if (p.failed) {
-        return vat.send_control(a.session, ReturnControl{
-            .id = a.id,
-            .failure = &p.failure,
-        }, ReturnControl.build);
+        return vat.return_failure(a.session, a.id, p.failure);
     }
     if (a.sent_elsewhere or p.result == none) {
         // Empty results hold no caps: as below.
         if (!a.sent_elsewhere) p.answer.?.finished = true;
-        return vat.send_control(a.session, ReturnControl{
+        return vat.queue_record(a.session, .{ .@"return" = .{
             .id = a.id,
-            .sent_elsewhere = a.sent_elsewhere,
+            .result = if (a.sent_elsewhere) .sent_elsewhere else .empty,
             .no_finish_needed = !a.sent_elsewhere,
-        }, ReturnControl.build);
+        } });
     }
     if (vat.slots[p.result].state == .frame or vat.slots[p.result].writing) {
         if (!vat.reencode_result(index)) {
-            const f: Failure = .init(.overloaded, "no message slot for the results");
-            return vat.send_control(a.session, ReturnControl{
-                .id = a.id,
-                .failure = &f,
-            }, ReturnControl.build);
+            return vat.return_failure(a.session, a.id, .init(.overloaded, "no message slot for the results"));
         }
     }
     const result = p.result;
@@ -1740,15 +1876,15 @@ fn send_return(vat: *Vat, index: u32) void {
     // reach a broken capability, as they would reach a null one.
     const no_caps = vat.slots[result].caps.count == 0;
     vat.write_return(a.session, result, a.id, no_caps) catch |err| {
-        const f: Failure = .from_error(err);
-        return vat.send_control(a.session, ReturnControl{
-            .id = a.id,
-            .failure = &f,
-        }, ReturnControl.build);
+        return vat.return_failure(a.session, a.id, .from_error(err));
     };
     p.returned = true;
     if (no_caps) p.answer.?.finished = true;
     vat.send_slot(a.session, result);
+}
+
+fn return_failure(vat: *Vat, session: u16, id: u32, failure: Failure) void {
+    vat.queue_record(session, .{ .@"return" = .{ .id = id, .result = .{ .failure = failure } } });
 }
 
 fn write_return(vat: *Vat, session: u16, index: u32, id: u32, no_finish_needed: bool) Error!void {
@@ -1784,30 +1920,6 @@ fn copy_results(vat: *Vat, from: u32, to: u32) Error!void {
     try results.get_content().copy_from((try src.get_results()).get_content());
 }
 
-const ReturnControl = struct {
-    id: u32,
-    failure: ?*const Failure = null,
-    sent_elsewhere: bool = false,
-    canceled: bool = false,
-    no_finish_needed: bool = false,
-
-    fn build(self: ReturnControl, m: wire.Message.Builder) layout.Error!void {
-        const ret = try m.init_return();
-        ret.set_answer_id(self.id);
-        ret.set_release_param_caps(false);
-        ret.set_no_finish_needed(self.no_finish_needed);
-        if (self.canceled) {
-            ret.set_canceled();
-        } else if (self.failure) |f| {
-            try write_exception(try ret.init_exception(), f);
-        } else if (self.sent_elsewhere) {
-            ret.set_results_sent_elsewhere();
-        } else {
-            _ = try ret.init_results();
-        }
-    }
-};
-
 fn write_exception(e: wire.Exception.Builder, f: *const Failure) layout.Error!void {
     e.set_type(f.kind);
     try e.set_reason(f.reason());
@@ -1830,23 +1942,13 @@ fn question_release(vat: *Vat, session: u16, q: u16) void {
         question.finish_sent = true;
         // Before the return, its caps are unwanted: the peer releases them.
         // After it, this vat imported them and releases each one itself.
-        const control: FinishControl = .{ .q = q, .release = question.state == .waiting };
-        vat.send_control(session, control, FinishControl.build);
+        vat.queue_record(session, .{ .finish = .{
+            .question = q,
+            .release = question.state == .waiting,
+        } });
     }
     if (question.state == .returned) vat.question_free(session, q);
 }
-
-const FinishControl = struct {
-    q: u16,
-    release: bool,
-
-    fn build(self: FinishControl, m: wire.Message.Builder) layout.Error!void {
-        const finish = try m.init_finish();
-        finish.set_question_id(self.q);
-        finish.set_release_result_caps(self.release);
-        finish.set_require_early_cancellation_workaround(false);
-    }
-};
 
 fn question_free(vat: *Vat, session: u16, q: u16) void {
     const s = &vat.sessions[session];
@@ -1873,12 +1975,8 @@ fn start_bootstrap(vat: *Vat, session: u16, p_index: u32) void {
     const q = s.question_free.pop().?;
     s.questions[q] = .{ .state = .waiting, .promise = p_index };
     p.route = .{ .question = .{ .session = session, .question = q } };
-    vat.send_control(session, q, build_bootstrap);
+    vat.queue_record(session, .{ .bootstrap = q });
     vat.promise_routed(p_index);
-}
-
-fn build_bootstrap(q: u16, m: wire.Message.Builder) layout.Error!void {
-    (try m.init_bootstrap()).set_question_id(q);
 }
 
 // ---------------------------------------------------------------------------
@@ -1968,12 +2066,11 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
 }
 
 fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
-    const f: Failure = .init(.overloaded, "too many calls in flight");
-    vat.send_control(session, ReturnControl{
+    vat.queue_record(session, .{ .@"return" = .{
         .id = id,
-        .failure = &f,
+        .result = .{ .failure = .init(.overloaded, "too many calls in flight") },
         .no_finish_needed = true,
-    }, ReturnControl.build);
+    } });
 }
 
 fn handle_call(
@@ -2010,9 +2107,6 @@ fn handle_call(
     slot.target = vat.read_target(session, target) catch |err| {
         return vat.reject_call(session, index, err);
     };
-    if (vat.sessions[session].state != .open) {
-        return vat.fail_call(index, .init(.disconnected, "connection closed"));
-    }
     vat.deliver(index);
 }
 
@@ -2221,8 +2315,6 @@ fn read_cap_table(
         const c = try vat.read_descriptor(session, list.get(@intCast(i)));
         _ = table.add(c) catch unreachable;
     }
-    // The last descriptor's `Release` may have aborted the session.
-    if (vat.sessions[session].state != .open) return error.Disconnected;
 }
 
 fn read_descriptor(
@@ -2230,9 +2322,8 @@ fn read_descriptor(
     session: u16,
     d: wire.CapDescriptor.Reader,
 ) (Error || Violation)!Client {
-    // Sending a `Release` for an earlier descriptor may have aborted the
-    // session, whose tables are gone.
-    if (vat.sessions[session].state != .open) return error.Disconnected;
+    // Handlers run on open sessions, and nothing aborts one midway.
+    assert(vat.sessions[session].state == .open);
     return switch (d.which()) {
         .none => .{},
         .sender_hosted => vat.import_client(session, d.get_sender_hosted(), false),
@@ -2307,7 +2398,7 @@ fn answer_client(
 /// A client for a capability the peer hosts, sharing one import per id.
 fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Violation)!Client {
     const s = &vat.sessions[session];
-    if (s.state != .open) return error.Disconnected;
+    assert(s.state == .open);
     if (s.import_ids.get(id)) |i| {
         const imp = &s.imports[i];
         imp.remote_refs = std.math.add(u32, imp.remote_refs, 1) catch
@@ -2323,12 +2414,12 @@ fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Viol
         return vat.client_handle(c);
     }
     const i = s.import_free.pop() orelse {
-        vat.send_control(session, ReleaseControl{ .id = id, .count = 1 }, ReleaseControl.build);
+        vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
         return .{};
     };
     const c = vat.client_new(.{ .import = .{ .session = session, .import = i } }) orelse {
         s.import_free.appendAssumeCapacity(i);
-        vat.send_control(session, ReleaseControl{ .id = id, .count = 1 }, ReleaseControl.build);
+        vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
         return .{};
     };
     s.imports[i] = .{ .export_id = id, .client = c, .remote_refs = 1, .promise = promise };
@@ -2341,28 +2432,14 @@ fn import_drop(vat: *Vat, session: u16, i: u16) void {
     const s = &vat.sessions[session];
     const imp = s.imports[i];
     // A teardown drops answers before it breaks imports, which can free an
-    // import's client: the entry goes then too, and `send_control` sends
+    // import's client: the entry goes then too, and `queue_record` sends
     // nothing on the closed session.
     assert(imp.client != none and imp.remote_refs > 0);
-    vat.send_control(session, ReleaseControl{
-        .id = imp.export_id,
-        .count = imp.remote_refs,
-    }, ReleaseControl.build);
+    vat.queue_record(session, .{ .release = .{ .id = imp.export_id, .count = imp.remote_refs } });
     _ = s.import_ids.remove(imp.export_id);
     s.imports[i] = .{};
     s.import_free.appendAssumeCapacity(i);
 }
-
-const ReleaseControl = struct {
-    id: u32,
-    count: u32,
-
-    fn build(self: ReleaseControl, m: wire.Message.Builder) layout.Error!void {
-        const release = try m.init_release();
-        release.set_id(self.id);
-        release.set_reference_count(self.count);
-    }
-};
 
 /// Writes the slot's cap table into `payload`. Unless `keep`, the slot's
 /// references go: the exports now hold what the peer needs.
@@ -2376,11 +2453,14 @@ fn write_cap_table(
     const caps = vat.slots[index].caps.items();
     const list = try payload.init_cap_table(@intCast(caps.len));
     for (caps, 0..) |c, i| {
-        vat.write_descriptor(session, c, list.get(@intCast(i))) catch |err| {
-            // The message will not go out: take back the exports it added,
-            // unless resolving a pipeline aborted the session, whose
-            // teardown already released them.
-            if (vat.sessions[session].state != .open) return error.Disconnected;
+        // The message will not go out on an error: take back the exports
+        // it added.
+        const d = vat.descriptor(session, c) catch |err| {
+            vat.unexport_descriptors(session, list, @intCast(i));
+            return err;
+        };
+        d.write(list.get(@intCast(i))) catch |err| {
+            if (d.export_id()) |id| vat.export_unref(session, @intCast(id), 1);
             vat.unexport_descriptors(session, list, @intCast(i));
             return err;
         };
@@ -2477,48 +2557,42 @@ fn final_client(vat: *Vat, index: u32) u32 {
     return index;
 }
 
-fn write_descriptor(vat: *Vat, session: u16, c: Client, d: wire.CapDescriptor.Builder) Error!void {
-    if (c.is_null()) return d.set_none();
+/// How a message to `session` names `c`, exporting it if the peer does not
+/// host it.
+fn descriptor(vat: *Vat, session: u16, c: Client) Error!Descriptor {
+    if (c.is_null()) return .none;
     const at = vat.final_client(c.index);
     const e = &vat.clients[at];
-    if (e.embargo != null) return vat.write_export(session, at, true, d);
+    if (e.embargo != null) return vat.export_descriptor(session, at, true);
     switch (e.kind) {
         .import => |imp| {
-            const promise = vat.sessions[imp.session].imports[imp.import].promise;
-            if (imp.session != session) return vat.write_export(session, at, promise, d);
-            d.set_receiver_hosted(vat.sessions[session].imports[imp.import].export_id);
+            const entry = vat.sessions[imp.session].imports[imp.import];
+            if (imp.session != session) return vat.export_descriptor(session, at, entry.promise);
+            return .{ .receiver_hosted = entry.export_id };
         },
         .pipeline => |pl| {
-            const p = &vat.promises[pl.promise];
-            switch (p.route) {
+            switch (vat.promises[pl.promise].route) {
                 .question => |q| if (q.session == session) {
-                    const ra = try d.init_receiver_answer();
-                    return write_promised(ra, q.question, pl.ops);
+                    return .{ .receiver_answer = .{ .question = q.question, .ops = pl.ops } };
                 },
                 else => {},
             }
-            return vat.write_export(session, at, true, d);
+            return vat.export_descriptor(session, at, true);
         },
-        .local, .broken => return vat.write_export(session, at, false, d),
+        .local, .broken => return vat.export_descriptor(session, at, false),
         .free, .forward => unreachable,
     }
 }
 
-fn write_promised(b: wire.PromisedAnswer.Builder, question: u32, ops: Ops) Error!void {
+fn write_promised(b: wire.PromisedAnswer.Builder, question: u32, ops: Ops) layout.Error!void {
     b.set_question_id(question);
     const transform = try b.init_transform(ops.count);
     for (ops.slice(), 0..) |field, i| transform.get(@intCast(i)).set_get_pointer_field(field);
 }
 
-fn write_export(
-    vat: *Vat,
-    session: u16,
-    index: u32,
-    promise: bool,
-    d: wire.CapDescriptor.Builder,
-) Error!void {
+fn export_descriptor(vat: *Vat, session: u16, index: u32, promise: bool) Error!Descriptor {
     const id = try vat.export_cap(session, index, promise);
-    if (promise) d.set_sender_promise(id) else d.set_sender_hosted(id);
+    return if (promise) .{ .sender_promise = id } else .{ .sender_hosted = id };
 }
 
 /// Exports a client to the peer, once per client: later exports add a
@@ -2617,21 +2691,22 @@ fn reaches_session(vat: *Vat, index: u32, session: u16) bool {
 }
 
 /// Holds calls to `client` until the peer reflects a disembargo sent along
-/// `target`. Returns false when there is no room for one, after aborting.
+/// `target`. Returns false when there is no room for one: the session
+/// aborts.
 fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: WireTarget) bool {
     const s = &vat.sessions[session];
     if (s.state != .open) return false;
     const id = s.embargo_free.pop() orelse {
-        vat.abort_session(session, .init(.overloaded, "too many embargoes"));
+        vat.abort_later(session, .init(.overloaded, "too many embargoes"));
         return false;
     };
     _ = vat.client_dup_index(client);
     s.embargoes[id] = .{ .client = client, .promise = promise };
     vat.clients[client].embargo = .{ .session = session, .index = id };
-    vat.send_control_ordered(session, DisembargoControl{
+    vat.queue_record_ordered(session, .{ .disembargo = .{
         .target = target,
         .context = .{ .sender_loopback = id },
-    }, DisembargoControl.build);
+    } });
     return true;
 }
 
@@ -2648,24 +2723,6 @@ fn lift_embargo(vat: *Vat, session: u16, id: u16) void {
     vat.client_unref_index(emb.client);
 }
 
-const DisembargoControl = struct {
-    target: WireTarget,
-    context: union(enum) { sender_loopback: u32, receiver_loopback: u32 },
-
-    fn build(self: DisembargoControl, m: wire.Message.Builder) layout.Error!void {
-        const d = try m.init_disembargo();
-        write_target(try d.init_target(), self.target) catch |err| return switch (err) {
-            error.OutOfMemory, error.MessageTooLarge => |e| e,
-            else => unreachable,
-        };
-        const ctx = d.init_context();
-        switch (self.context) {
-            .sender_loopback => |id| ctx.set_sender_loopback(id),
-            .receiver_loopback => |id| ctx.set_receiver_loopback(id),
-        }
-    }
-};
-
 fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error || Violation)!void {
     const ctx = d.get_context();
     switch (ctx.which()) {
@@ -2674,10 +2731,10 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
             defer vat.client_unref(c);
             const target = vat.loopback_target(session, c.index) orelse
                 return vat.violate("disembargo target does not point back to the sender");
-            vat.send_control_ordered(session, DisembargoControl{
+            vat.queue_record_ordered(session, .{ .disembargo = .{
                 .target = target,
                 .context = .{ .receiver_loopback = ctx.get_sender_loopback() },
-            }, DisembargoControl.build);
+            } });
         },
         .receiver_loopback => {
             const s = &vat.sessions[session];
@@ -2740,8 +2797,7 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     }
     // As in `resolve_pipeline`.
     if (!resolution.is_null()) _ = vat.final_client(resolution.index);
-    // Reading or resolving the resolution may have aborted this session.
-    if (s.state != .open) return vat.client_unref(resolution);
+    assert(s.state == .open);
     const e = &vat.clients[index];
     if (failure) |f| {
         e.kind = .{ .broken = f };
@@ -2807,38 +2863,15 @@ fn send_resolve(vat: *Vat, session: u16, id: u16) void {
     x.resolved = true;
     vat.promise_exports_pending -= 1;
     const index = vat.final_client(x.client);
-    const e = &vat.clients[index];
-    const ctx: ResolveControl = .{ .vat = vat, .session = session, .id = id, .client = index };
-    switch (e.kind) {
-        .broken => |*f| vat.send_control(session, ResolveControl{
-            .vat = vat,
-            .session = session,
-            .id = id,
-            .client = none,
-            .failure = f,
-        }, ResolveControl.build),
-        else => vat.send_control(session, ctx, ResolveControl.build),
-    }
+    const to: @FieldType(@FieldType(Record, "resolve"), "to") = switch (vat.clients[index].kind) {
+        .broken => |f| .{ .failure = f },
+        else => if (vat.descriptor(session, vat.client_handle(index))) |d|
+            .{ .cap = d }
+        else |err|
+            .{ .failure = .from_error(err) },
+    };
+    vat.queue_record(session, .{ .resolve = .{ .id = id, .to = to } });
 }
-
-const ResolveControl = struct {
-    vat: *Vat,
-    session: u16,
-    id: u16,
-    client: u32,
-    failure: ?*const Failure = null,
-
-    fn build(self: ResolveControl, m: wire.Message.Builder) layout.Error!void {
-        const r = try m.init_resolve();
-        r.set_promise_id(self.id);
-        if (self.failure) |f| return write_exception(try r.init_exception(), f);
-        const c = self.vat.client_handle(self.client);
-        self.vat.write_descriptor(self.session, c, try r.init_cap()) catch |err| {
-            const f: Failure = .from_error(err);
-            return write_exception(try r.init_exception(), &f);
-        };
-    }
-};
 
 // ---------------------------------------------------------------------------
 // Sessions
@@ -2858,14 +2891,8 @@ fn open_session(vat: *Vat, session: u16) void {
 fn abort_session(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
-    if (vat.take_control(session, true)) |index| {
-        vat.slot_build(index);
-        const root = vat.slots[index].builder.init_root(wire.Message) catch unreachable;
-        const e = root.init_abort() catch unreachable;
-        write_exception(e, &failure) catch unreachable;
-        vat.send_slot(session, index);
-        vat.slot_unref(index);
-    }
+    // Admitted always: `queue_count` keeps room for it.
+    _ = vat.outbox_put(s, .{ .record = .{ .abort = failure } });
     vat.teardown(session, .init(.disconnected, failure.reason()));
 }
 
@@ -2886,17 +2913,10 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
         vat.promises[p].route = .none;
         if (state == .waiting) vat.complete(p, none, failure);
     }
-    var waiting = s.calls_waiting;
-    s.calls_waiting = .{};
-    while (waiting.head != none) {
-        const index = waiting.head;
-        waiting.head = vat.slots[index].next;
-        vat.slots[index].next = none;
-        if (vat.slots[index].ordered) {
-            vat.slots[index].ordered = false;
-            vat.slot_unref(index);
-        } else {
-            vat.fail_call(index, failure);
+    while (s.waiting.count > 0) {
+        switch (s.waiting.pop()) {
+            .slot => |index| vat.fail_call(index, failure),
+            .record => {},
         }
     }
     var answers = s.answers.iterator();
