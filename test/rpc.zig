@@ -6028,3 +6028,37 @@ test "a bootstrap client released before the actor applies its bootstrap" {
     var out: [8]u32 = undefined;
     _ = try s.outbox.getUncancelable(io, &out, 0);
 }
+
+/// A call returns a capability of the caller's own, and more clients than
+/// `calls_max` were pipelined on that result path and called meanwhile, as
+/// tasks that each take their own client do. One embargo orders them all.
+fn test_embargoes_on_one_path(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+    var order: TestCallOrderImpl = .{};
+    const local = try pair.client.vat.local_client(io, rpc.Server.of(t.TestCallOrder, &order));
+    defer local.release(io);
+    var request = try client.echo(io);
+    try (try request.params()).set_cap(.{ .raw = local });
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    const n = Pair.options.calls_max + 1;
+    var pipelines: [n]t.TestCallOrder.Client = undefined;
+    var sequences: [n]CallSequence = undefined;
+    for (&pipelines, &sequences) |*p, *s| {
+        p.* = try promise.pipeline().get_cap(io);
+        s.* = try call_sequence(io, p.*, 0);
+    }
+    defer for (pipelines) |p| p.raw.release(io);
+    for (&sequences) |*s| _ = try sequence_of(io, s);
+}
+
+test "more pipelined clients on one path than calls_max share one embargo" {
+    for (drivers) |driver| try test_embargoes_on_one_path(driver);
+}

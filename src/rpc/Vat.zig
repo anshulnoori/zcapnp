@@ -4351,10 +4351,20 @@ fn resolve_pipeline(vat: *Vat, index: u32) void {
     if (e.received_call) switch (p.route) {
         .question => |q| if (vat.reaches_session(c.index, q.session)) {
             vat.pass_received_call(index);
+        } else if (q.embargo != none and q.embargo_ops.eql(pl.ops)) {
+            // One `Disembargo` along a path follows every call made on it:
+            // later nodes on the path wait behind the first one's embargo,
+            // as in `embargo_forwarded`, instead of each taking one.
+            vat.client_unref_index(e.kind.forward);
+            assert(vat.link(index, vat.client_dup_index(q.embargo).index));
         } else {
             const target: WireTarget = .{ .promised = .{ .question = pl.promise, .ops = pl.ops } };
             // The embargo keeps the promise, and so its question, open.
-            _ = vat.start_embargo(q.session, index, pl.promise, target);
+            if (vat.start_embargo(q.session, index, pl.promise, target) and q.embargo == none) {
+                const question = &p.route.question;
+                question.embargo = index;
+                question.embargo_ops = pl.ops;
+            }
         },
         .none, .local => {},
     };
