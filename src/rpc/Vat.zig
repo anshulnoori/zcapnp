@@ -2326,40 +2326,23 @@ fn redeliver_uncanceled(vat: *Vat, list: *List) void {
 /// `redelivering_max` levels the calls wait in `ready` instead, and the
 /// outermost redelivery delivers them, in order, once its own are out.
 fn redeliver_list(vat: *Vat, list: *List, uncanceled: bool) void {
-    if (vat.redelivering == redelivering_max) {
-        var at = list.head;
-        list.* = .{};
-        var count: u32 = 0;
-        while (at != none) : (count += 1) {
-            assert(count < vat.slots.len + vat.probes.len);
-            const at_next = vat.next_of(at);
-            const next = at_next.*;
-            at_next.* = none;
-            vat.queue_of(at).* = null;
-            // Failing it nests one level at most: what it ends waits too.
-            if (uncanceled and vat.canceled(at)) {
-                vat.fail_call(at, .init(.failed, "canceled"));
-            } else {
-                vat.list_push(&vat.ready, at);
-            }
-            at = next;
-        }
-        return;
-    }
+    // Failing a canceled call nests one level at most: what it ends waits.
+    if (vat.redelivering == redelivering_max) return vat.deliver_all(list, uncanceled, true);
     vat.redelivering += 1;
-    vat.deliver_all(list, uncanceled);
+    vat.deliver_all(list, uncanceled, false);
     vat.redelivering -= 1;
     if (vat.redelivering > 0) return;
     for (0..vat.slots.len + vat.probes.len + 1) |_| {
         if (vat.ready.is_empty()) return;
         vat.redelivering = 1;
-        vat.deliver_all(&vat.ready, false);
+        vat.deliver_all(&vat.ready, false, false);
         vat.redelivering = 0;
     }
     unreachable;
 }
 
-fn deliver_all(vat: *Vat, list: *List, uncanceled: bool) void {
+/// Delivers every call in `list`, or with `later`, moves them to `ready`.
+fn deliver_all(vat: *Vat, list: *List, uncanceled: bool, later: bool) void {
     var at = list.head;
     list.* = .{};
     var count: u32 = 0;
@@ -2371,6 +2354,8 @@ fn deliver_all(vat: *Vat, list: *List, uncanceled: bool) void {
         vat.queue_of(at).* = null;
         if (uncanceled and vat.canceled(at)) {
             vat.fail_call(at, .init(.failed, "canceled"));
+        } else if (later) {
+            vat.list_push(&vat.ready, at);
         } else {
             vat.deliver(at);
         }
