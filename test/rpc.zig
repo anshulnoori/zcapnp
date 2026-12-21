@@ -7601,3 +7601,72 @@ fn test_multi_segment_frame(driver: Driver) !void {
 test "a vat reads a frame of many segments" {
     for (drivers) |driver| try test_multi_segment_frame(driver);
 }
+
+/// Defers its return, then fails anyway: the vat must forget the deferral.
+const DeferThenFail = struct {
+    calls: u32 = 0,
+
+    pub const partial = true;
+
+    pub fn foo(self: *DeferThenFail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.calls += 1;
+        _ = call.defer_return();
+        return error.Failed;
+    }
+};
+
+// A method that deferred and then failed leaves nothing for shutdown
+// to fail a second time.
+fn test_defer_then_fail(driver: Driver) !void {
+    const io = testing.io;
+    var impl: DeferThenFail = .{};
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer pair.deinit(io);
+    const client = try pair.bootstrap(io, TestInterface);
+    defer client.raw.release(io);
+    var request = try client.foo(io);
+    const params = try request.params();
+    params.set_i(123);
+    params.set_j(true);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    try testing.expectError(error.Failed, promise.wait(io));
+    try testing.expectEqual(0, (try pair.server.vat.sync(io)).deferred);
+    // The server vat shuts down while the client still holds the promise.
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&pair.server.vat, io),
+        .uring => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
+    }
+    try testing.expectEqual(1, impl.calls);
+}
+
+test "a method that defers and then fails survives shutdown" {
+    for (drivers) |driver| try test_defer_then_fail(driver);
+}
+
+// A capability written over a struct zeroes the struct, as C++
+// setCapabilityPointer does, so the old bytes never reach the peer.
+test "set_capability zeroes what it replaces" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var pair: Pair = undefined;
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    try pair.init(io, .io, null);
+    defer pair.deinit(io);
+    const local = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    defer local.release(io);
+    var clients: [1]rpc.Client = undefined;
+    var table: capnp.CapTable = .{ .clients = &clients };
+    var mb = capnp.MessageBuilder.init(testing.allocator);
+    defer mb.deinit();
+    mb.cap_table = &table;
+    const root = try mb.root_pointer();
+    const sb = try root.init_struct(0, 1);
+    const p = sb.get_pointer(0);
+    const inner = try p.init_struct(1, 0);
+    @memset(inner.data(), 0xaa);
+    try p.set_capability(local);
+    defer for (table.items()) |c| c.release(io);
+    for (mb.segment(0)) |b| try testing.expect(b != 0xaa);
+}
