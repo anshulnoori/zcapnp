@@ -5731,3 +5731,23 @@ fn test_forwarded_cap_table_overflow(driver: Driver) !void {
 test "a forwarded message with more cap pointers than its cap table frees everything" {
     for (drivers) |driver| try test_forwarded_cap_table_overflow(driver);
 }
+
+/// A `Call` (question 6, on `promisedAnswer(2)`) whose params struct
+/// pointer claims 16 data words that run past the end of its segment.
+const call_with_bad_params = "00000000150000000000000001000100020000000000000000000000030003000600000006000000cf334178f90bc7dd0000000000000000080000000100010014000000100002000000000000000000000000000100000000000000010001000200000000000000000000000000000004000000000001000500000017000000030000000000000004000000010001000400000000000000000000000100010006000000000000000000000000000000";
+
+fn test_call_with_bad_params(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    var frame: [call_with_bad_params.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&frame, call_with_bad_params);
+    try r.raw.send(io, &frame);
+    try expect_abort(&r.raw);
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "a call with a malformed params pointer frees its answer" {
+    for (drivers) |driver| try test_call_with_bad_params(driver);
+}

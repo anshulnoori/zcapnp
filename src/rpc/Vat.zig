@@ -3719,6 +3719,8 @@ fn handle_call(
     {
         return vat.violate("call targets its own answer");
     }
+    // Read before the answer starts, so that a bad pointer leaks nothing.
+    const params = try call.get_params();
     if (vat.answers_full(session)) return vat.park(session, index);
     const p = (try vat.answer_start(session, id, elsewhere)) orelse
         return vat.reject_overloaded(session, id);
@@ -3727,7 +3729,7 @@ fn handle_call(
     vat.promise_ref(p);
     slot.promise = vat.promise_handle(p);
     slot.refs += 1;
-    vat.read_cap_table(session, try call.get_params(), index) catch |err| {
+    vat.read_cap_table(session, params, index) catch |err| {
         return vat.reject_call(session, index, err);
     };
     slot.target = vat.read_target(session, target) catch |err| {
