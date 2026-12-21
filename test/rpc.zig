@@ -5974,3 +5974,34 @@ test "a canceled sync returns only after the actor applied its barrier" {
     try testing.expectError(error.Canceled, task.cancel(io));
     try testing.expect(!vat.inbox_pending());
 }
+
+fn attach_task(node: *Node, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Error!u16 {
+    return node.attach(io, group, stream);
+}
+
+/// `attach` waits to post `.open` while no actor empties a full inbox, and
+/// is canceled: the session is free again.
+fn test_canceled_attach(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = .{ .vat = undefined, .driver = driver };
+    try node.vat.init(testing.allocator, io, Pair.options);
+    defer node.vat.deinit();
+    if (builtin.os.tag == .linux and driver == .uring) try node.uring.init(&node.vat, testing.allocator);
+    defer if (builtin.os.tag == .linux and driver == .uring) node.uring.deinit();
+    while ((try node.vat.inbox.putUncancelable(io, &.{.dropped}, 0)) == 1) {}
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    var task = try io.concurrent(attach_task, .{ &node, io, &group, b });
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expectError(error.Canceled, task.cancel(io));
+    b.close(io);
+    var free: [Pair.options.sessions_max]u16 = undefined;
+    const n = try node.vat.session_free.getUncancelable(io, &free, 0);
+    try testing.expectEqual(Pair.options.sessions_max, n);
+}
+
+test "a canceled attach frees its session" {
+    for (drivers) |driver| try test_canceled_attach(driver);
+}

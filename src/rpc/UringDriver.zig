@@ -66,7 +66,7 @@ registered: bool = false,
 stopping: bool = false,
 
 const Connection = struct {
-    state: enum { free, attaching, open, closing } = .free,
+    state: enum { free, open, closing } = .free,
     fd: linux.fd_t = -1,
     /// The slot being read into, and how many bytes of it hold data.
     read_slot: u32 = none,
@@ -152,12 +152,13 @@ pub fn attach(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16
     rpc.no_delay(stream);
     const session = try vat.session_take(io);
     const c = &driver.connections[session];
-    // The session was free, so the loop does not look at this entry until
-    // it applies `.open`, which the inbox orders after these writes.
+    // The session was free, so the loop reads only the entry's state until
+    // it applies `.open`, which the inbox orders after this write. Until
+    // then the entry stays free, so a failed post leaves it as it was.
     assert(c.state == .free);
-    c.* = .{ .state = .attaching, .fd = stream.socket.handle };
+    c.fd = stream.socket.handle;
     vat.post(io, .{ .open = session }) catch |err| {
-        c.* = .{};
+        vat.session_free.putOneUncancelable(io, session) catch unreachable;
         return err;
     };
     return session;
@@ -255,7 +256,7 @@ fn apply_commands(driver: *UringDriver) void {
         for (batch[0..n]) |command| {
             if (command == .open) {
                 const c = &driver.connections[command.open];
-                assert(c.state == .attaching);
+                assert(c.state == .free);
                 c.state = .open;
             }
             vat.apply(command);
@@ -285,7 +286,7 @@ fn disconnect(driver: *UringDriver, c: *Connection, session: u16) void {
 /// Queues what one connection needs next.
 fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
     switch (c.state) {
-        .free, .attaching => return,
+        .free => return,
         .open, .closing => {},
     }
     if (c.tail_slot != none) {

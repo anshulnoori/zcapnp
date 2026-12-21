@@ -51,7 +51,10 @@ pub fn shutdown(vat: *Vat, io: Io) void {
 pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Error!u16 {
     rpc.no_delay(stream);
     const session = try vat.session_take(io);
-    try vat.post(io, .{ .open = session });
+    vat.post(io, .{ .open = session }) catch |err| {
+        vat.session_free.putOneUncancelable(io, session) catch unreachable;
+        return err;
+    };
     group.concurrent(io, connection, .{ vat, io, session, stream }) catch {
         vat.post_uncancelable(io, .{ .disconnected = session });
         vat.post_uncancelable(io, .{ .closed = session });
