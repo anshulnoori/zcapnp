@@ -392,10 +392,13 @@ const PromiseEntry = struct {
     result: u32 = none,
     failed: bool = false,
     failure: Failure = .{},
+    /// Where the call went: to a local server, or to a peer as a question,
+    /// whose id is this entry's index. A question keeps the entry until its
+    /// `Return` arrives, even after every reference is gone.
     route: union(enum) {
         none,
         local,
-        question: struct { session: u16, question: u16 },
+        question: Question,
     } = .none,
     /// A peer waiting for this result: an answer.
     answer: ?struct {
@@ -417,10 +420,16 @@ const PromiseEntry = struct {
 };
 
 const Question = struct {
-    state: enum { free, waiting, returned } = .free,
-    promise: u32 = none,
+    session: u16,
+    returned: bool = false,
     finish_sent: bool = false,
     no_finish_needed: bool = false,
+
+    /// Whether the peer is done with the id: it sent the `Return`, and
+    /// needs no `Finish` or has it.
+    fn settled(q: Question) bool {
+        return q.returned and (q.finish_sent or q.no_finish_needed);
+    }
 };
 
 const Import = struct {
@@ -447,8 +456,8 @@ const Embargo = struct {
 
 const Session = struct {
     state: enum { free, open, closed } = .free,
-    questions: []Question,
-    question_free: std.ArrayList(u16),
+    /// Questions the peer has not settled: see `Question.settled`.
+    questions: u16 = 0,
     /// Calls waiting for a free question, in order, and the disembargoes
     /// that must not overtake them.
     waiting: Ring,
@@ -677,8 +686,6 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
 fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
     const o = vat.options;
     s.* = .{
-        .questions = try a.alloc(Question, o.questions_max),
-        .question_free = try .initCapacity(a, o.questions_max),
         .waiting = .{ .items = try a.alloc(Entry, vat.queue_count() - 1) },
         .imports = try a.alloc(Import, o.imports_max),
         .import_free = try .initCapacity(a, o.imports_max),
@@ -698,11 +705,9 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
 /// Empties a session's tables.
 fn reset_session(vat: *Vat, s: *Session) void {
     const o = vat.options;
-    @memset(s.questions, .{});
     @memset(s.imports, .{});
     @memset(s.exports, .{});
     @memset(s.embargoes, .{});
-    fill_stack(u16, &s.question_free, o.questions_max);
     fill_stack(u16, &s.import_free, o.imports_max);
     fill_stack(u16, &s.export_free, o.exports_max);
     fill_stack(u16, &s.embargo_free, o.embargoes_max);
@@ -710,6 +715,7 @@ fn reset_session(vat: *Vat, s: *Session) void {
     s.import_ids.clearRetainingCapacity();
     s.export_ids.clearRetainingCapacity();
     s.waiting = .{ .items = s.waiting.items };
+    s.questions = 0;
     s.outbox = .init(s.outbox_buffer);
     s.abort = null;
     s.state = .free;
@@ -1340,7 +1346,7 @@ fn promise_unref(vat: *Vat, index: u32) void {
 }
 
 /// Nobody wants the result any more: cancels the call it waits for, if it
-/// is remote, and frees the entry.
+/// is remote, and frees the entry, or leaves that to its `Return`.
 fn promise_free_entry(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
     assert(p.refs.load(.acquire) == 0);
@@ -1348,10 +1354,19 @@ fn promise_free_entry(vat: *Vat, index: u32) void {
     assert(p.queued.is_empty());
     // A local call still running holds a reference through its context.
     assert(p.state == .done or p.route != .local);
-    switch (p.route) {
-        .question => |q| vat.question_release(q.session, q.question),
-        .none, .local => {},
+    if (p.route == .question) {
+        vat.send_finish(index);
+        if (!p.route.question.returned) return;
     }
+    vat.promise_free_now(index);
+}
+
+/// The one place an entry is freed: no references, and no question the
+/// peer still answers.
+fn promise_free_now(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    assert(p.refs.load(.acquire) == 0);
+    assert(p.route != .question or p.route.question.returned);
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     p.state = .free;
@@ -1633,7 +1648,7 @@ fn deliver(vat: *Vat, index: u32) void {
                     .question => |q| {
                         e.received_call = true;
                         const target: WireTarget = .{ .promised = .{
-                            .question = q.question,
+                            .question = pl.promise,
                             .ops = pl.ops,
                         } };
                         return vat.send_call(q.session, index, target);
@@ -1697,7 +1712,7 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
     const slot = &vat.slots[index];
     slot.wire_target = target;
     slot.session = session;
-    if (s.waiting.count > 0 or s.question_free.items.len == 0) {
+    if (s.waiting.count > 0 or s.questions == vat.options.questions_max) {
         return s.waiting.push(.{ .slot = index });
     }
     vat.send_call_now(session, index);
@@ -1709,7 +1724,7 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     while (s.state == .open) {
         const next = s.waiting.peek() orelse return;
-        if (next.* == .slot and s.question_free.items.len == 0) return;
+        if (next.* == .slot and s.questions == vat.options.questions_max) return;
         switch (s.waiting.pop()) {
             .slot => |index| vat.send_call_now(session, index),
             // Admitted when it was queued, so it has room now too.
@@ -1719,20 +1734,16 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
 }
 
 fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
-    const s = &vat.sessions[session];
     const index = if (vat.slots[call_index].state == .frame)
         vat.reencode_call(call_index) orelse return
     else
         call_index;
     const slot = &vat.slots[index];
     const p_index = slot.promise.index;
-    const q = s.question_free.pop().?;
-    vat.write_call(session, index, q) catch |err| {
-        s.question_free.appendAssumeCapacity(q);
+    vat.write_call(session, index, p_index) catch |err| {
         return vat.fail_call(index, .from_error(err));
     };
-    s.questions[q] = .{ .state = .waiting, .promise = p_index };
-    vat.promises[p_index].route = .{ .question = .{ .session = session, .question = q } };
+    vat.question_start(session, p_index);
     vat.send_slot(session, index);
     vat.client_unref(slot.target);
     slot.target = .{};
@@ -1742,7 +1753,7 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
 }
 
 /// Fills in a built call's question, target, and cap table.
-fn write_call(vat: *Vat, session: u16, index: u32, question: u16) Error!void {
+fn write_call(vat: *Vat, session: u16, index: u32, question: u32) Error!void {
     const slot = &vat.slots[index];
     const call = try (try slot.builder.get_root(wire.Message)).get_call();
     call.set_question_id(question);
@@ -1930,41 +1941,69 @@ fn failure_of(e: wire.Exception.Reader) Failure {
     return .init(e.get_type(), reason);
 }
 
-/// The promise of question `q` is gone: tells the peer, unless it said not
-/// to, and frees the question once both sides are done with it.
-fn question_release(vat: *Vat, session: u16, q: u16) void {
+/// Sends promise `index` to the peer on `session` as a question.
+fn question_start(vat: *Vat, session: u16, index: u32) void {
     const s = &vat.sessions[session];
-    const question = &s.questions[q];
-    if (s.state != .open) return;
-    assert(question.state != .free);
-    question.promise = none;
-    if (!question.finish_sent and !question.no_finish_needed) {
-        question.finish_sent = true;
-        // Before the return, its caps are unwanted: the peer releases them.
-        // After it, this vat imported them and releases each one itself.
-        vat.queue_record(session, .{ .finish = .{
-            .question = q,
-            .release = question.state == .waiting,
-        } });
-    }
-    if (question.state == .returned) vat.question_free(session, q);
+    assert(s.questions < vat.options.questions_max);
+    s.questions += 1;
+    vat.promises[index].route = .{ .question = .{ .session = session } };
 }
 
-fn question_free(vat: *Vat, session: u16, q: u16) void {
-    const s = &vat.sessions[session];
-    // The teardown of a closed session already freed every question.
-    if (s.state != .open) return;
-    assert(s.questions[q].state == .returned);
-    assert(s.questions[q].promise == none);
-    s.questions[q] = .{};
-    s.question_free.appendAssumeCapacity(q);
-    vat.send_calls_waiting(session);
+/// Tells the peer this vat is done with question `index`, unless it said
+/// not to: before the `Return`, its caps are unwanted and the peer releases
+/// them; after it, this vat imported them and releases each one itself.
+fn send_finish(vat: *Vat, index: u32) void {
+    const q = &vat.promises[index].route.question;
+    if (q.finish_sent or q.no_finish_needed) return;
+    q.finish_sent = true;
+    vat.queue_record(q.session, .{ .finish = .{ .question = index, .release = !q.returned } });
+    if (q.returned) vat.question_settled(index);
+}
+
+/// The peer is done with question `index`: the next call can take its turn.
+fn question_settled(vat: *Vat, index: u32) void {
+    const q = vat.promises[index].route.question;
+    assert(q.settled());
+    const s = &vat.sessions[q.session];
+    assert(s.questions > 0);
+    s.questions -= 1;
+    vat.send_calls_waiting(q.session);
+}
+
+/// A valid `Return` (or an echoed call) arrived for question `index`. Frees
+/// the entry when its references are gone, since `Finish` went out then.
+fn question_returned(vat: *Vat, index: u32, no_finish_needed: bool) void {
+    const p = &vat.promises[index];
+    const q = &p.route.question;
+    assert(!q.returned);
+    q.returned = true;
+    q.no_finish_needed = no_finish_needed;
+    if (q.settled()) vat.question_settled(index);
+    if (p.refs.load(.acquire) == 0) vat.promise_free_now(index);
+}
+
+/// The question `id` that a peer's `Return` names, if this vat asked it
+/// there and has no `Return` for it yet.
+fn question_waiting(vat: *Vat, session: u16, id: u32) ?u32 {
+    if (id >= vat.promises.len) return null;
+    const p = &vat.promises[id];
+    if (p.state == .free or p.route != .question) return null;
+    const q = p.route.question;
+    if (q.session != session or q.returned) return null;
+    return id;
+}
+
+/// Whether the caller still waits for question `index`'s result. A peer's
+/// `Return` for one nobody waits for changes nothing but the question.
+fn question_wanted(vat: *Vat, index: u32) bool {
+    const p = &vat.promises[index];
+    return p.refs.load(.acquire) > 0 and p.state == .pending;
 }
 
 fn start_bootstrap(vat: *Vat, session: u16, p_index: u32) void {
     const s = &vat.sessions[session];
     const p = &vat.promises[p_index];
-    if (s.state != .open or s.question_free.items.len == 0) {
+    if (s.state != .open or s.questions == vat.options.questions_max) {
         p.route = .local;
         const f: Failure = if (s.state != .open)
             .init(.disconnected, "connection closed")
@@ -1972,10 +2011,8 @@ fn start_bootstrap(vat: *Vat, session: u16, p_index: u32) void {
             .init(.overloaded, "no free question for bootstrap");
         return vat.complete(p_index, none, f);
     }
-    const q = s.question_free.pop().?;
-    s.questions[q] = .{ .state = .waiting, .promise = p_index };
-    p.route = .{ .question = .{ .session = session, .question = q } };
-    vat.queue_record(session, .{ .bootstrap = q });
+    vat.question_start(session, p_index);
+    vat.queue_record(session, .{ .bootstrap = p_index });
     vat.promise_routed(p_index);
 }
 
@@ -2124,32 +2161,29 @@ fn handle_return(
     ret: wire.Return.Reader,
 ) (Error || Violation)!void {
     const s = &vat.sessions[session];
-    const id = ret.get_answer_id();
-    if (id >= s.questions.len or s.questions[id].state != .waiting) {
+    const q = vat.question_waiting(session, ret.get_answer_id()) orelse
         return vat.violate("return for a question not in flight");
-    }
-    const q: u16 = @intCast(id);
-    const question = &s.questions[q];
-    const p = question.promise;
+    const wanted = vat.question_wanted(q);
+    const no_finish_needed = ret.get_no_finish_needed();
     // The question stays waiting until the return proves valid, so that an
     // abort on a bad one fails its promise.
     switch (ret.which()) {
         .results => {
             const results = try ret.get_results();
-            if (p != none) try vat.read_cap_table(session, results, index);
-            vat.question_returned(session, q, ret);
-            if (p == none) return;
+            if (wanted) try vat.read_cap_table(session, results, index);
+            vat.question_returned(q, no_finish_needed);
+            if (!wanted) return;
             vat.slots[index].refs += 1;
-            vat.complete(p, index, null);
+            vat.complete(q, index, null);
         },
         .exception => {
             const failure = failure_of(try ret.get_exception());
-            vat.question_returned(session, q, ret);
-            if (p != none) vat.complete(p, none, failure);
+            vat.question_returned(q, no_finish_needed);
+            if (wanted) vat.complete(q, none, failure);
         },
         .canceled => {
-            vat.question_returned(session, q, ret);
-            if (p != none) vat.complete(p, none, .init(.failed, "canceled"));
+            vat.question_returned(q, no_finish_needed);
+            if (wanted) vat.complete(q, none, .init(.failed, "canceled"));
         },
         .take_from_other_question => {
             // As in `rpc.c++`: the other call must have sent its results
@@ -2160,21 +2194,11 @@ fn handle_return(
             if (!o.answer.?.sent_elsewhere or o.state != .done) {
                 return vat.violate("takeFromOtherQuestion names a call not redirected here");
             }
-            vat.question_returned(session, q, ret);
-            if (p != none) vat.take_result(p, other);
+            vat.question_returned(q, no_finish_needed);
+            if (wanted) vat.take_result(q, other);
         },
         else => return vat.violate("unsupported return"),
     }
-}
-
-/// A valid `Return` arrived for question `q`. Frees it when its promise is
-/// already gone, since `Finish` went out then.
-fn question_returned(vat: *Vat, session: u16, q: u16, ret: wire.Return.Reader) void {
-    const question = &vat.sessions[session].questions[q];
-    assert(question.state == .waiting);
-    question.state = .returned;
-    question.no_finish_needed = ret.get_no_finish_needed();
-    if (question.promise == none) vat.question_free(session, q);
 }
 
 fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!void {
@@ -2190,11 +2214,10 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
         @atomicStore(bool, &p.canceled, true, .monotonic);
         p.answer.?.finished = true;
         // A call forwarded to a peer that nobody else waits on is canceled
-        // there now, as in `rpc.c++`. Its `Return` then finds no promise.
+        // there now, as in `rpc.c++`. Its `Return` then changes nothing
+        // but the question.
         if (p.route == .question and p.refs.load(.acquire) == 1) {
-            const q = p.route.question;
-            p.route = .none;
-            vat.question_release(q.session, q.question);
+            vat.send_finish(index);
             vat.complete(index, none, .init(.failed, "canceled"));
         }
         return;
@@ -2286,15 +2309,10 @@ fn write_bootstrap(vat: *Vat, index: u32, server: Server) Error!void {
 fn handle_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) (Error || Violation)!void {
     // A call the peer does not understand fails; other echoes need nothing.
     if (m.which() != .call) return;
-    const s = &vat.sessions[session];
-    const id = (try m.get_call()).get_question_id();
-    if (id >= s.questions.len or s.questions[id].state != .waiting) return;
-    const q: u16 = @intCast(id);
-    s.questions[q].state = .returned;
-    s.questions[q].no_finish_needed = true;
-    const p = s.questions[q].promise;
-    if (p == none) return vat.question_free(session, q);
-    vat.complete(p, none, .init(.unimplemented, "the peer does not implement calls"));
+    const q = vat.question_waiting(session, (try m.get_call()).get_question_id()) orelse return;
+    const wanted = vat.question_wanted(q);
+    vat.question_returned(q, true);
+    if (wanted) vat.complete(q, none, .init(.unimplemented, "the peer does not implement calls"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2573,7 +2591,7 @@ fn descriptor(vat: *Vat, session: u16, c: Client) Error!Descriptor {
         .pipeline => |pl| {
             switch (vat.promises[pl.promise].route) {
                 .question => |q| if (q.session == session) {
-                    return .{ .receiver_answer = .{ .question = q.question, .ops = pl.ops } };
+                    return .{ .receiver_answer = .{ .question = pl.promise, .ops = pl.ops } };
                 },
                 else => {},
             }
@@ -2667,7 +2685,7 @@ fn resolve_pipeline(vat: *Vat, index: u32) void {
     const route = p.route;
     if (e.received_call) switch (route) {
         .question => |q| if (!vat.reaches_session(c.index, q.session)) {
-            const target: WireTarget = .{ .promised = .{ .question = q.question, .ops = pl.ops } };
+            const target: WireTarget = .{ .promised = .{ .question = pl.promise, .ops = pl.ops } };
             // The embargo keeps the promise, and so its question, open.
             if (vat.start_embargo(q.session, index, pl.promise, target)) return;
         },
@@ -2758,7 +2776,7 @@ fn loopback_target(vat: *Vat, session: u16, index: u32) ?WireTarget {
         },
         .pipeline => |pl| switch (vat.promises[pl.promise].route) {
             .question => |q| if (q.session == session) {
-                return .{ .promised = .{ .question = q.question, .ops = pl.ops } };
+                return .{ .promised = .{ .question = pl.promise, .ops = pl.ops } };
             },
             else => {},
         },
@@ -2903,15 +2921,19 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     if (s.state != .open) return;
     s.state = .closed;
     s.outbox.close(vat.io);
-    for (s.questions) |*q| {
-        const state = q.state;
-        const p = q.promise;
-        q.* = .{};
-        if (p == none) continue;
-        // A returned question's promise outlives the session: unroute it,
-        // so dropping it later finds no question on a reused session.
-        vat.promises[p].route = .none;
-        if (state == .waiting) vat.complete(p, none, failure);
+    for (vat.promises, 0..) |*p, i| {
+        if (p.state == .free or p.route != .question) continue;
+        const q = p.route.question;
+        if (q.session != session) continue;
+        // A question's promise outlives the session: unroute it, so
+        // dropping it later finds no question on a reused session.
+        p.route = .none;
+        if (q.returned) continue;
+        if (p.refs.load(.acquire) == 0) {
+            vat.promise_free_now(@intCast(i));
+        } else if (p.state == .pending) {
+            vat.complete(@intCast(i), none, failure);
+        }
     }
     while (s.waiting.count > 0) {
         switch (s.waiting.pop()) {
