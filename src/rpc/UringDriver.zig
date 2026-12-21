@@ -317,9 +317,7 @@ fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16
 }
 
 fn take_slot(vat: *Vat) ?u32 {
-    var buffer: [1]u32 = undefined;
-    const n = vat.slots_free.getUncancelable(vat.io, &buffer, 0) catch return null;
-    return if (n == 1) buffer[0] else null;
+    return vat.slots_free.try_take(vat.io);
 }
 
 /// Gathers the frames waiting in the outbox into one write. After a write
@@ -519,7 +517,7 @@ fn refuse(driver: *UringDriver, c: *Connection, session: u16) void {
 
 fn release_read_slot(driver: *UringDriver, c: *Connection) void {
     if (c.read_slot == none) return;
-    driver.vat.slots_free.putOneUncancelable(driver.vat.io, c.read_slot) catch unreachable;
+    driver.vat.slots_free.put(driver.vat.io, c.read_slot);
     c.read_slot = none;
     c.read_bytes = 0;
 }

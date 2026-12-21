@@ -255,6 +255,43 @@ pub const RecordBuffer = struct {
     frame: [record_bytes_max]u8 align(word_bytes) = undefined,
 };
 
+/// Free slot indexes, handed out most recently freed first: the few slots
+/// in use stay in cache however large the pool, where a FIFO would cycle
+/// every message through all of them. Any task.
+pub const SlotStack = struct {
+    mutex: Io.Mutex = .init,
+    freed: Io.Condition = .init,
+    items: []u32,
+    count: u32 = 0,
+
+    /// Waits for a free slot.
+    pub fn take(stack: *SlotStack, io: Io) Io.Cancelable!u32 {
+        try stack.mutex.lock(io);
+        defer stack.mutex.unlock(io);
+        while (stack.count == 0) try stack.freed.wait(io, &stack.mutex);
+        stack.count -= 1;
+        return stack.items[stack.count];
+    }
+
+    /// A free slot if one is free now.
+    pub fn try_take(stack: *SlotStack, io: Io) ?u32 {
+        stack.mutex.lockUncancelable(io);
+        defer stack.mutex.unlock(io);
+        if (stack.count == 0) return null;
+        stack.count -= 1;
+        return stack.items[stack.count];
+    }
+
+    pub fn put(stack: *SlotStack, io: Io, index: u32) void {
+        stack.mutex.lockUncancelable(io);
+        defer stack.mutex.unlock(io);
+        assert(stack.count < stack.items.len);
+        stack.items[stack.count] = index;
+        stack.count += 1;
+        stack.freed.signal(io);
+    }
+};
+
 /// An actor-only FIFO of entries in a fixed buffer.
 const Ring = struct {
     items: []Entry,
@@ -603,7 +640,7 @@ io: Io,
 options: Options,
 /// Slots, each for one whole message.
 slots: []Slot,
-slots_free: Io.Queue(u32),
+slots_free: SlotStack,
 /// Probes, named in lists by `slots.len` plus their index.
 probes: []Probe,
 probe_free: Io.Queue(u32),
@@ -800,7 +837,13 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
             .segments = vat.segments_buffer[i * segments_per_frame_max ..][0..segments_per_frame_max],
         };
     }
-    vat.slots_free = try free_list(u32, a, vat.io, 0, count);
+    vat.slots_free = .{ .items = try a.alloc(u32, count) };
+    // Taken from the top, so slot 0 first.
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        vat.slots_free.put(vat.io, i);
+    }
 }
 
 fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
@@ -955,17 +998,12 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
 // Slots
 
 fn take_big(vat: *Vat, io: Io) Error!u32 {
-    return vat.slots_free.getOne(io) catch |err| switch (err) {
-        error.Closed => error.Closed,
-        error.Canceled => error.Canceled,
-    };
+    return vat.slots_free.take(io);
 }
 
 /// A free big slot if one is free now. Actor only.
 fn try_take_big(vat: *Vat) ?u32 {
-    var buffer: [1]u32 = undefined;
-    const n = vat.slots_free.getUncancelable(vat.io, &buffer, 0) catch return null;
-    return if (n == 1) buffer[0] else null;
+    return vat.slots_free.try_take(vat.io);
 }
 
 /// Starts building a message in a free slot, with one reference.
@@ -1052,7 +1090,7 @@ fn slot_free(vat: *Vat, index: u32) void {
     assert(slot.refs == 0 and !slot.writing);
     assert(slot.caps.count == 0);
     slot.state = .free;
-    vat.slots_free.putOneUncancelable(vat.io, index) catch unreachable;
+    vat.slots_free.put(vat.io, index);
 }
 
 /// Writes the segment table of a built message before its first segment.
