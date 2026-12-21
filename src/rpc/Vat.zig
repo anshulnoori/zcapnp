@@ -515,6 +515,9 @@ pub const Usage = struct {
     /// vat's life: a peer whose counts match has nothing in flight.
     frames_sent: u64 = 0,
     frames_received: u64 = 0,
+    /// Calls whose methods deferred their return and have not finished:
+    /// tasks that will post to the vat later, which no barrier can order.
+    deferred: u32 = 0,
 };
 
 const Sync = struct {
@@ -570,6 +573,8 @@ aborts_pending: bool = false,
 /// Frames queued for every peer, and frames handled from them.
 frames_sent: u64 = 0,
 frames_received: u64 = 0,
+/// Deferred calls not finished yet: see `Usage.deferred`.
+deferred: u32 = 0,
 /// Why the peer being handled broke the protocol.
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
@@ -824,6 +829,7 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     const u = &barrier.usage;
     u.frames_sent = vat.frames_sent;
     u.frames_received = vat.frames_received;
+    u.deferred = vat.deferred;
     // Clients released by tasks count as free.
     vat.drain_dropped();
     for (vat.sessions) |*s| {
@@ -1556,6 +1562,7 @@ pub const CallContext = struct {
     pub fn defer_return(self: *CallContext) RawDeferred {
         assert(!self.deferred);
         self.deferred = true;
+        self.vat.deferred += 1;
         self.vat.promise_ref(self.promise.index);
         return .{ .ctx = self.* };
     }
@@ -1598,6 +1605,8 @@ pub const RawDeferred = struct {
 fn finish_deferred(vat: *Vat, index: u32, failed: bool) void {
     const p = &vat.promises[index];
     assert(p.state == .pending);
+    assert(vat.deferred > 0);
+    vat.deferred -= 1;
     const result = p.result;
     p.result = none;
     if (failed) {
@@ -1695,6 +1704,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32) void {
     server.vtable.dispatch(server.ptr, &ctx) catch |err| {
         if (ctx.deferred) {
             // The method kept the call and failed anyway: it may not finish it.
+            vat.deferred -= 1;
             vat.promise_unref(p_index);
         }
         if (ctx.results_slot != none) vat.slot_unref(ctx.results_slot);

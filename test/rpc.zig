@@ -505,23 +505,27 @@ test "large messages" {
 /// only in reply to a command or a frame, so once the server has handled
 /// every frame the client had sent, and the client every frame the server
 /// had sent, commands posted before are applied and all they caused too.
-fn settle(io: Io, pair: *Pair) !void {
+/// A task finishing a deferred call posts on its own time, so settling
+/// also waits until only the `held` deferred calls the test keeps remain.
+fn settle(io: Io, pair: *Pair, held: u32) !void {
     for (0..settle_rounds_max) |_| {
         const c = try pair.client.vat.sync(io);
         const s = try pair.server.vat.sync(io);
-        if (s.frames_received == c.frames_sent and c.frames_received == s.frames_sent) return;
+        if (s.frames_received == c.frames_sent and c.frames_received == s.frames_sent and
+            c.deferred + s.deferred == held) return;
         try settle_pause(io);
     }
     return error.NotSettled;
 }
 
 /// Barriers on `vat` until it has handled the `sent` frames its hand-driven
-/// peers wrote, which the kernel may still hold.
-fn settle_raw(io: Io, vat: *rpc.Vat, sent: u64) !rpc.Vat.Usage {
+/// peers wrote, which the kernel may still hold, and only `held` deferred
+/// calls remain, as `settle` does.
+fn settle_raw(io: Io, vat: *rpc.Vat, sent: u64, held: u32) !rpc.Vat.Usage {
     for (0..settle_rounds_max) |_| {
         const u = try vat.sync(io);
         assert(u.frames_received <= sent);
-        if (u.frames_received == sent) return u;
+        if (u.frames_received == sent and u.deferred == held) return u;
         try settle_pause(io);
     }
     return error.NotSettled;
@@ -568,16 +572,16 @@ fn test_release(driver: Driver) !void {
     try testing.expectEqual(2, impl.handle_count.load(.monotonic));
 
     handle1.release(io);
-    try settle(io, &pair);
+    try settle(io, &pair, 0);
     try testing.expectEqual(1, impl.handle_count.load(.monotonic));
 
     handle2.release(io);
-    try settle(io, &pair);
+    try settle(io, &pair, 0);
     // The response still holds the handle.
     try testing.expectEqual(1, impl.handle_count.load(.monotonic));
 
     p2.deinit(io);
-    try settle(io, &pair);
+    try settle(io, &pair, 0);
     try testing.expectEqual(0, impl.handle_count.load(.monotonic));
 }
 
@@ -679,17 +683,46 @@ fn test_cancel(driver: Driver) !void {
         try (try request.params()).set_cap(.{ .raw = cap });
         cap.release(io);
         var p = try request.send(io);
-        try settle(io, &pair);
+        try settle(io, &pair, 1);
         try testing.expect(!destroyed.released.load(.acquire));
         try testing.expect(!impl.never.?.is_canceled());
         p.deinit(io);
     }
-    try settle(io, &pair);
+    try settle(io, &pair, 1);
     try testing.expect(impl.never.?.is_canceled());
     try testing.expect(!destroyed.released.load(.acquire));
     impl.never.?.fail(io, .init(.failed, "canceled"));
-    try settle(io, &pair);
+    try settle(io, &pair, 0);
     try testing.expect(destroyed.released.load(.acquire));
+}
+
+/// A deferred call's task posts on its own time: settling waits for it,
+/// so the call's result is there afterwards without a wait.
+fn test_settle_waits_for_deferred_calls(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var foo_count: Counter = .init(0);
+    var foo: TestInterfaceImpl = .{ .call_count = &foo_count };
+    const cap = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &foo));
+    var request = try client.call_foo(io);
+    try (try request.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    // The server's task calls `foo` back on this vat, then finishes.
+    var p = try request.send(io);
+    defer p.deinit(io);
+    try settle(io, &pair, 0);
+    try testing.expectEqual(1, foo_count.load(.monotonic));
+    const vat = p.raw.vat;
+    try testing.expect(vat.promises[p.raw.handle.index].event.isSet());
+    var r = try p.wait(io);
+    try testing.expectEqualStrings("bar", try (try r.results()).get_s());
 }
 
 fn test_method_throws_exception(driver: Driver) !void {
@@ -707,7 +740,7 @@ fn test_method_throws_exception(driver: Driver) !void {
     try testing.expectError(error.Failed, p.wait(io));
     try testing.expect(p.failure() != null);
     // The connection survives.
-    try settle(io, &pair);
+    try settle(io, &pair, 0);
 }
 
 fn test_call_unimplemented_method(driver: Driver) !void {
@@ -803,10 +836,10 @@ const Raw = struct {
         raw.frames_sent += 1;
     }
 
-    /// A barrier: the vat has applied every command posted before and
-    /// handled every message sent here.
-    fn sync(raw: *Raw, io: Io) !rpc.Vat.Usage {
-        return settle_raw(io, &raw.node.vat, raw.frames_sent);
+    /// A barrier: the vat has applied every command posted before,
+    /// handled every message sent here, and has only `held` deferred calls.
+    fn sync(raw: *Raw, io: Io, held: u32) !rpc.Vat.Usage {
+        return settle_raw(io, &raw.node.vat, raw.frames_sent, held);
     }
 
     /// The next message from the vat, or null once it closed the connection.
@@ -1301,12 +1334,12 @@ fn test_finish_before_return_gets_canceled(driver: Driver) !void {
         .method_id = MoreStuff.Methods.never_return.id,
     });
     try r.raw.send_finish(io, 1, true);
-    _ = try r.raw.sync(io);
+    _ = try r.raw.sync(io, 1);
     try testing.expect(r.impl.never.?.is_canceled());
     r.impl.never.?.fail(io, .init(.failed, "canceled"));
     r.impl.never = null;
     // The vat applies the failure before it sees the probe.
-    _ = try r.raw.sync(io);
+    _ = try r.raw.sync(io, 0);
     // Its `Return` comes before the reply to a later probe.
     try r.raw.send_bootstrap(io, 9);
     while (true) {
@@ -1365,7 +1398,7 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
 
     // Before the fix the question counted as returned, so the abort left
     // the call waiting forever.
-    _ = try raw.sync(io);
+    _ = try raw.sync(io, 0);
     try testing.expect(promise.failure() != null);
     try testing.expectError(error.Disconnected, promise.wait(io));
 }
@@ -2443,6 +2476,10 @@ test "Embargo" {
 
 test "Cancel" {
     for (drivers) |driver| try test_cancel(driver);
+}
+
+test "settle waits for deferred calls" {
+    for (drivers) |driver| try test_settle_waits_for_deferred_calls(driver);
 }
 
 test "method throws exception" {
