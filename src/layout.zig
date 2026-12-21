@@ -881,9 +881,14 @@ pub const PointerBuilder = struct {
     /// output. It recurses once per level of nesting: data copied from a
     /// reader is bounded by the reader's nesting limit, and data built by
     /// hand is as deep as its builder made it.
-    fn zero_target(self: PointerBuilder) void {
+    inline fn zero_target(self: PointerBuilder) void {
         const w = self.get();
         if (w == 0 or kind_of(w) == .other) return;
+        self.zero_object(w);
+    }
+
+    /// `zero_target` for a pointer `w` to a struct, a list, or a landing pad.
+    fn zero_object(self: PointerBuilder, w: u64) void {
         const t = self.resolve().?;
         if (kind_of(w) == .far) {
             const far: FarPointer = @bitCast(w);
