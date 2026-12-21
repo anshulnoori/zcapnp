@@ -2601,28 +2601,26 @@ fn unexport_descriptors(vat: *Vat, session: u16, list: anytype, count: u32) void
 /// embargo on the way, which keeps a resolved promise a promise until it
 /// lifts. Forwards never form a cycle: `link` refuses one.
 fn walk(vat: *Vat, index: u32) u32 {
-    var at = index;
-    for (0..vat.clients.len) |_| {
-        const e = &vat.clients[at];
-        if (e.embargo != null) return at;
-        switch (e.kind) {
-            .forward => |next| at = next,
-            .free => unreachable,
-            else => return at,
-        }
-    }
-    unreachable;
+    return vat.follow(index, none, false);
 }
 
 /// Whether node `from` is `to` or forwards to it, through embargoes too:
 /// one forwards its calls once it lifts.
 fn leads_to(vat: *Vat, from: u32, to: u32) bool {
-    var at = from;
+    return vat.follow(from, to, true) == to;
+}
+
+/// The one walk over forwards: from `index` to the end, or to `stop`, or,
+/// unless `past_embargoes`, to the first embargo.
+fn follow(vat: *Vat, index: u32, stop: u32, past_embargoes: bool) u32 {
+    var at = index;
     for (0..vat.clients.len) |_| {
-        if (at == to) return true;
-        switch (vat.clients[at].kind) {
+        const e = &vat.clients[at];
+        if (at == stop or (!past_embargoes and e.embargo != null)) return at;
+        switch (e.kind) {
             .forward => |next| at = next,
-            else => return false,
+            .free => unreachable,
+            else => return at,
         }
     }
     unreachable;
