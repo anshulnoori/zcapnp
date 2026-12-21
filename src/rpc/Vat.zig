@@ -451,8 +451,8 @@ pub const stream_window_bytes = 64 * 1024;
 /// A message buffer: a frame read from a peer, or a message being built.
 pub const Slot = struct {
     /// The whole buffer. A frame read from a peer starts at 0. A built
-    /// message's first segment starts at `header_room`, so that its segment
-    /// table ends exactly where the segment begins.
+    /// message's one segment starts at `header_room`, after its segment
+    /// table.
     bytes: []align(word_bytes) u8,
     state: enum { free, frame, building } = .free,
     caps: layout.CapTable,
@@ -474,10 +474,6 @@ pub const Slot = struct {
     promise: Handle = .{},
     /// For a call waiting for a question: where it goes on the wire.
     wire_target: WireTarget = .{ .imported = 0 },
-    /// For a frame: the connection it came from.
-    session: u16 = 0,
-    /// For a built message ready to write: where its segment table starts.
-    frame_start: u32 = 0,
     /// Whether `reader` is set. Once it is, only copies of it are read, so
     /// tasks reading results never race the actor.
     reader_ready: bool = false,
@@ -1054,8 +1050,8 @@ fn records_count(vat: *const Vat) u32 {
     return index_count(@as(u64, vat.queue_count()) + write_batch_max);
 }
 
-/// Bytes of segment table room before a built message's first segment.
-const header_room = std.mem.alignForward(u32, 4 + 4 * segments_per_frame_max, 8);
+/// Bytes of the segment table before a built message's one segment.
+const header_room = 8;
 
 /// Initializes the vat in place. Everything it will use is allocated here,
 /// from `gpa`, and freed by `deinit`; nothing is allocated later.
@@ -1479,37 +1475,25 @@ fn slot_free(vat: *Vat, index: u32) void {
     vat.slots_cached += 1;
 }
 
-/// Writes the segment table of a built message before its first segment.
+/// Writes the segment table of a built message before its one segment.
 fn slot_seal(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.state == .building);
-    const count: u32 = @intCast(slot.builder.segment_count());
-    assert(count > 0);
-    const header_bytes: u32 = @intCast(std.mem.alignForward(usize, 4 + 4 * @as(usize, count), 8));
-    assert(header_bytes <= header_room);
-    slot.frame_start = header_room - header_bytes;
-    const header = slot.bytes[slot.frame_start..header_room];
-    @memset(header, 0);
-    std.mem.writeInt(u32, header[0..4], count - 1, .little);
-    for (0..count) |i| {
-        const size_words: u32 = @intCast(slot.builder.segment(i).len / word_bytes);
-        std.mem.writeInt(u32, header[4 + 4 * i ..][0..4], size_words, .little);
-    }
-    const first = @intFromPtr(slot.builder.segment(0).ptr);
-    assert(first == @intFromPtr(slot.bytes.ptr) + header_room);
+    // The segment fills the slot, and the builder's allocator has no room
+    // for another.
+    assert(slot.builder.segment_count() == 1);
+    const segment = slot.builder.segment(0);
+    assert(@intFromPtr(segment.ptr) == @intFromPtr(slot.bytes.ptr) + header_room);
+    std.mem.writeInt(u32, slot.bytes[0..4], 0, .little);
+    std.mem.writeInt(u32, slot.bytes[4..8], @intCast(segment.len / word_bytes), .little);
 }
 
-/// The pieces of a sealed slot's frame, in order: the segment table with
-/// the first segment, then the other segments.
+/// A sealed slot's frame: the segment table, then the segment.
 pub fn frame_parts(vat: *Vat, index: u32, parts: [][]const u8) [][]const u8 {
     const slot = &vat.slots[index];
     assert(slot.writing);
-    const count = slot.builder.segment_count();
-    assert(parts.len >= count);
-    const first = slot.builder.segment(0);
-    parts[0] = slot.bytes[slot.frame_start .. header_room + first.len];
-    for (1..count) |i| parts[i] = slot.builder.segment(i);
-    return parts[0..count];
+    parts[0] = slot.bytes[0 .. header_room + slot.builder.segment(0).len];
+    return parts[0..1];
 }
 
 /// The size of the frame at the start of `prefix`, or null while `prefix`
@@ -2512,17 +2496,9 @@ fn stream_ready(vat: *Vat, index: u32, outcome: @FieldType(PromiseStream, "outco
 /// The bytes of the message in a slot, as it goes on the wire.
 fn slot_wire_bytes(vat: *Vat, index: u32) u32 {
     const slot = &vat.slots[index];
-    var total: usize = 0;
-    switch (slot.state) {
-        .building => for (0..slot.builder.segment_count()) |i| {
-            total += slot.builder.segment(i).len;
-        },
-        .frame => for (vat.slot_reader(index).segments) |segment| {
-            total += segment.len;
-        },
-        .free => unreachable,
-    }
-    return @intCast(total);
+    // Only `send_stream` makes a stream call, in a slot it builds.
+    assert(slot.state == .building);
+    return @intCast(slot.builder.segment(0).len);
 }
 
 // ---------------------------------------------------------------------------
@@ -3198,7 +3174,6 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
     if (s.state != .open) return vat.fail_call(index, .init(.disconnected, "connection closed"));
     const slot = &vat.slots[index];
     slot.wire_target = target;
-    slot.session = session;
     if (s.waiting.count > 0 or s.questions == vat.options.calls_max) {
         // A call on a question's results keeps the question until it is
         // sent: its `Finish` must not overtake the call.
@@ -3634,7 +3609,6 @@ pub fn receive(vat: *Vat, session: u16, index: u32) void {
     slot.state = .frame;
     slot.refs = 1;
     slot.next = none;
-    slot.session = session;
     slot.caps.count = 0;
     slot.target = .{};
     slot.promise = .{};
