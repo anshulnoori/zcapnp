@@ -6609,3 +6609,144 @@ fn test_failed_write_frees_slots(driver: Driver) !void {
 test "failed writes give their slots back" {
     for (drivers) |driver| try test_failed_write_frees_slots(driver);
 }
+
+/// Holds its first `echo` call and answers each later one with the
+/// capability it was given, or with itself, so calls pipelined on the first
+/// form a chain that runs once it returns.
+const ChainServer = struct {
+    vat: *rpc.Vat,
+    io: Io,
+    held: ?rpc.Deferred(t.TestMoreStuff.Methods.echo) = null,
+    calls: u32 = 0,
+    frame_first: usize = 0,
+    frame_min: usize = std.math.maxInt(usize),
+
+    pub const partial = true;
+
+    pub fn echo(self: *ChainServer, call: rpc.Call(t.TestMoreStuff.Methods.echo)) rpc.Error!void {
+        self.calls += 1;
+        if (self.calls == 1) {
+            self.held = call.defer_return();
+            return;
+        }
+        const frame = @frameAddress();
+        if (self.calls == 2) self.frame_first = frame;
+        self.frame_min = @min(self.frame_min, frame);
+        const given = try (try call.params()).get_cap();
+        if (!given.raw.is_null()) return (try call.results()).set_cap(given);
+        const client = try self.vat.local_client(self.io, rpc.Server.of(t.TestMoreStuff, self));
+        defer client.release(self.io);
+        try (try call.results()).set_cap(.{ .raw = client });
+    }
+
+    /// Ends the held call with a capability to the server itself.
+    fn finish_held(self: *ChainServer, vat: *rpc.Vat) !void {
+        var pending = self.held.?;
+        self.held = null;
+        const client = try vat.local_client(self.io, rpc.Server.of(t.TestMoreStuff, self));
+        try (try pending.results(self.io)).set_cap(.{ .raw = client });
+        client.release(self.io);
+        pending.finish(self.io);
+    }
+};
+
+/// Starts a pair whose server vat serves `server`, which `calls_max` calls
+/// in flight may reach.
+fn chain_pair(io: Io, pair: *Pair, server: *ChainServer, calls_max: u16) !void {
+    const options: rpc.Options = .{
+        .sessions_max = 1,
+        .calls_max = calls_max,
+        .message_bytes_max = 16 * 1024,
+        .caps_max = 32,
+    };
+    server.vat = &pair.server.vat;
+    pair.actors = .init;
+    pair.connections = .init;
+    var server_options = options;
+    server_options.bootstrap = rpc.Server.of(t.TestMoreStuff, server);
+    try pair.server.start(io, .io, server_options, &pair.actors);
+    try pair.client.start(io, .io, options, &pair.actors);
+    const a, const b = try loopback(io);
+    pair.server_session = try pair.server.attach(io, &pair.connections, b);
+    pair.client_session = try pair.client.attach(io, &pair.connections, a);
+}
+
+// A peer pipelines a chain of calls on a held call. When it returns, each
+// call's return delivers the next: the actor's stack must not grow with
+// the chain.
+test "a long chain of pipelined calls runs in bounded stack" {
+    const io = testing.io;
+    const n = 1024;
+    var server: ChainServer = .{ .vat = undefined, .io = io };
+    var pair: Pair = undefined;
+    try chain_pair(io, &pair, &server, n);
+    defer pair.deinit(io);
+
+    const root = try pair.bootstrap(io, t.TestMoreStuff);
+    defer root.raw.release(io);
+    const promises = try testing.allocator.alloc(rpc.Promise(t.TestMoreStuff.Methods.echo), n);
+    defer testing.allocator.free(promises);
+    promises[0] = try (try root.echo(io)).send(io);
+    var cap = try promises[0].pipeline().get_cap(io);
+    for (1..n) |i| {
+        const target: t.TestMoreStuff.Client = .{ .raw = cap.raw };
+        promises[i] = try (try target.echo(io)).send(io);
+        cap.raw.release(io);
+        cap = try promises[i].pipeline().get_cap(io);
+    }
+    cap.raw.release(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, server.calls);
+
+    try server.finish_held(&pair.server.vat);
+    try settle(io, &pair, 0);
+    try testing.expectEqual(n, server.calls);
+    // Unbounded, the chain took over 1.5 KiB of stack per call.
+    try testing.expect(server.frame_first - server.frame_min < 256 * 1024);
+    for (promises) |*p| p.deinit(io);
+}
+
+// Calls that a long chain's return delivers past the nesting bound wait in
+// the vat's ready list. A call pipelined on another that waits there must
+// see it as not yet routed: call 1 is held, calls 2 to 17 chain on it, X
+// waits on 17, Z on 16 passes X's pipeline, and W waits on Z.
+test "a call pipelined on one waiting to be redelivered runs" {
+    const io = testing.io;
+    const chain = 17;
+    var server: ChainServer = .{ .vat = undefined, .io = io };
+    var pair: Pair = undefined;
+    try chain_pair(io, &pair, &server, 32);
+    defer pair.deinit(io);
+    const root = try pair.bootstrap(io, t.TestMoreStuff);
+    defer root.raw.release(io);
+    const Promise = rpc.Promise(t.TestMoreStuff.Methods.echo);
+    var promises: [chain + 3]Promise = undefined;
+    var caps: [chain + 3]t.TestCallOrder.Client = undefined;
+    promises[0] = try (try root.echo(io)).send(io);
+    caps[0] = try promises[0].pipeline().get_cap(io);
+    for (1..chain) |i| {
+        const target: t.TestMoreStuff.Client = .{ .raw = caps[i - 1].raw };
+        promises[i] = try (try target.echo(io)).send(io);
+        caps[i] = try promises[i].pipeline().get_cap(io);
+    }
+    // X on the last call of the chain.
+    const x = chain;
+    promises[x] = try (try (t.TestMoreStuff.Client{ .raw = caps[chain - 1].raw }).echo(io)).send(io);
+    caps[x] = try promises[x].pipeline().get_cap(io);
+    // Z on the one before, given X's pipeline.
+    const z = chain + 1;
+    var z_request = try (t.TestMoreStuff.Client{ .raw = caps[chain - 2].raw }).echo(io);
+    try (try z_request.params()).set_cap(.{ .raw = caps[x].raw.dup() });
+    promises[z] = try z_request.send(io);
+    caps[z] = try promises[z].pipeline().get_cap(io);
+    // W on Z.
+    const w = chain + 2;
+    promises[w] = try (try (t.TestMoreStuff.Client{ .raw = caps[z].raw }).echo(io)).send(io);
+    caps[w] = try promises[w].pipeline().get_cap(io);
+    try settle(io, &pair, 1);
+    try server.finish_held(&pair.server.vat);
+    for (&promises) |*p| _ = try p.wait(io);
+    try testing.expectEqual(chain + 3, server.calls);
+    for (&caps) |c| c.raw.release(io);
+    for (&promises) |*p| p.deinit(io);
+}

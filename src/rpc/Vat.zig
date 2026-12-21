@@ -67,6 +67,9 @@ pub const Options = struct {
 pub const segments_per_frame_max = 32;
 /// The longest transform path of a pipelined call.
 pub const pipeline_ops_max = 8;
+/// Redeliveries that run one inside another before more calls wait in
+/// `ready`: it bounds the actor's stack.
+const redelivering_max = 16;
 /// Bytes of an exception's reason that a vat keeps.
 pub const reason_bytes_max = 120;
 /// Bytes for a built message's list of segments, which holds its one segment.
@@ -926,6 +929,10 @@ aborts_pending: bool = false,
 /// through their slots, so a chain of tail calls to local servers runs
 /// one at a time instead of each inside the last: see `tail_start`.
 tails: List = .{},
+/// Calls to deliver once the redeliveries running return: see `redeliver`.
+ready: List = .{},
+/// Redeliveries running, one inside another.
+redelivering: u32 = 0,
 /// Frames queued for every peer, and frames handled from them.
 frames_sent: u64 = 0,
 frames_received: u64 = 0,
@@ -2228,24 +2235,55 @@ fn promise_routed(vat: *Vat, index: u32) void {
 
 /// Delivers again every call in `list`, which is emptied first.
 fn redeliver(vat: *Vat, list: *List) void {
-    var at = list.head;
-    list.* = .{};
-    var count: u32 = 0;
-    while (at != none) : (count += 1) {
-        assert(count < vat.slots.len + vat.probes.len);
-        const at_next = vat.next_of(at);
-        const next = at_next.*;
-        at_next.* = none;
-        vat.queue_of(at).* = null;
-        vat.deliver(at);
-        at = next;
-    }
+    vat.redeliver_list(list, false);
 }
 
 /// Redelivers `list` as `redeliver` does, but a call whose caller canceled
 /// it fails instead of starting, as `rpc.c++` drops a canceled answer's
 /// call before it runs.
 fn redeliver_uncanceled(vat: *Vat, list: *List) void {
+    vat.redeliver_list(list, true);
+}
+
+/// A call that ends can redeliver the calls waiting on it, which can end
+/// in turn: a chain a peer builds would recurse once per call. Past
+/// `redelivering_max` levels the calls wait in `ready` instead, and the
+/// outermost redelivery delivers them, in order, once its own are out.
+fn redeliver_list(vat: *Vat, list: *List, uncanceled: bool) void {
+    if (vat.redelivering == redelivering_max) {
+        var at = list.head;
+        list.* = .{};
+        var count: u32 = 0;
+        while (at != none) : (count += 1) {
+            assert(count < vat.slots.len + vat.probes.len);
+            const at_next = vat.next_of(at);
+            const next = at_next.*;
+            at_next.* = none;
+            vat.queue_of(at).* = null;
+            // Failing it nests one level at most: what it ends waits too.
+            if (uncanceled and vat.canceled(at)) {
+                vat.fail_call(at, .init(.failed, "canceled"));
+            } else {
+                vat.list_push(&vat.ready, at);
+            }
+            at = next;
+        }
+        return;
+    }
+    vat.redelivering += 1;
+    vat.deliver_all(list, uncanceled);
+    vat.redelivering -= 1;
+    if (vat.redelivering > 0) return;
+    for (0..vat.slots.len + vat.probes.len + 1) |_| {
+        if (vat.ready.is_empty()) return;
+        vat.redelivering = 1;
+        vat.deliver_all(&vat.ready, false);
+        vat.redelivering = 0;
+    }
+    unreachable;
+}
+
+fn deliver_all(vat: *Vat, list: *List, uncanceled: bool) void {
     var at = list.head;
     list.* = .{};
     var count: u32 = 0;
@@ -2255,11 +2293,19 @@ fn redeliver_uncanceled(vat: *Vat, list: *List) void {
         const next = at_next.*;
         at_next.* = none;
         vat.queue_of(at).* = null;
-        const canceled = at < vat.slots.len and
-            @atomicLoad(bool, &vat.promises[vat.slots[at].promise.index].canceled, .monotonic);
-        if (canceled) vat.fail_call(at, .init(.failed, "canceled")) else vat.deliver(at);
+        if (uncanceled and vat.canceled(at)) {
+            vat.fail_call(at, .init(.failed, "canceled"));
+        } else {
+            vat.deliver(at);
+        }
         at = next;
     }
+}
+
+/// Whether the caller of call `at`, a slot, canceled it.
+fn canceled(vat: *Vat, at: u32) bool {
+    return at < vat.slots.len and
+        @atomicLoad(bool, &vat.promises[vat.slots[at].promise.index].canceled, .monotonic);
 }
 
 fn list_push(vat: *Vat, list: *List, index: u32) void {
@@ -4231,6 +4277,8 @@ fn call_waits_in(vat: *Vat, start: u32, list: *const List) bool {
     for (0..vat.promises.len + vat.clients.len) |_| {
         const queue = vat.promises[p].queue orelse return false;
         if (queue == list) return true;
+        // Redelivered soon, it waits for nothing yet: see `redeliver_list`.
+        if (queue == &vat.ready) return false;
         // The call waits on another promise's pipeline, or on a node: an
         // embargo, or a promise that nothing here resolves.
         const offset = @intFromPtr(queue) -% @intFromPtr(vat.promises.ptr);
