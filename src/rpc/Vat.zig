@@ -749,12 +749,19 @@ const Session = struct {
 /// while it has read `read_ahead_max` frames the actor has not taken yet,
 /// so a parked session holds at most that many slots. A reader that waited
 /// for the actor goes on once the actor took half of those, so it waits
-/// once per half, not once per frame.
+/// once per half, not once per frame. Each side writes its own cache line,
+/// the reader looks at the actor's count only when its last look leaves no
+/// room, and the actor looks for a waiting reader only each half: a reader
+/// waits with at least a whole one ahead, so a look at the end of a half
+/// it is in finds it.
 const ReadGate = struct {
-    /// Frames the reader posted, and the actor took: each side writes one.
-    posted: std.atomic.Value(u32) = .init(0),
-    taken: std.atomic.Value(u32) = .init(0),
-    paused: std.atomic.Value(bool) = .init(false),
+    /// Reader: frames it posted, and the actor's count at its last look.
+    posted: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    taken_seen: u32 = 0,
+    /// Actor: frames it took, and those left in the half.
+    taken: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    half_left: u32 = 0,
+    paused: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
     waiting: std.atomic.Value(bool) = .init(false),
     mutex: Io.Mutex = .init,
     moved: Io.Condition = .init,
@@ -763,7 +770,12 @@ const ReadGate = struct {
     /// reader that is not `watched` returns false instead once paused, to
     /// watch its connection while it waits.
     fn wait(gate: *ReadGate, io: Io, max: u32, watched: bool) Io.Cancelable!bool {
-        if (!gate.paused.load(.acquire) and gate.ahead() < max) return true;
+        if (!gate.paused.load(.acquire)) {
+            const posted = gate.posted.load(.monotonic);
+            if (posted -% gate.taken_seen < max) return true;
+            gate.taken_seen = gate.taken.load(.acquire);
+            if (posted -% gate.taken_seen < max) return true;
+        }
         try gate.mutex.lock(io);
         defer gate.mutex.unlock(io);
         // Set before the look below, so an actor that moves the gate after
@@ -780,12 +792,19 @@ const ReadGate = struct {
     /// Reader: about to post a frame, or it failed to (`count` -1).
     fn post(gate: *ReadGate, count: i2) void {
         const posted = gate.posted.load(.monotonic);
-        gate.posted.store(if (count > 0) posted +% 1 else posted -% 1, .seq_cst);
+        gate.posted.store(if (count > 0) posted +% 1 else posted -% 1, .release);
     }
 
-    /// Actor: took a frame.
+    /// Actor: took a frame. At the end of each half of `max`, wakes a
+    /// reader waiting for room.
     fn take(gate: *ReadGate, io: Io, max: u32) void {
-        gate.taken.store(gate.taken.load(.monotonic) +% 1, .seq_cst);
+        const taken = gate.taken.load(.monotonic) +% 1;
+        if (gate.half_left > 1) {
+            gate.half_left -= 1;
+            return gate.taken.store(taken, .release);
+        }
+        gate.half_left = @max(1, max / 2);
+        gate.taken.store(taken, .seq_cst);
         gate.wake(io, max);
     }
 
@@ -814,10 +833,6 @@ const ReadGate = struct {
     fn blocked(gate: *ReadGate, ahead_max: u32) bool {
         if (gate.paused.load(.seq_cst)) return true;
         return gate.posted.load(.seq_cst) -% gate.taken.load(.seq_cst) > ahead_max;
-    }
-
-    fn ahead(gate: *ReadGate) u32 {
-        return gate.posted.load(.monotonic) -% gate.taken.load(.seq_cst);
     }
 };
 
@@ -1191,7 +1206,9 @@ fn reset_session(s: *Session) void {
     assert(!s.gate.paused.load(.monotonic));
     // Its reader is done: the actor took every frame it posted.
     s.gate.posted.store(0, .monotonic);
+    s.gate.taken_seen = 0;
     s.gate.taken.store(0, .monotonic);
+    s.gate.half_left = 0;
     s.state = .free;
 }
 
