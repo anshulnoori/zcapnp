@@ -312,8 +312,3 @@ pub fn Deferred(comptime M: type) type {
         }
     };
 }
-
-/// Generated code reads a capability field through this.
-pub fn read_client(p: layout.PointerReader) Error!Client {
-    return p.get_capability();
-}
