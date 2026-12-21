@@ -7453,3 +7453,78 @@ fn test_half_closed_peer(driver: Driver) !void {
 test "a half-closed peer gets every answer, then the Abort" {
     for (0..10) |_| for (drivers) |driver| try test_half_closed_peer(driver);
 }
+
+fn await_group(io: Io, group: *Io.Group, done: *std.atomic.Value(bool)) Io.Cancelable!void {
+    try group.await(io);
+    done.store(true, .release);
+}
+
+fn cancel_group(io: Io, group: *Io.Group, done: *std.atomic.Value(bool)) Io.Cancelable!void {
+    group.cancel(io);
+    done.store(true, .release);
+}
+
+/// Whether `done` is set within three seconds.
+fn done_soon(io: Io, done: *std.atomic.Value(bool)) !bool {
+    for (0..3000) |_| {
+        if (done.load(.acquire)) return true;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return false;
+}
+
+/// The vat has megabytes queued for a peer that stopped reading but did
+/// not hang up, so its writer blocks. Ending the vat's connections, by
+/// shutting the vat down or canceling them, must not wait for the peer.
+fn test_blocked_writer_ends(driver: Driver, how: enum { shutdown, cancel }) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 400;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: t.TestExtends.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    var promises: [100]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
+    for (&promises) |*p| {
+        const request = try client.corge(io);
+        @memset(try (try request.params()).init_data_field(40 * 1024), 7);
+        p.* = try request.send(io);
+    }
+    _ = try raw.node.vat.sync(io);
+    var done: std.atomic.Value(bool) = .init(false);
+    var ended = false;
+    switch (how) {
+        .shutdown => {
+            if (driver == .io) rpc.IoDriver.shutdown(&raw.node.vat, io);
+            raw.node.stop(io);
+            var waiter = try io.concurrent(await_group, .{ io, &raw.connections, &done });
+            ended = try done_soon(io, &done);
+            raw.stream.close(io);
+            _ = try done_soon(io, &done);
+            waiter.cancel(io) catch {};
+        },
+        .cancel => {
+            var canceler = try io.concurrent(cancel_group, .{ io, &raw.connections, &done });
+            ended = try done_soon(io, &done);
+            raw.stream.close(io);
+            _ = try done_soon(io, &done);
+            canceler.cancel(io) catch {};
+            raw.node.stop(io);
+        },
+    }
+    for (&promises) |*p| p.deinit(io);
+    client.raw.release(io);
+    raw.connections.cancel(io);
+    raw.actors.cancel(io);
+    raw.node.deinit();
+    try testing.expect(ended);
+}
+
+test "canceling connections ends a writer blocked on its peer" {
+    // The io_uring driver's connections are not in a group.
+    try test_blocked_writer_ends(.io, .cancel);
+}

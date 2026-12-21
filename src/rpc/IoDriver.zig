@@ -67,7 +67,9 @@ fn connection(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancela
         vat.post_uncancelable(io, .{ .closed = session });
         return;
     };
-    read_loop(vat, io, session, stream);
+    // Canceled: a writer blocked on a peer that does not read would never
+    // end, so the connection ends here.
+    read_loop(vat, io, session, stream) catch stream.shutdown(io, .both) catch {};
     // The actor closes the outbox, and the writer stops after draining it.
     vat.post_uncancelable(io, .{ .disconnected = session });
     writer.await(io);
@@ -75,26 +77,28 @@ fn connection(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancela
     vat.post_uncancelable(io, .{ .closed = session });
 }
 
-fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
+fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancelable!void {
     var buffer: [read_buffer_bytes]u8 = undefined;
     var reader = stream.reader(io, &buffer);
     while (true) {
         // Held back while a call of the peer waits for an answer to end,
         // and while far ahead of the actor.
-        const go = vat.read_wait(io, session, false) catch return;
-        if (!go and !read_held(vat, io, session, &reader)) return;
-        const slot = vat.slots_free.take(io) catch {
+        const go = try vat.read_wait(io, session, false);
+        if (!go and !try read_held(vat, io, session, &reader)) return;
+        const slot = vat.slots_free.take(io) catch |err| {
             vat.read_unpost(session);
-            return;
+            return err;
         };
         read_frame(vat, &reader.interface, slot) catch {
             vat.read_unpost(session);
             vat.slots_free.put(io, slot);
+            if (reader.err) |err| if (err == error.Canceled) return error.Canceled;
             return;
         };
-        vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch {
+        vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch |err| {
             vat.read_unpost(session);
             vat.slots_free.put(io, slot);
+            if (err == error.Canceled) return error.Canceled;
             return;
         };
     }
@@ -104,12 +108,15 @@ fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
 /// the connection meanwhile: a peer that hangs up then ends the session,
 /// which may be all that ends the wait. Returns whether to read on, with
 /// the frame counted as by `Vat.read_wait`.
-fn read_held(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) bool {
+fn read_held(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) Io.Cancelable!bool {
     var watch = io.concurrent(watch_end, .{ vat, io, session, reader }) catch {
         // No task to watch with: the session ends only with this side.
-        return vat.read_wait(io, session, true) catch false;
+        return vat.read_wait(io, session, true);
     };
-    const go = vat.read_wait(io, session, true) catch false;
+    const go = vat.read_wait(io, session, true) catch |err| {
+        _ = watch.cancel(io);
+        return err;
+    };
     const ended = watch.cancel(io);
     if (go and ended) vat.read_unpost(session);
     return go and !ended;
