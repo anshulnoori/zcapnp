@@ -1134,11 +1134,14 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
     const lists = try a.alignedAlloc(u8, .@"8", @as(usize, count) * list_bytes);
     for (vat.slots, 0..) |*slot, i| {
+        const message = o.message_bytes_max;
+        const caps = o.caps_per_message_max;
+        const segments = segments_per_frame_max;
         slot.* = .{
             .list_bytes = @alignCast(lists[i * list_bytes ..][0..list_bytes]),
-            .bytes = @alignCast(vat.bytes_buffer[i * o.message_bytes_max ..][0..o.message_bytes_max]),
-            .caps = .{ .clients = vat.caps_buffer[i * o.caps_per_message_max ..][0..o.caps_per_message_max] },
-            .segments = vat.segments_buffer[i * segments_per_frame_max ..][0..segments_per_frame_max],
+            .bytes = @alignCast(vat.bytes_buffer[i * message ..][0..message]),
+            .caps = .{ .clients = vat.caps_buffer[i * caps ..][0..caps] },
+            .segments = vat.segments_buffer[i * segments ..][0..segments],
         };
     }
     vat.slots_free = .{ .below = try a.alloc(u32, count) };
@@ -1287,7 +1290,8 @@ pub fn apply(vat: *Vat, command: Command) void {
                 // What depended on the session fails now, as when the
                 // io_uring driver stops: a `disconnected` its reader posts
                 // later finds the inbox closed.
-                if (s.state == .open) vat.abort_session(@intCast(i), .init(.disconnected, "vat shut down"));
+                const failure: Failure = .init(.disconnected, "vat shut down");
+                if (s.state == .open) vat.abort_session(@intCast(i), failure);
                 s.outbox.close(vat.io);
                 s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
             }
@@ -3475,7 +3479,8 @@ fn send_return(vat: *Vat, index: u32) void {
     }
     if (vat.slots[p.result].state == .frame or vat.slots[p.result].writing) {
         if (!vat.reencode_result(index)) {
-            return vat.return_failure(a.session, a.id, .init(.overloaded, "no message slot for the results"));
+            const failure: Failure = .init(.overloaded, "no message slot for the results");
+            return vat.return_failure(a.session, a.id, failure);
         }
     }
     const result = p.result;
@@ -3990,12 +3995,17 @@ fn handle_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) (Error 
     // The peer never took the call's capabilities, so it releases none.
     try vat.question_params_done(session, q, true);
     vat.question_returned(q, true);
-    if (wanted) vat.complete(q, none, .init(.unimplemented, "the peer does not implement this message"));
+    const failure: Failure = .init(.unimplemented, "the peer does not implement this message");
+    if (wanted) vat.complete(q, none, failure);
 }
 
 /// The peer never took the export a `Resolve` it echoed carried: releases
 /// it, as `rpc.c++` does.
-fn unimplemented_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Violation)!void {
+fn unimplemented_resolve(
+    vat: *Vat,
+    session: u16,
+    r: wire.Resolve.Reader,
+) (Error || Violation)!void {
     if (r.which() != .cap) return;
     const d = try r.get_cap();
     const id = switch (d.which()) {
@@ -4119,7 +4129,8 @@ fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Viol
         // freed it, so it serves again.
         return vat.client_revive(c);
     }
-    const c = (if (s.imports.count() < vat.options.caps_max) vat.client_new_for(session, .{ .import = .{
+    const room = s.imports.count() < vat.options.caps_max;
+    const c = (if (room) vat.client_new_for(session, .{ .import = .{
         .session = session,
         .id = id,
         .remote_refs = 1,
