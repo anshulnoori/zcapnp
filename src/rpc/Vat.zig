@@ -4005,9 +4005,15 @@ fn write_bootstrap(vat: *Vat, index: u32) Error!void {
 }
 
 fn handle_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) (Error || Violation)!void {
-    // A call the peer does not understand fails; other echoes need nothing.
-    if (m.which() != .call) return;
-    const q = vat.question_waiting(session, (try m.get_call()).get_question_id()) orelse return;
+    // A question the peer does not understand fails. `rpc.c++` instead
+    // aborts on any echo but `Resolve`, as this vat does on the rest.
+    const id = switch (m.which()) {
+        .call => (try m.get_call()).get_question_id(),
+        .bootstrap => (try m.get_bootstrap()).get_question_id(),
+        .resolve => return vat.unimplemented_resolve(session, try m.get_resolve()),
+        else => return vat.violate("peer did not implement a required message type"),
+    };
+    const q = vat.question_waiting(session, id) orelse return;
     const wanted = vat.question_wanted(q);
     // As in `handle_return`.
     const held = vat.promises[q].refs.load(.acquire) > 0;
@@ -4016,7 +4022,21 @@ fn handle_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) (Error 
     // The peer never took the call's capabilities, so it releases none.
     try vat.question_params_done(session, q, true);
     vat.question_returned(q, true);
-    if (wanted) vat.complete(q, none, .init(.unimplemented, "the peer does not implement calls"));
+    if (wanted) vat.complete(q, none, .init(.unimplemented, "the peer does not implement this message"));
+}
+
+/// The peer never took the export a `Resolve` it echoed carried: releases
+/// it, as `rpc.c++` does.
+fn unimplemented_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Violation)!void {
+    if (r.which() != .cap) return;
+    const d = try r.get_cap();
+    const id = switch (d.which()) {
+        .sender_hosted => d.get_sender_hosted(),
+        .sender_promise => d.get_sender_promise(),
+        else => return,
+    };
+    if (vat.export_refs(session, id) == 0) return vat.violate("echoed Resolve of no export");
+    vat.export_unref(session, id, 1);
 }
 
 // ---------------------------------------------------------------------------

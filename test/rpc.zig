@@ -6191,3 +6191,75 @@ fn test_release_param_caps(driver: Driver) !void {
 test "a Return with releaseParamCaps releases the params' exports" {
     for (drivers) |driver| try test_release_param_caps(driver);
 }
+
+/// Echoes `m` back to the vat as `unimplemented`, as a Level 0 peer does.
+fn echo_unimplemented(raw: *Raw, io: Io, m: *capnp.Message) !void {
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    try (try msg.init_root(rpc.wire.Message)).set_unimplemented(try m.get_root(rpc.wire.Message));
+    try raw.send_message(io, &msg);
+}
+
+/// A peer that echoes `Bootstrap` fails the bootstrap, as it fails an
+/// echoed call, instead of leaving it waiting.
+fn test_echoed_bootstrap(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    const client: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    var bootstrap = try raw.next_kind(.bootstrap);
+    defer bootstrap.deinit();
+    try echo_unimplemented(&raw, io, &bootstrap);
+    _ = try raw.sync(io, 0);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    _ = try raw.sync(io, 0);
+    try testing.expect(promise.failure() != null);
+}
+
+test "an echoed Bootstrap fails the bootstrap" {
+    for (drivers) |driver| try test_echoed_bootstrap(driver);
+}
+
+/// A peer that echoes a `Resolve` never took the export it carried: the
+/// vat releases it, as `rpc.c++` does, so the peer's own `Release` of it
+/// is then a violation.
+fn test_echoed_resolve(driver: Driver) !void {
+    const io = testing.io;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, Pair.options);
+    defer a.deinit(io);
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 7 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+    const bootstrap_b = try b.bootstrap_export(io);
+    _ = try get_held_promise(b, io, &a.minter, bootstrap_b, 1);
+    // A resolves its promise to its capability 8: B hears of it.
+    try a.raw.send_resolve(io, 7, .{ .sender_hosted = 8 });
+    var resolve = try b.next_kind(.resolve);
+    defer resolve.deinit();
+    const cap = try (try (try resolve.get_root(rpc.wire.Message)).get_resolve()).get_cap();
+    try testing.expectEqual(rpc.wire.CapDescriptor.Which.sender_hosted, cap.which());
+    try echo_unimplemented(b, io, &resolve);
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const release = try (try msg.init_root(rpc.wire.Message)).init_release();
+    release.set_id(cap.get_sender_hosted());
+    release.set_reference_count(1);
+    try b.send_message(io, &msg);
+    try b.expect_violation(io, 9);
+}
+
+test "an echoed Resolve releases its export" {
+    for (drivers) |driver| try test_echoed_resolve(driver);
+}
