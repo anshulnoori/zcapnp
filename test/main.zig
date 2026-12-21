@@ -8,6 +8,7 @@ const ani = @import("gen/ani.capnp.zig");
 const all = @import("gen/all.capnp.zig");
 const imp = @import("gen/uses_import.capnp.zig");
 const v1 = @import("gen/evolve_v1.capnp.zig");
+const t = @import("gen/test.capnp.zig");
 const v2 = @import("gen/evolve_v2.capnp.zig");
 
 const gpa = testing.allocator;
@@ -925,4 +926,136 @@ test "limits: canonicalize charges the traversal limit once, as in C++" {
     var msg = try capnp.read_message(gpa, &r, .{ .traversal_limit_words = 1000 });
     defer msg.deinit();
     try testing.expect(try msg.reader.is_canonical(gpa));
+}
+
+fn expect_zero_after_root(mb: *capnp.MessageBuilder) !void {
+    for (0..mb.segment_count()) |s| {
+        const seg = mb.segment(s);
+        const from: usize = if (s == 0) 8 else 0;
+        for (seg[from..]) |b| try testing.expectEqual(0, b);
+    }
+}
+
+// a run of verbatim words is at most 255 words, as C++ writes it
+// (serialize-packed.c++), and a long run unpacks.
+test "pack splits a verbatim run at 255 words, as C++ does" {
+    var words: [300]u64 = undefined;
+    for (&words) |*w| w.* = 0x0807060504030201;
+    const bytes = std.mem.sliceAsBytes(&words);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try capnp.pack(&out.writer, bytes);
+    const w = out.written();
+    // 0xff, word 0, 255, words 1..255, then 0xff, word 256, 43, words 257..299.
+    try testing.expectEqual(1 + 8 + 1 + 255 * 8 + 1 + 8 + 1 + 43 * 8, w.len);
+    try testing.expectEqual(0xff, w[0]);
+    try testing.expectEqual(255, w[9]);
+    try testing.expectEqual(0xff, w[10 + 255 * 8]);
+    try testing.expectEqual(43, w[10 + 255 * 8 + 9]);
+    var r: std.Io.Reader = .fixed(w);
+    var back: [300 * 8]u8 align(8) = undefined;
+    try capnp.unpack(&r, &back);
+    try testing.expectEqualSlices(u8, bytes, &back);
+}
+
+// a builder of more segments than framing allows fails to write.
+test "writing a message of 512 or more segments fails" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    mb.next_size = 1;
+    mb.grow = false;
+    var p = try mb.root_pointer();
+    for (0..600) |_| {
+        const sb = try p.init_struct(0, 1);
+        p = sb.get_pointer(0);
+    }
+    try testing.expect(mb.segment_count() > capnp.max_segments);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try testing.expectError(error.MessageTooLarge, capnp.write_message(&out.writer, &mb));
+    try testing.expectError(error.MessageTooLarge, capnp.write_packed_message(&out.writer, &mb));
+}
+
+// clearing a pointer through a double-far pad zeroes both pad
+// words, as C++ zeroObject does.
+test "clearing a double-far pointer zeroes its landing pad" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    mb.next_size = 6;
+    mb.grow = false;
+    const any = (try mb.init_root(t.TestAnyPointer)).get_any_pointer_field();
+    try (try capnp.init_as(t.TestOldVersion, any)).set_old2("foo");
+    _ = try capnp.get_as(t.TestNewVersion, any);
+    try testing.expectEqual(3, mb.segment_count());
+    any.clear();
+    try expect_zero_after_root(&mb);
+}
+
+// a zero-sized struct written over a struct zeroes the old one.
+test "init_struct of a zero-sized struct zeroes what it replaces" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const root = try mb.root_pointer();
+    const sb = try root.init_struct(1, 0);
+    @memset(sb.data(), 0xaa);
+    _ = try root.init_struct(0, 0);
+    try expect_zero_after_root(&mb);
+}
+
+// elements of a pointer list are canonicalized too.
+test "canonicalize truncates a struct inside a pointer list" {
+    var words = [_]u64{
+        struct_ptr(0, 0, 1), // root: one pointer
+        list_ptr(0, 6, 1), // a list of one pointer
+        struct_ptr(0, 1, 0), // a struct of one zero data word
+        0,
+    };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    const out = try capnp.canonicalize(gpa, mr.root());
+    defer gpa.free(out);
+    const want = [_]u64{ struct_ptr(0, 0, 1), list_ptr(0, 6, 1), struct_ptr(-1, 0, 0) };
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), out);
+}
+
+// a struct list's canonical data size is its largest element's.
+test "canonicalize keeps data only an early list element has" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const l = try (try mb.root_pointer()).init_struct_list(2, 2, 0);
+    std.mem.writeInt(u64, l.get_struct(0).data()[8..16], 0xaa, .little);
+    std.mem.writeInt(u64, l.get_struct(1).data()[0..8], 0x1, .little);
+    const segs = [_][]const u8{mb.segment(0)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    const out = try capnp.canonicalize(gpa, mr.root());
+    defer gpa.free(out);
+    const out_segs = [_][]const u8{out};
+    var canon = try capnp.MessageReader.init(&out_segs, .{});
+    const rl = try canon.root().get_list(.inline_composite, null);
+    try testing.expectEqual(0xaa, std.mem.readInt(u64, rl.get_struct(0).data[8..16], .little));
+}
+
+// a message holding a capability has no canonical form, as in C++.
+test "canonicalize refuses a capability" {
+    var words = [_]u64{ struct_ptr(0, 0, 1), 3 };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var clients = [_]capnp.rpc.Client{.{}};
+    const table: capnp.CapTable = .{ .clients = &clients, .count = 1 };
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    mr.cap_table = &table;
+    try testing.expectError(error.UnsupportedCapability, capnp.canonicalize(gpa, mr.root()));
+    try testing.expect(!try mr.is_canonical(gpa));
+}
+
+// a list of primitives read as a list of structs takes a level for
+// its elements, as C++ getStructElement does.
+test "a primitive list read as structs at the nesting limit fails" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const rec = try mb.init_root(v1.Record);
+    (try rec.init_small(3)).set(2, 5);
+    const segs = [_][]const u8{mb.segment(0)};
+    var mr = try capnp.MessageReader.init(&segs, .{ .nesting_limit = 2 });
+    const p = (try mr.get_root(v1.Record))._r.get_pointer(3);
+    try testing.expectError(error.NestingLimitExceeded, capnp.read_list(v1.Item, p, null));
 }
