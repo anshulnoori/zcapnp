@@ -738,7 +738,6 @@ pub const MessageBuilder = struct {
             if (self.grow) self.next_size = @min(self.next_size *| 2, max_grown_words);
         }
         assert(seg_words(seg.bytes) >= min_words);
-        @memset(seg.bytes, 0);
         self.segments.appendAssumeCapacity(seg);
         return @intCast(self.segments.items.len - 1);
     }
@@ -757,6 +756,10 @@ pub const MessageBuilder = struct {
         const s = &self.segments.items[seg];
         const at = s.used_words;
         s.used_words += size_words;
+        // Zeroes only what is handed out, as the C++ builder does with a
+        // segment it allocates: a message slot's 8 KiB first segment would
+        // otherwise be zeroed whole for every small message.
+        @memset(word_slice(@as([]u8, s.bytes), at, size_words), 0);
         return .{ .seg = seg, .word = at };
     }
 
