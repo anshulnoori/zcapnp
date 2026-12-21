@@ -106,7 +106,14 @@ const Pair = struct {
         var server_options = options;
         server_options.bootstrap = bootstrap_server;
         try pair.server.start(io, driver, server_options, &pair.actors);
-        try pair.client.start(io, driver, options, &pair.actors);
+        pair.client.start(io, driver, options, &pair.actors) catch |err| {
+            pair.server.stop(io);
+            pair.actors.cancel(io);
+            pair.server.deinit();
+            return err;
+        };
+        // Otherwise the actors run on after the test's frame is gone.
+        errdefer pair.deinit(io);
         const a, const b = try loopback(io);
         pair.server_session = try pair.server.attach(io, &pair.connections, b);
         pair.client_session = try pair.client.attach(io, &pair.connections, a);
@@ -2112,6 +2119,12 @@ const Raw = struct {
         var o = options;
         o.bootstrap = bootstrap;
         try raw.node.start(io, driver, o, &raw.actors);
+        errdefer {
+            raw.node.stop(io);
+            raw.connections.cancel(io);
+            raw.actors.cancel(io);
+            raw.node.deinit();
+        }
         try raw.connect(io);
     }
 
