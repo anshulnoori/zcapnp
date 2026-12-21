@@ -5939,10 +5939,14 @@ test "the io_uring driver opens more connections at once than its ring holds" {
     try driver.init(&vat, testing.allocator);
     defer driver.deinit();
     var peers: [n]Io.net.Stream = undefined;
+    // One listener: one per connection leaves hundreds of ports in
+    // TIME_WAIT each run, and later runs then fail with AddressInUse.
+    var address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
     for (&peers) |*peer| {
-        const a, const b = try loopback(io);
-        peer.* = a;
-        _ = try driver.attach(io, b);
+        peer.* = try listener.socket.address.connect(io, .{ .mode = .stream });
+        _ = try driver.attach(io, try listener.accept(io));
     }
     defer for (peers) |peer| peer.close(io);
     // Every `.open` waits in the inbox: the loop's first turn queues a read
