@@ -7577,3 +7577,27 @@ test "a cut exception reason stays valid UTF-8" {
     try testing.expect(std.unicode.utf8ValidateSlice(f.reason()));
     try testing.expectEqual(rpc.Vat.reason_bytes_max - 1, f.reason().len);
 }
+
+/// A peer's message of many segments, which no message a vat builds has.
+fn test_multi_segment_frame(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(Streaming, &impl));
+    defer raw.deinit(io);
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    msg.next_size = 1;
+    msg.grow = false;
+    (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try testing.expect(msg.segment_count() > 1);
+    try raw.send_message(io, &msg);
+    var reply = try raw.next_return(0);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(1, (try (try ret.get_results()).get_cap_table()).len());
+}
+
+test "a vat reads a frame of many segments" {
+    for (drivers) |driver| try test_multi_segment_frame(driver);
+}
