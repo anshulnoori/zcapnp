@@ -2291,6 +2291,8 @@ const Raw = struct {
         defer for (table.items()) |c| c.release(io);
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(question);
+        // As `rpc.c++` sends it: the peer releases param caps itself.
+        ret.set_release_param_caps(false);
         const results = try ret.init_results();
         const content = try results.get_content().init_struct(0, @intCast(caps.len));
         const descriptors = try results.init_cap_table(@intCast(caps.len));
@@ -2317,6 +2319,8 @@ const Raw = struct {
         defer for (table.items()) |c| c.release(io);
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(question);
+        // As `rpc.c++` sends it: the peer releases param caps itself.
+        ret.set_release_param_caps(false);
         const results = try ret.init_results();
         try results.get_content().set_capability(minter.client);
         const d = (try results.init_cap_table(1)).get(0);
@@ -6132,4 +6136,58 @@ fn test_send_after_shutdown(driver: Driver) !void {
 
 test "a call sent after shutdown fails" {
     for (drivers) |driver| try test_send_after_shutdown(driver);
+}
+
+/// The peer returns a call with `releaseParamCaps`, true by default and
+/// what a Level 0 peer sends: the vat releases the export the params added,
+/// as `rpc.c++` releases `paramExports`, so the peer's own `Release` of it
+/// is then a violation.
+fn test_release_param_caps(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: MoreStuff.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    const local = try raw.node.vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    var request = try client.call_foo(io);
+    try (try request.params()).set_cap(.{ .raw = local });
+    local.release(io);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    var call_message = try raw.next_kind(.call);
+    const question, const exported = blk: {
+        defer call_message.deinit();
+        const call = try (try call_message.get_root(rpc.wire.Message)).get_call();
+        const caps = try (try call.get_params()).get_cap_table();
+        try testing.expectEqual(1, caps.len());
+        break :blk .{ call.get_question_id(), caps.get(0).get_sender_hosted() };
+    };
+    {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(question);
+        _ = try (try ret.init_results()).get_content().init_struct(0, 0);
+        try testing.expect(ret.get_release_param_caps());
+        try raw.send_message(io, &msg);
+    }
+    _ = try promise.wait(io);
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const release = try (try msg.init_root(rpc.wire.Message)).init_release();
+    release.set_id(exported);
+    release.set_reference_count(1);
+    try raw.send_message(io, &msg);
+    try raw.expect_violation(io, 9);
+}
+
+test "a Return with releaseParamCaps releases the params' exports" {
+    for (drivers) |driver| try test_release_param_caps(driver);
 }

@@ -624,7 +624,9 @@ const PromiseEntry = struct {
         /// A `takeFromOtherQuestion` named this answer.
         taken: bool = false,
     } = null,
-    /// The params of a call a local server is running.
+    /// The params of a call a local server is running, or of a question
+    /// whose params hold capabilities, until its `Return`: see
+    /// `question_params_done`.
     params: u32 = none,
     /// Until the result comes, a slot whose results hold the capabilities
     /// pipelines resolve to: see `pipeline_start`.
@@ -3261,6 +3263,7 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
     const slot = &vat.slots[index];
     const p_index = slot.promise.index;
     const redirect = vat.redirects(session, p_index);
+    const caps = slot.caps.count > 0;
     vat.write_call(session, index, p_index, redirect) catch |err| {
         return vat.fail_call(index, .from_error(err));
     };
@@ -3270,8 +3273,37 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
     vat.client_unref(slot.target);
     slot.target = .{};
     vat.promise_routed(p_index);
+    // The question keeps params that exported capabilities, which its
+    // `Return` may release.
+    if (caps) vat.promises[p_index].params = index else vat.slot_unref(index);
     vat.promise_unref(p_index);
-    vat.slot_unref(index);
+}
+
+/// The peer answered question `index`: drops the params it kept, and with
+/// `release`, the export references their cap table added, as `rpc.c++`
+/// releases `paramExports` on `Return.releaseParamCaps`.
+fn question_params_done(vat: *Vat, session: u16, index: u32, release: bool) Violation!void {
+    const p = &vat.promises[index];
+    if (p.params == none) return;
+    const slot = p.params;
+    p.params = none;
+    defer vat.slot_unref(slot);
+    if (!release) return;
+    const root = vat.slots[slot].builder.get_root(wire.Message) catch unreachable;
+    const payload = (root.get_call() catch unreachable).get_params() catch unreachable;
+    const caps = payload.get_cap_table() catch unreachable;
+    for (0..caps.len()) |i| {
+        const d = caps.get(@intCast(i));
+        const id = switch (d.which()) {
+            .sender_hosted => d.get_sender_hosted(),
+            .sender_promise => d.get_sender_promise(),
+            else => continue,
+        };
+        if (vat.export_refs(session, id) == 0) {
+            return vat.violate("releaseParamCaps for a capability already released");
+        }
+        vat.export_unref(session, id, 1);
+    }
 }
 
 /// Whether question `index`, about to go to the peer on `session`, is a
@@ -3802,6 +3834,7 @@ fn handle_return(
         },
         else => {},
     }
+    try vat.question_params_done(session, q, ret.get_release_param_caps());
     switch (ret.which()) {
         .results => {
             const results = try ret.get_results();
@@ -3980,6 +4013,8 @@ fn handle_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) (Error 
     const held = vat.promises[q].refs.load(.acquire) > 0;
     if (held) vat.promise_ref(q);
     defer if (held) vat.promise_unref(q);
+    // The peer never took the call's capabilities, so it releases none.
+    try vat.question_params_done(session, q, true);
     vat.question_returned(q, true);
     if (wanted) vat.complete(q, none, .init(.unimplemented, "the peer does not implement calls"));
 }
