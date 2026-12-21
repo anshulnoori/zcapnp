@@ -910,3 +910,19 @@ test "limits: canonicalize spends one nesting level per list, as in C++" {
         try testing.expect(try msg.reader.is_canonical(gpa));
     }
 }
+
+// C++ totalSize gives back what it read, since the copy reads it again: a
+// message within the traversal limit canonicalizes.
+test "limits: canonicalize charges the traversal limit once, as in C++" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const root = try (try mb.root_pointer()).init_struct(0, 1);
+    const data: [600 * 8]u8 = @splat(0xab);
+    try root.get_pointer(0).set_data(&data);
+    const bytes = try frame(&mb);
+    defer gpa.free(bytes);
+    var r: std.Io.Reader = .fixed(bytes);
+    var msg = try capnp.read_message(gpa, &r, .{ .traversal_limit_words = 1000 });
+    defer msg.deinit();
+    try testing.expect(try msg.reader.is_canonical(gpa));
+}
