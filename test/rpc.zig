@@ -2712,11 +2712,10 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
             if (f.closed) break;
         }
         if (!f.closed) f.sync() catch {};
-        // Only its bootstrap may stay, once the server lets go of what
-        // `hold` gave it.
-        r.impl.held.release(io);
-        r.impl.held = .{};
-        try expect_freed_on_disconnect(io, &r);
+        expect_freed_on_disconnect(io, &r) catch |err| {
+            std.debug.print("fuzz seed {d} on {t}\n", .{ seed, driver });
+            return err;
+        };
     }
 }
 
@@ -3136,6 +3135,12 @@ fn expect_freed_on_disconnect(io: Io, r: *RawMoreStuff) !void {
     while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
     // Methods still running fail now that their peer is gone.
     try r.impl.tasks.await(io);
+    // Only its bootstrap may stay, once the server lets go of what `hold`
+    // gave it: last, since a `hold` that waited on a deferred call runs
+    // once that call finishes.
+    _ = try vat.sync(io);
+    r.impl.held.release(io);
+    r.impl.held = .{};
     const u = try vat.sync(io);
     const freed: rpc.Vat.Usage = .{
         .clients = 1,
