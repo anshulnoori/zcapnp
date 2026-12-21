@@ -737,8 +737,9 @@ slots: []Slot,
 slots_free: SlotStack,
 /// Slots the actor freed, which it takes back first: on a server most
 /// slots then never leave the actor's core. Spilled to `slots_free` when
-/// full and after each batch of commands, so a task waiting for a slot
-/// waits no longer than the batch. Actor only.
+/// full, which can happen in the middle of a batch, and after each batch of
+/// commands, so a task waiting for a slot waits no longer than the batch.
+/// Actor only.
 slots_cache: [slots_cache_max]u32 = undefined,
 slots_cached: u32 = 0,
 /// Probes, named in lists by `slots.len` plus their index.
