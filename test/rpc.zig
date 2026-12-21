@@ -1238,6 +1238,62 @@ const RawMoreStuff = struct {
     }
 };
 
+/// A task released an import's last reference, and before it queued the
+/// node the peer sent the import again and the actor revived it, then
+/// dropped it again and freed it. The task then queued a freed node, which
+/// crashed the actor. The test runs the two halves of `client_release`
+/// with the actor's work in between, as the race does.
+fn test_release_races_a_revive(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    const vat = &r.raw.node.vat;
+    const before = try r.raw.sync(io, 0);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var held = try r.raw.next_return(1);
+    held.deinit();
+    try r.raw.send_finish(io, 1, false);
+    _ = try r.raw.sync(io, 0);
+    // The server's copy is now the import's only reference.
+    const client = r.impl.held;
+    r.impl.held = .{};
+    try testing.expect(vat.client_release_ref(client));
+    // The actor revives the import for the echo, and frees it once the
+    // echo is finished.
+    try r.call(io, .{
+        .question = 2,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(2);
+    echoed.deinit();
+    try r.raw.send_finish(io, 2, false);
+    _ = try r.raw.sync(io, 0);
+    vat.client_queue_drop(io, client.index);
+    const after = try r.raw.sync(io, 0);
+    try testing.expectEqual(before.clients, after.clients);
+    // Both references the peer sent come back in one `Release`.
+    while (true) {
+        var m = (try r.raw.next()) orelse return error.TestUnexpectedResult;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() != .release) continue;
+        const release = try root.get_release();
+        try testing.expectEqual(7, release.get_id());
+        try testing.expectEqual(2, release.get_reference_count());
+        break;
+    }
+}
+
 /// Review blocker 1: a `Resolve` must not resolve a promise to itself, nor
 /// resolve an import that is not a promise (`rpc.c++` aborts on both).
 fn test_resolve_to_itself_or_of_a_non_promise(driver: Driver) !void {
@@ -2518,6 +2574,10 @@ test "untrusted peer: call to an unknown import" {
 
 test "untrusted peer: release of an unknown export" {
     for (drivers) |driver| try test_untrusted_peer_release_of_an_unknown_export(driver);
+}
+
+test "release races a revive" {
+    for (drivers) |driver| try test_release_races_a_revive(driver);
 }
 
 test "Finish releases result caps" {

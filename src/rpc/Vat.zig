@@ -66,6 +66,9 @@ pub const record_bytes_max = 512;
 const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
+const refs_queued: u32 = 1 << 31;
+const refs_count_mask: u32 = refs_queued - 1;
+const refs_free: u32 = std.math.maxInt(u32);
 /// How long a task waiting for a result spins before it sleeps, longer
 /// than a round trip on a local connection, and the average wait past which
 /// it does not spin at all: a spin that ends before the result lands pays
@@ -352,10 +355,13 @@ const SegmentAllocator = struct {
 /// actor changes it or frees it.
 const ClientEntry = struct {
     generation: u32 = 0,
-    refs: std.atomic.Value(u32) = .init(0),
-    /// Whether the node waits in `dropped`: a task released its last
-    /// reference. The actor frees it there, if no reference came back.
-    drop_queued: std.atomic.Value(bool) = .init(false),
+    /// References in the low bits, and `refs_queued`: the node waits in
+    /// `dropped`, where a task put it after releasing its last reference;
+    /// the actor frees it there if none came back. A free node holds
+    /// `refs_free`. One atomic, so a task that queues the node and the
+    /// actor that frees it each change it from exactly zero, and only one
+    /// of them can.
+    refs: std.atomic.Value(u32) = .init(refs_free),
     kind: Kind = .free,
     /// Whether a call went out through this client while it was a promise,
     /// which makes its resolution wait for an embargo.
@@ -1141,19 +1147,31 @@ fn check_client(vat: *Vat, c: Client) void {
 pub fn client_dup(vat: *Vat, c: Client) void {
     vat.check_client(c);
     const before = vat.clients[c.index].refs.fetchAdd(1, .monotonic);
-    assert(before > 0);
+    assert(before & refs_count_mask > 0);
 }
 
 /// Drops a reference. Any task, the actor included.
 pub fn client_release(vat: *Vat, io: Io, c: Client) void {
+    if (vat.client_release_ref(c)) vat.client_queue_drop(io, c.index);
+}
+
+/// The first half of `client_release`: drops the reference, and returns
+/// whether it was the last one and the node is not queued yet. Public so a
+/// test can run the actor between the halves.
+pub fn client_release_ref(vat: *Vat, c: Client) bool {
     vat.check_client(c);
-    const e = &vat.clients[c.index];
-    const before = e.refs.fetchSub(1, .acq_rel);
-    assert(before > 0);
-    if (before > 1) return;
-    // Queued once: the actor may give it a reference again meanwhile.
-    if (e.drop_queued.swap(true, .acq_rel)) return;
-    vat.dropped.putOneUncancelable(io, c.index) catch unreachable; // Never closed.
+    const before = vat.clients[c.index].refs.fetchSub(1, .acq_rel);
+    assert(before & refs_count_mask > 0);
+    return before == 1;
+}
+
+/// The second half: queues the node for the actor, unless meanwhile the
+/// actor gave it a reference again, or took it back and freed it, which
+/// both change its count from zero.
+pub fn client_queue_drop(vat: *Vat, io: Io, index: u32) void {
+    const e = &vat.clients[index];
+    if (e.refs.cmpxchgStrong(0, refs_queued, .acq_rel, .monotonic) != null) return;
+    vat.dropped.putOneUncancelable(io, index) catch unreachable; // Never closed.
     // A full inbox needs no nudge: the actor drains `dropped` after every
     // batch of commands.
     _ = vat.inbox.putUncancelable(io, &.{.dropped}, 0) catch return;
@@ -1168,7 +1186,8 @@ pub fn drain_dropped(vat: *Vat) void {
         const n = vat.dropped.getUncancelable(vat.io, &batch, 0) catch unreachable;
         if (n == 0) return;
         for (batch[0..n]) |index| {
-            vat.clients[index].drop_queued.store(false, .release);
+            const before = vat.clients[index].refs.fetchAnd(~refs_queued, .acq_rel);
+            assert(before & refs_queued != 0);
             vat.client_maybe_free(index);
         }
         vat.run_aborts();
@@ -1184,7 +1203,7 @@ fn client_unref(vat: *Vat, c: Client) void {
 
 fn client_unref_index(vat: *Vat, index: u32) void {
     const before = vat.clients[index].refs.fetchSub(1, .acq_rel);
-    assert(before > 0);
+    assert(before & refs_count_mask > 0);
     if (before == 1) vat.client_maybe_free(index);
 }
 
@@ -1193,21 +1212,23 @@ fn client_unref_index(vat: *Vat, index: u32) void {
 /// when it looks. Actor only.
 fn client_revive(vat: *Vat, index: u32) Client {
     assert(vat.clients[index].kind != .free);
-    _ = vat.clients[index].refs.fetchAdd(1, .monotonic);
+    const before = vat.clients[index].refs.fetchAdd(1, .acq_rel);
+    assert(before != refs_free);
     return vat.client_handle(index);
 }
 
 /// Frees the node if nothing refers to it and it does not wait in
-/// `dropped`, where the actor looks again. Actor only.
+/// `dropped`, where the actor looks again. A task between the halves of
+/// `client_release` then finds it taken and queues nothing. Actor only.
 fn client_maybe_free(vat: *Vat, index: u32) void {
     const e = &vat.clients[index];
-    if (e.refs.load(.acquire) > 0 or e.drop_queued.load(.acquire)) return;
+    if (e.refs.cmpxchgStrong(0, refs_free, .acq_rel, .monotonic) != null) return;
     vat.client_unref_zero(index);
 }
 
 fn client_dup_index(vat: *Vat, index: u32) Client {
     const before = vat.clients[index].refs.fetchAdd(1, .monotonic);
-    assert(before > 0);
+    assert(before & refs_count_mask > 0 and before != refs_free);
     return vat.client_handle(index);
 }
 
@@ -1223,8 +1244,7 @@ fn client_new(vat: *Vat, kind: ClientEntry.Kind) ?u32 {
 fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     const e = &vat.clients[index];
     assert(e.kind == .free);
-    assert(e.refs.load(.monotonic) == 0);
-    assert(!e.drop_queued.load(.monotonic));
+    assert(e.refs.load(.monotonic) == refs_free);
     e.kind = kind;
     e.refs.store(1, .monotonic);
     e.received_call = false;
@@ -1279,7 +1299,7 @@ fn resolve_pipelines(vat: *Vat, index: u32) void {
 /// The last reference is gone: frees the entry and what it held.
 fn client_unref_zero(vat: *Vat, index: u32) void {
     const e = &vat.clients[index];
-    assert(e.refs.load(.acquire) == 0);
+    assert(e.refs.load(.acquire) == refs_free);
     assert(e.queued.is_empty());
     assert(e.embargo == null);
     // Every export holds a reference.
