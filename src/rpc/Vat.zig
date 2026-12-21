@@ -77,8 +77,13 @@ const list_bytes_control = 256;
 const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
-/// Spins of a task waiting for a result before it sleeps: about 20 µs.
-const spin_count = 4096;
+/// How long a task waiting for a result spins before it sleeps, and the
+/// average wait past which it does not spin at all: results that come
+/// later are not worth a core's time, as at one call a millisecond.
+const spin_ns_max = 20 * std.time.ns_per_us;
+const spin_wait_ns_max = 100 * std.time.ns_per_us;
+/// Spins between looks at the clock.
+const spin_check_count = 64;
 
 comptime {
     assert(reason_bytes_max + 128 < control_bytes);
@@ -402,8 +407,18 @@ wake: ?struct { ctx: *anyopaque, function: *const fn (ctx: *anyopaque) void } = 
 promise_exports_pending: u32 = 0,
 /// The bootstrap capability's client, made on first use and held by the vat.
 bootstrap_client: u32 = none,
-/// Whether waiting tasks spin before they sleep: only with several cores.
+/// Whether waiting tasks may spin before they sleep. A driver whose actor
+/// runs on a thread of its own sets it, when the process has a core for
+/// that thread and one for the waiting task.
 spin: bool = false,
+/// Recent waits for results that were not done yet, in nanoseconds: a
+/// moving average that tasks update without ordering, as a hint.
+wait_ns: std.atomic.Value(u32) = .init(0),
+/// Promises completed this turn whose waiters wake at its end, together:
+/// a woken task then finds the rest of the batch done instead of sleeping
+/// again for each result.
+wakes: []Handle = &.{},
+wakes_count: u32 = 0,
 /// Frames queued for every peer, and frames handled from them.
 frames_sent: u64 = 0,
 frames_received: u64 = 0,
@@ -459,7 +474,6 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .dropped = undefined,
     };
     errdefer vat.arena.deinit();
-    vat.spin = (std.Thread.getCpuCount() catch 1) > 1;
     const a = vat.arena.allocator();
     try vat.init_slots(a);
     vat.clients = try a.alloc(ClientEntry, options.clients_max);
@@ -468,6 +482,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     vat.promises = try a.alloc(PromiseEntry, options.promises_max);
     @memset(vat.promises, .{});
     vat.promise_free = try free_list(u32, a, io, 0, options.promises_max);
+    vat.wakes = try a.alloc(Handle, options.promises_max);
     vat.inbox = .init(try a.alloc(Command, options.inbox_count));
     vat.dropped = .init(try a.alloc(u32, options.clients_max));
     vat.wire_pipelines = try .initCapacity(a, options.clients_max);
@@ -648,7 +663,28 @@ pub fn sync(vat: *Vat, io: Io) Error!Usage {
     return s.usage;
 }
 
+fn wake_later(vat: *Vat, index: u32) void {
+    // A promise reused within a turn can take a second entry.
+    if (vat.wakes_count == vat.wakes.len) vat.flush_wakes();
+    vat.wakes[vat.wakes_count] = vat.promise_handle(index);
+    vat.wakes_count += 1;
+}
+
+/// Wakes the tasks waiting for results completed since the last call.
+/// Actor only; drivers call it before they wait for more work.
+pub fn flush_wakes(vat: *Vat) void {
+    for (vat.wakes[0..vat.wakes_count]) |h| {
+        const p = &vat.promises[h.index];
+        // Freed since, so nobody waits for it.
+        if (p.generation != h.generation or p.state != .done) continue;
+        p.event.set(vat.io);
+    }
+    vat.wakes_count = 0;
+}
+
 fn count_usage(vat: *Vat, barrier: *Sync) void {
+    // What the actor did before the barrier is visible after it.
+    vat.flush_wakes();
     const u = &barrier.usage;
     u.frames_sent = vat.frames_sent;
     u.frames_received = vat.frames_received;
@@ -1261,20 +1297,34 @@ pub const RawPromise = struct {
         const vat = self.vat;
         vat.check_promise(self.handle);
         const p = &vat.promises[self.handle.index];
-        // A result often lands within microseconds. Spinning that long
-        // first spares the actor a futex wake for each result, which only
-        // pays while another core runs the actor.
-        if (vat.spin) {
-            for (0..spin_count) |_| {
-                if (p.event.isSet()) break;
-                std.atomic.spinLoopHint();
-            }
-        }
-        try p.event.wait(io);
+        if (!p.event.isSet()) try wait_slow(vat, io, &p.event);
         assert(p.state == .done);
         if (p.failed) return p.failure.to_error();
         if (p.result == none) return .{ .reader = null };
         return .{ .reader = vat.slots[p.result].reader };
+    }
+
+    /// Waits for a result that is not done yet. A result often lands within
+    /// microseconds: spinning that long first spares the actor a futex wake,
+    /// while another core runs it and recent waits were that short.
+    fn wait_slow(vat: *Vat, io: Io, event: *Io.Event) Io.Cancelable!void {
+        const start = Io.Clock.awake.now(io).nanoseconds;
+        const average = vat.wait_ns.load(.monotonic);
+        if (vat.spin and average <= spin_wait_ns_max) {
+            spin: while (true) {
+                for (0..spin_check_count) |_| {
+                    if (event.isSet()) break :spin;
+                    std.atomic.spinLoopHint();
+                }
+                if (Io.Clock.awake.now(io).nanoseconds - start >= spin_ns_max) break;
+            }
+        }
+        try event.wait(io);
+        const waited: u64 = @intCast(@max(0, Io.Clock.awake.now(io).nanoseconds - start));
+        const sample: u32 = @intCast(@min(waited, std.math.maxInt(u32)));
+        // An average over about the last eight waits.
+        const next = @as(i64, average) + @divTrunc(@as(i64, sample) - average, 8);
+        vat.wait_ns.store(@intCast(next), .monotonic);
     }
 
     pub fn failure(self: RawPromise) ?*const Failure {
@@ -1612,7 +1662,7 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
         p.params = none;
     }
     if (p.answer != null) vat.send_return(index);
-    p.event.set(vat.io);
+    vat.wake_later(index);
     vat.redeliver(&p.queued);
     vat.resolve_exports(index);
     // Resolving the pipelines drops their references to the promise.

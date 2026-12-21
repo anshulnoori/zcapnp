@@ -27,6 +27,7 @@ pub fn run(vat: *Vat) Io.Cancelable!void {
         assert(n > 0);
         for (batch[0..n]) |command| vat.apply(command);
         vat.drain_dropped();
+        vat.flush_wakes();
     }
 }
 

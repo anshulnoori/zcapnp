@@ -108,6 +108,11 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
         .event_fd = @intCast(rc),
     };
     vat.wake = .{ .ctx = driver, .function = wake };
+    // The loop has a thread of its own, so a task waiting for a result may
+    // spin while it runs on another core. With every thread pinned to one
+    // core, spinning would only delay the loop. The std.Io driver's tasks
+    // need the cores more than its waiters would gain.
+    vat.spin = (std.Thread.getCpuCount() catch 1) > 1;
 }
 
 pub fn deinit(driver: *UringDriver) void {
@@ -168,6 +173,11 @@ pub fn run(driver: *UringDriver) !void {
     while (true) {
         driver.apply_commands();
         for (driver.connections, 0..) |*c, i| try driver.step(&ring, c, @intCast(i));
+        // Results completed this turn wake their tasks together, so a task
+        // woken for the first finds the rest done instead of sleeping again
+        // for each: on a core it shares with this loop, the wake would hand
+        // it the core after every result.
+        vat.flush_wakes();
         // `step` closes connections, so this follows it: nothing would wake
         // the ring once the last one closed.
         if (driver.stopping and driver.all_free()) return;
