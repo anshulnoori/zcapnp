@@ -355,3 +355,24 @@ test "initializing a group resets its union, as C++ does" {
     const group = root.init_union0();
     try testing.expectEqual(0, @backingInt(group.which()));
 }
+
+// the canonical size of a struct list is the largest element's, not
+// the last one's: a pointer only the first element has must survive.
+test "canonicalize keeps a pointer only an early list element has" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const root = try mb.init_root(t.TestAllTypes);
+    const l = try root.init_struct_list(2);
+    try l.get(0).set_text_field("kept");
+    l.get(1).set_int32_field(7);
+    const segs = [_][]const u8{mb.segment(0)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    const out = try capnp.canonicalize(gpa, mr.root());
+    defer gpa.free(out);
+    const out_segs = [_][]const u8{out};
+    var canon = try capnp.MessageReader.init(&out_segs, .{});
+    const r = try canon.get_root(t.TestAllTypes);
+    const rl = try r.get_struct_list();
+    try testing.expectEqualStrings("kept", try rl.get(0).get_text_field());
+    try testing.expectEqual(7, rl.get(1).get_int32_field());
+}

@@ -6288,3 +6288,324 @@ fn test_many_small_objects_fill_a_slot(driver: Driver) !void {
 test "a message of many small objects fills its slot" {
     for (drivers) |driver| try test_many_small_objects_fill_a_slot(driver);
 }
+
+/// A frame one word over `message_bytes_max` is refused; the slot
+/// holds exactly `message_bytes_max` bytes.
+fn test_frame_one_word_over(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    const body_bytes = Pair.options.message_bytes_max;
+    var header: [8]u8 = @splat(0);
+    std.mem.writeInt(u32, header[4..8], body_bytes / 8, .little);
+    try raw.send(io, &header);
+    const body = try testing.allocator.alloc(u8, body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 0);
+    raw.send(io, body) catch {};
+    try drain(&raw);
+}
+
+test "a frame one word over message_bytes_max is refused" {
+    for (drivers) |driver| try test_frame_one_word_over(driver);
+}
+
+/// Releasing more references than were exported breaks the protocol.
+fn test_over_release(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    const id = try raw.bootstrap_export(io);
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const rel = try (try msg.init_root(rpc.wire.Message)).init_release();
+    rel.set_id(id);
+    rel.set_reference_count(2);
+    try raw.send_message(io, &msg);
+    try raw.expect_violation(io, 1);
+}
+
+test "a release of more references than exported aborts" {
+    for (drivers) |driver| try test_over_release(driver);
+}
+
+/// A promised answer with more ops than `pipeline_ops_max`.
+fn test_pipeline_path_too_long(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    _ = try raw.bootstrap_export(io);
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+    call.set_question_id(1);
+    call.set_interface_id(TestInterface.type_id);
+    const pa = try (try call.init_target()).init_promised_answer();
+    pa.set_question_id(0);
+    const ops = try pa.init_transform(rpc.Vat.pipeline_ops_max + 1);
+    for (0..ops.len()) |i| ops.get(@intCast(i)).set_get_pointer_field(0);
+    _ = try call.init_params();
+    try raw.send_message(io, &msg);
+    try raw.expect_violation(io, 9);
+}
+
+test "a promised answer past pipeline_ops_max aborts" {
+    for (drivers) |driver| try test_pipeline_path_too_long(driver);
+}
+
+/// More sender-loopback disembargoes waiting than `calls_max`.
+fn test_too_many_disembargoes(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.never_return.id,
+    });
+    _ = try r.raw.sync(io, 1);
+    for (0..Pair.options.calls_max + 1) |i| {
+        try r.raw.send_disembargo(io, .{ .sender_loopback = .{ .question = 1, .id = @intCast(i) } });
+    }
+    try r.raw.expect_violation(io, 9);
+    if (r.impl.never) |*d| d.fail(io, .init(.failed, "test over"));
+    r.impl.never = null;
+}
+
+test "more disembargoes waiting than calls_max abort" {
+    for (drivers) |driver| try test_too_many_disembargoes(driver);
+}
+
+/// A second `Finish` for one question breaks the protocol.
+fn test_finish_twice(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.never_return.id,
+    });
+    _ = try r.raw.sync(io, 1);
+    try r.raw.send_finish(io, 1, false);
+    try r.raw.send_finish(io, 1, false);
+    try r.raw.expect_violation(io, 9);
+    if (r.impl.never) |*d| d.fail(io, .init(.failed, "test over"));
+    r.impl.never = null;
+}
+
+test "a second Finish for a question aborts" {
+    for (drivers) |driver| try test_finish_twice(driver);
+}
+
+/// A peer may lift only its own embargoes. The vat embargoes a
+/// promise of the first peer; the second peer names that embargo.
+fn test_foreign_receiver_loopback(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+    const bootstrap_b = try b.bootstrap_export(io);
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 5 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+    const a_at_b = try get_held_promise(b, io, &a.minter, bootstrap_b, 1);
+    try b.send_call(io, &a.minter, .{
+        .question = 2,
+        .target = bootstrap_b,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 6 }},
+    });
+    held = try b.next_return(2);
+    held.deinit();
+    const p2_at_a = try get_held_promise(&a.raw, io, &a.minter, a.bootstrap, 2);
+    // B calls A, which the vat forwards to the first peer.
+    try b.send_call(io, &a.minter, .{
+        .question = 3,
+        .target = a_at_b,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    _ = try a.raw.next_call();
+    // A resolves to B's capability: the vat embargoes A on the first peer.
+    try a.raw.send_resolve(io, 5, .{ .receiver_hosted = p2_at_a });
+    var d = try a.raw.next_kind(.disembargo);
+    const id = blk: {
+        defer d.deinit();
+        const dis = try (try d.get_root(rpc.wire.Message)).get_disembargo();
+        break :blk dis.get_context().get_sender_loopback();
+    };
+    // B names the first peer's embargo.
+    try b.send_disembargo(io, .{ .receiver_loopback = .{ .target = a_at_b, .id = id } });
+    try b.expect_violation(io, 9);
+}
+
+test "a peer cannot lift another peer's embargo" {
+    for (drivers) |driver| try test_foreign_receiver_loopback(driver);
+}
+
+/// D02 and the fuzzer's leak check: every slot is free once a connection
+/// that sent a refused frame is gone. `Usage.slots` cannot see a slot a
+/// driver took from the free stack and never put back.
+fn test_refused_frame_frees_its_slot(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    var header: [8]u8 = @splat(0);
+    std.mem.writeInt(u32, header[4..8], Pair.options.message_bytes_max / 8 + 1, .little);
+    try raw.send(io, &header);
+    try drain(&raw);
+    const vat = &raw.node.vat;
+    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    const u = try vat.sync(io);
+    try testing.expectEqual(0, u.slots);
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    const free = taken.items.len + vat.slots_cached;
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    try testing.expectEqual(vat.slots.len, free);
+}
+
+test "a refused frame's slot goes back" {
+    for (drivers) |driver| try test_refused_frame_frees_its_slot(driver);
+}
+
+/// A message the vat does not implement comes back as `unimplemented`.
+fn test_unimplemented_echo(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    const id = try raw.bootstrap_export(io);
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
+    provide.set_question_id(3);
+    (try provide.init_target()).set_imported_cap(id);
+    try raw.send_message(io, &msg);
+    var echo = try raw.next_kind(.unimplemented);
+    defer echo.deinit();
+    const inner = try (try echo.get_root(rpc.wire.Message)).get_unimplemented();
+    try testing.expectEqual(rpc.wire.Message.Which.provide, inner.which());
+    try testing.expectEqual(3, (try inner.get_provide()).get_question_id());
+}
+
+test "a message the vat does not implement is echoed" {
+    for (drivers) |driver| try test_unimplemented_echo(driver);
+}
+
+/// A call the peer answers with `unimplemented` fails as
+/// unimplemented.
+fn test_unimplemented_call(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(1);
+    echoed.deinit();
+    try r.raw.send_call(io, &r.minter, .{
+        .question = 2,
+        .target = 0,
+        .promised = 1,
+        .interface_id = t.TestCallOrder.type_id,
+        .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
+    });
+    const forwarded = try r.raw.next_call();
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const inner = try (try msg.init_root(rpc.wire.Message)).init_unimplemented();
+    const call = try inner.init_call();
+    call.set_question_id(forwarded);
+    try r.raw.send_message(io, &msg);
+    var ret = try r.raw.next_return(2);
+    defer ret.deinit();
+    const root = try (try ret.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.exception, root.which());
+    try testing.expectEqual(
+        rpc.wire.Exception.Type.unimplemented,
+        (try root.get_exception()).get_type(),
+    );
+}
+
+test "a call the peer does not implement fails as unimplemented" {
+    for (drivers) |driver| try test_unimplemented_call(driver);
+}
+
+/// Frames whose write failed go back to the vat. A peer resets the
+/// connection with hundreds of large frames queued for it; once the
+/// session ends every slot is free.
+fn test_failed_write_frees_slots(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 400;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: t.TestExtends.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    var promises: [400]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
+    for (&promises) |*p| {
+        const request = try client.corge(io);
+        @memset(try (try request.params()).init_data_field(40 * 1024), 7);
+        p.* = try request.send(io);
+    }
+    _ = try raw.node.vat.sync(io);
+    // Closing with unread data resets the connection, so writes fail.
+    raw.stream.close(io);
+    const spare, const other = try loopback(io);
+    other.close(io);
+    raw.stream = spare;
+    const vat = &raw.node.vat;
+    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    for (&promises) |*p| p.deinit(io);
+    client.raw.release(io);
+    const u = try vat.sync(io);
+    try testing.expectEqual(0, u.slots);
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    const free = taken.items.len + vat.slots_cached;
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    try testing.expectEqual(vat.slots.len, free);
+}
+
+test "failed writes give their slots back" {
+    for (drivers) |driver| try test_failed_write_frees_slots(driver);
+}

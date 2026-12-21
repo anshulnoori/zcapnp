@@ -581,6 +581,10 @@ fn list_ptr(offset: i32, es: u3, n: u29) u64 {
     return 1 | @as(u64, @as(u32, @bitCast(offset << 2))) | (@as(u64, es) << 32) | (@as(u64, n) << 35);
 }
 
+fn far_ptr(segment: u32, pad: u29, double: bool) u64 {
+    return 2 | (@as(u64, @intFromBool(double)) << 2) | (@as(u64, pad) << 3) | (@as(u64, segment) << 32);
+}
+
 fn expect_root_error(expected: anyerror, words: []const u64, options: capnp.ReaderOptions) !void {
     const bytes = std.mem.sliceAsBytes(words);
     const segs = [_][]const u8{bytes};
@@ -703,6 +707,7 @@ test "hostile: framing allows 511 segments, as C++ does, and no more" {
     defer gpa.free(too_many);
     r = .fixed(too_many);
     try testing.expectError(error.TooManySegments, capnp.read_message(gpa, &r, .{}));
+    try testing.expectError(error.TooManySegments, capnp.frame_size(too_many[0..8], .{}));
 }
 
 test "hostile: framing refuses absurd segment tables before allocating" {
@@ -760,4 +765,96 @@ test "hostile: random corruption of a valid message never crashes" {
     }
     // Both paths ran: some corruptions are caught, some are harmless.
     try testing.expect(outcomes[0] > 0 and outcomes[1] > 0);
+}
+
+// get_list must charge nesting. A pointer list whose only element
+// points back at the list itself nests forever.
+test "hostile: a list of pointers that contains itself hits the nesting limit" {
+    var words = [_]u64{
+        struct_ptr(0, 0, 1), // root: no data, one pointer at word 1
+        list_ptr(0, 6, 1), // pointer 0: list of 1 pointer at word 2
+        list_ptr(-1, 6, 1), // element 0: points back at word 2
+    };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    var p = (try mr.root().get_struct(null)).get_pointer(0);
+    const err = for (0..1000) |_| {
+        const l = p.get_list(.pointer, null) catch |e| break e;
+        p = l.get_pointer(0);
+    } else error.NoLimit;
+    try testing.expectEqual(error.NestingLimitExceeded, err);
+    // total_size and canonicalize recurse through the same lists.
+    mr = try capnp.MessageReader.init(&segs, .{});
+    try testing.expectError(error.NestingLimitExceeded, capnp.total_size(mr.root()));
+}
+
+// a double-far landing pad is two words; one word at the end of its
+// segment is out of bounds.
+test "hostile: a double-far landing pad cut by the segment end fails" {
+    var seg0 = [_]u64{far_ptr(1, 0, true)};
+    var seg1 = [_]u64{far_ptr(0, 0, false)};
+    const segs = [_][]const u8{ std.mem.sliceAsBytes(&seg0), std.mem.sliceAsBytes(&seg1) };
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    try testing.expectError(error.PointerOutOfBounds, mr.root().get_struct(null));
+}
+
+// the first word of a double-far landing pad must be a single far
+// pointer, as the encoding spec says.
+test "hostile: a double-far pad that is itself double-far is invalid" {
+    var seg0 = [_]u64{far_ptr(1, 0, true)};
+    var seg1 = [_]u64{ far_ptr(1, 2, true), struct_ptr(0, 0, 0), 0 };
+    const segs = [_][]const u8{ std.mem.sliceAsBytes(&seg0), std.mem.sliceAsBytes(&seg1) };
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    try testing.expectError(error.InvalidPointer, mr.root().get_struct(null));
+}
+
+// a capability index equal to the table's count names no capability.
+test "hostile: a capability index past the cap table fails" {
+    var buffer: [4]capnp.rpc.Client = @splat(.{});
+    var table: capnp.CapTable = .{ .clients = &buffer, .count = 1 };
+    var words = [_]u64{ struct_ptr(0, 0, 1), 3 | (@as(u64, 1) << 32) };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    mr.cap_table = &table;
+    const s = try mr.root().get_struct(null);
+    try testing.expectError(error.InvalidCapability, s.get_pointer(0).get_capability());
+}
+
+// the reserved bits of a capability pointer must be zero.
+test "hostile: a capability pointer with reserved bits set fails" {
+    var buffer: [1]capnp.rpc.Client = @splat(.{});
+    var table: capnp.CapTable = .{ .clients = &buffer, .count = 1 };
+    var words = [_]u64{ struct_ptr(0, 0, 1), 3 | (1 << 2) };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    mr.cap_table = &table;
+    const s = try mr.root().get_struct(null);
+    try testing.expectError(error.InvalidCapability, s.get_pointer(0).get_capability());
+}
+
+// parse_frame must not write past the caller's segment array.
+test "hostile: parse_frame with too small a segment array fails" {
+    var bytes: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, bytes[0..4], 1, .little); // two segments
+    std.mem.writeInt(u32, bytes[4..8], 1, .little);
+    std.mem.writeInt(u32, bytes[8..12], 1, .little);
+    var segments: [1][]const u8 = undefined;
+    try testing.expectError(error.TooManySegments, capnp.parse_frame(&bytes, &segments, .{}));
+}
+
+// unpack refuses a run that continues past the words asked for.
+test "hostile: unpack refuses a zero run past the end" {
+    const packed_bytes = [_]u8{ 0, 5 }; // one zero word, then five more
+    var r: std.Io.Reader = .fixed(&packed_bytes);
+    var out: [8]u8 = undefined;
+    try testing.expectError(error.InvalidPackedInput, capnp.unpack(&r, &out));
+}
+
+// a zero run holds up to 255 further words, as in C++.
+test "hostile: pack writes the longest zero run C++ writes" {
+    const zeros: [300 * 8]u8 = @splat(0);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try capnp.pack(&out.writer, &zeros);
+    try testing.expectEqualSlices(u8, &.{ 0, 255, 0, 43 }, out.written());
 }
