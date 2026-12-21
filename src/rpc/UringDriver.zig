@@ -505,42 +505,46 @@ fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
             return driver.refuse(c, session);
         }) orelse return;
         if (size > c.read_bytes) return;
-        // Part of the next frame came with this one: move it to a new slot,
-        // so this one holds exactly one frame.
+        // Part of the next frame came with this one: keep the buffer, and
+        // move the frames after this one out of it one at a time.
         const tail = c.read_bytes - size;
         const slot = c.read_slot;
-        var next: u32 = none;
+        c.read_slot = none;
+        c.read_bytes = 0;
         if (tail > 0) {
-            next = take_slot(vat) orelse {
-                // Out of slots: deliver the frame now, and keep the buffer
-                // until a slot frees up to move the tail to.
-                vat.slot_hold(slot);
-                c.tail_slot = slot;
-                c.tail_start = size;
-                c.tail_bytes = tail;
-                c.read_slot = none;
-                c.read_bytes = 0;
-                return vat.apply(.{ .frame = .{ .session = session, .slot = slot } });
-            };
-            @memcpy(vat.slot_bytes(next)[0..tail], bytes[size..][0..tail]);
+            vat.slot_hold(slot);
+            c.tail_slot = slot;
+            c.tail_start = size;
+            c.tail_bytes = tail;
         }
-        c.read_slot = next;
-        c.read_bytes = tail;
         vat.apply(.{ .frame = .{ .session = session, .slot = slot } });
+        if (tail > 0) return driver.move_tail(c, session);
     }
 }
 
-/// Moves a tail left in a held slot to a fresh slot, once one is free.
+/// Moves what is left in a held slot to fresh slots, once they are free: a
+/// whole frame with more after it alone, so each byte moves once, and the
+/// rest into the read slot.
 fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
     const vat = driver.vat;
-    assert(c.read_slot == none);
-    const next = take_slot(vat) orelse return; // Retried next turn.
-    const held = vat.slots[c.tail_slot].bytes;
-    @memcpy(vat.slot_bytes(next)[0..c.tail_bytes], held[c.tail_start..][0..c.tail_bytes]);
-    c.read_slot = next;
-    c.read_bytes = c.tail_bytes;
-    driver.release_tail(c);
-    driver.deliver_frames(c, session);
+    while (c.tail_slot != none and c.state == .open) {
+        assert(c.read_slot == none);
+        const next = take_slot(vat) orelse return; // Retried next turn.
+        const held = vat.slots[c.tail_slot].bytes[c.tail_start..][0..c.tail_bytes];
+        const size = (vat.frame_bytes(held) catch null) orelse held.len;
+        if (size < held.len and vat.read_allowed(session)) {
+            @memcpy(vat.slot_bytes(next)[0..size], held[0..size]);
+            c.tail_start += @intCast(size);
+            c.tail_bytes -= @intCast(size);
+            vat.apply(.{ .frame = .{ .session = session, .slot = next } });
+            continue;
+        }
+        @memcpy(vat.slot_bytes(next)[0..held.len], held);
+        c.read_slot = next;
+        c.read_bytes = @intCast(held.len);
+        driver.release_tail(c);
+        return driver.deliver_frames(c, session);
+    }
 }
 
 fn release_tail(driver: *UringDriver, c: *Connection) void {
