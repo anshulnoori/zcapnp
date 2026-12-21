@@ -183,6 +183,9 @@ pub fn run(driver: *UringDriver) !void {
     while (true) {
         driver.apply_commands();
         for (driver.connections, 0..) |*c, i| try driver.step(&ring, c, @intCast(i));
+        // Slots this turn freed reach tasks waiting for one before the loop
+        // sleeps.
+        vat.slots_spill();
         // Results completed this turn wake their tasks together, so a task
         // woken for the first finds the rest done instead of sleeping again
         // for each: on a core it shares with this loop, the wake would hand
@@ -320,7 +323,7 @@ fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16
 }
 
 fn take_slot(vat: *Vat) ?u32 {
-    return vat.slots_free.try_take(vat.io);
+    return vat.try_take_big();
 }
 
 /// Gathers the frames waiting in the outbox into one write. After a write

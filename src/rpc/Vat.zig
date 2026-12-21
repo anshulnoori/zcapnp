@@ -66,6 +66,8 @@ pub const record_bytes_max = 512;
 const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
+/// Slots the actor keeps free for itself: see `Vat.slots_cache`.
+const slots_cache_max = 16;
 const no_owner: u16 = std.math.maxInt(u16);
 /// The owner of a node a closed session's messages made.
 const orphan_owner: u16 = no_owner - 1;
@@ -315,6 +317,27 @@ pub const SlotStack = struct {
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
         stack.freed.signal(io);
+    }
+
+    /// Frees `indexes` at once, the last on top, with one swap.
+    pub fn put_all(stack: *SlotStack, io: Io, indexes: []const u32) void {
+        assert(indexes.len > 0);
+        for (indexes[1..], 0..) |index, i| {
+            assert(index < stack.below.len);
+            @atomicStore(u32, &stack.below[index], indexes[i], .monotonic);
+        }
+        const bottom = indexes[0];
+        const top = indexes[indexes.len - 1];
+        var head = stack.head.load(.monotonic);
+        while (true) {
+            @atomicStore(u32, &stack.below[bottom], @truncate(head), .monotonic);
+            const next = (head & 0xffff_ffff_0000_0000) +% (1 << 32) | top;
+            head = stack.head.cmpxchgWeak(head, next, .seq_cst, .monotonic) orelse break;
+        }
+        if (stack.waiters.load(.seq_cst) == 0) return;
+        stack.mutex.lockUncancelable(io);
+        defer stack.mutex.unlock(io);
+        stack.freed.broadcast(io);
     }
 
     fn pop(stack: *SlotStack) ?u32 {
@@ -712,6 +735,12 @@ options: Options,
 /// Slots, each for one whole message.
 slots: []Slot,
 slots_free: SlotStack,
+/// Slots the actor freed, which it takes back first: on a server most
+/// slots then never leave the actor's core. Spilled to `slots_free` when
+/// full and after each batch of commands, so a task waiting for a slot
+/// waits no longer than the batch. Actor only.
+slots_cache: [slots_cache_max]u32 = undefined,
+slots_cached: u32 = 0,
 /// Probes, named in lists by `slots.len` plus their index.
 probes: []Probe,
 probe_free: Io.Queue(u32),
@@ -1106,8 +1135,20 @@ fn take_big(vat: *Vat, io: Io) Error!u32 {
 }
 
 /// A free big slot if one is free now. Actor only.
-fn try_take_big(vat: *Vat) ?u32 {
+pub fn try_take_big(vat: *Vat) ?u32 {
+    if (vat.slots_cached > 0) {
+        vat.slots_cached -= 1;
+        return vat.slots_cache[vat.slots_cached];
+    }
     return vat.slots_free.try_take(vat.io);
+}
+
+/// Hands the slots the actor holds free to every task. Actor only, after
+/// each batch of commands.
+pub fn slots_spill(vat: *Vat) void {
+    if (vat.slots_cached == 0) return;
+    vat.slots_free.put_all(vat.io, vat.slots_cache[0..vat.slots_cached]);
+    vat.slots_cached = 0;
 }
 
 /// Starts building a message in a free slot, with one reference.
@@ -1194,7 +1235,9 @@ fn slot_free(vat: *Vat, index: u32) void {
     assert(slot.refs == 0 and !slot.writing);
     assert(slot.caps.count == 0);
     slot.state = .free;
-    vat.slots_free.put(vat.io, index);
+    if (vat.slots_cached == slots_cache_max) vat.slots_spill();
+    vat.slots_cache[vat.slots_cached] = index;
+    vat.slots_cached += 1;
 }
 
 /// Writes the segment table of a built message before its first segment.
