@@ -4471,18 +4471,17 @@ fn test_calls_returning_caps_past_the_limit(driver: Driver) !void {
     try expect_freed_on_disconnect(io, &r);
 }
 
-/// The vat keeps `answers_max` answers, in flight or returned and waiting
-/// for their `Finish`, over all its connections, and one connection may
-/// take them all. A call past them gets `overloaded`, and the connection
-/// stays up: holding the call back would wait for those `Finish`es, which
-/// come after it.
+/// A connection keeps `calls_max` answers of its own, in flight or returned
+/// and waiting for their `Finish`, and may take the whole shared pool. A
+/// call past both gets `overloaded`, and the connection stays up: holding
+/// the call back would wait for those `Finish`es, which come after it.
 fn test_answers_past_the_table_are_overloaded(driver: Driver) !void {
     const io = testing.io;
     var r: RawMoreStuff = undefined;
     try r.init(io, driver, Pair.options);
     defer r.deinit(io);
     // The bootstrap's answer, question 0, is one of them.
-    const kept = rpc.Vat.answers_max(Pair.options);
+    const kept = rpc.Vat.answers_per_session_max(Pair.options);
     for (1..kept + 1) |question| {
         try r.call(io, .{
             .question = @intCast(question),
@@ -4520,10 +4519,70 @@ fn test_answers_past_the_table_are_overloaded(driver: Driver) !void {
     try expect_freed_on_disconnect(io, &r);
 }
 
+/// A peer that holds the whole shared pool of answers cannot take another
+/// connection's own: that connection's bootstrap and its `calls_max` calls
+/// in flight are all answered, while the first peer's next call is
+/// `overloaded`.
+fn test_answers_of_one_peer_leave_others_their_own(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    const calls_max = Pair.options.calls_max;
+    // Its bootstrap's answer, question 0, is one of them.
+    const kept = rpc.Vat.answers_per_session_max(Pair.options);
+    for (1..kept + 1) |question| {
+        try r.call(io, .{
+            .question = @intCast(question),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        var reply = try r.raw.next_return(@intCast(question));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        const expected: rpc.wire.Return.Which = if (question < kept) .results else .exception;
+        try testing.expectEqual(expected, ret.which());
+    }
+
+    const b = try r.second(io);
+    const target = try b.bootstrap_export(io);
+    try b.send_finish(io, 0, false);
+    for (1..calls_max + 1) |question| {
+        try b.send_call(io, &r.minter, .{
+            .question = @intCast(question),
+            .target = target,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.call_foo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+    }
+    // Every call started: each calls back, and all are in flight at once.
+    var callbacks: [calls_max]u32 = undefined;
+    for (&callbacks) |*q| q.* = try b.next_call();
+    for (callbacks) |q| try b.send_return_caps(io, &r.minter, q, &.{});
+    // Their tasks end in any order.
+    for (0..calls_max) |_| {
+        var reply = try b.next_kind(.@"return");
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expect(ret.get_answer_id() >= 1 and ret.get_answer_id() <= calls_max);
+        // The callbacks' results are empty, so `call_foo` fails, but it ran.
+        if (ret.which() == .exception) {
+            const e = try ret.get_exception();
+            try testing.expect(e.get_type() != .overloaded);
+        }
+    }
+    r.second_end(io, b);
+    try expect_freed_on_disconnect(io, &r);
+}
+
 /// Review K2: a client that starts 40 calls returning capabilities, holds
 /// every response, and then calls again gets an answer with the default
 /// options, as from C++, which never refuses it. The vat kept only
 /// `2 * calls_max` answers per connection, so the call was `overloaded`.
+/// Now 40 fit the connection's own `calls_max` and the shared pool.
 fn test_fan_out_holding_responses(driver: Driver) !void {
     const io = testing.io;
     var r: RawMoreStuff = undefined;
@@ -5482,6 +5541,10 @@ test "calls returning caps past the limit" {
 
 test "fan-out holding responses" {
     for (drivers) |driver| try test_fan_out_holding_responses(driver);
+}
+
+test "answers of one peer leave others their own" {
+    for (drivers) |driver| try test_answers_of_one_peer_leave_others_their_own(driver);
 }
 
 test "answers past the table are overloaded" {

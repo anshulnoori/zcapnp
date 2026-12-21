@@ -45,10 +45,10 @@ pub const Options = struct {
     /// `Return`s it sent after the held call. The peer going ends a stall
     /// (on `IoDriver`, see `read_buffer_bytes`), and so does `shutdown`; a
     /// larger limit makes one unlikely. Returned answers stay until their
-    /// `Finish`, from a budget all connections share: `2 * sessions_max *
-    /// calls_max` answers, in flight or returned. A call past it is
-    /// answered `overloaded`. Also the promise resolutions waiting for a
-    /// loopback.
+    /// `Finish`: each connection keeps `calls_max` answers, in flight or
+    /// returned, of its own, and more from a pool of `sessions_max *
+    /// calls_max` that all connections share. A call past both is answered
+    /// `overloaded`. Also the promise resolutions waiting for a loopback.
     calls_max: u16 = 16,
     /// Capabilities on one connection, in each direction: given by the
     /// peer, and given to it.
@@ -696,7 +696,8 @@ const Session = struct {
     /// that must not overtake them.
     waiting: Ring,
     /// The peer's questions this vat answers, by id, until their `Finish`:
-    /// with every other session's, at most `answers_max`.
+    /// `calls_max` of its own, and more from the vat's shared ones: see
+    /// `answers_shared_max`.
     answers: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Answers not returned yet: at most `calls_max`, as `rpc.c++` counts
     /// a call against its flow limit until it returns.
@@ -938,8 +939,8 @@ frames_sent: u64 = 0,
 frames_received: u64 = 0,
 /// Deferred calls not finished yet: see `Usage.deferred`.
 deferred: u32 = 0,
-/// Answers of every session: see `answers_max`.
-answers_count: u32 = 0,
+/// Answers sessions keep beyond `calls_max` each: see `answers_shared_max`.
+answers_shared: u32 = 0,
 /// An answer ended on a session with parked frames: see `unpark`.
 unparks_pending: bool = false,
 /// The vat got `shutdown`: parking no longer stops a reader.
@@ -969,13 +970,26 @@ pub fn read_ahead_max(o: Options) u32 {
     return o.calls_max;
 }
 
-/// Answers the vat keeps over all sessions: those in flight, at most
-/// `calls_max` per session, and returned ones whose `Finish` has not come,
-/// which any session may take, as a client that holds many responses at
-/// once does. A call past them is answered `overloaded`: holding it back
-/// would wait for `Finish`es that come after it.
+/// Answers the vat keeps over all sessions, in flight or returned and
+/// waiting for their `Finish`: `calls_max` reserved for each session, and
+/// `answers_shared_max` more.
 pub fn answers_max(o: Options) u32 {
-    return index_count(2 * @as(u64, o.sessions_max) * o.calls_max);
+    return index_count(@as(u64, o.sessions_max) * o.calls_max + answers_shared_max(o));
+}
+
+/// Answers a session keeps beyond its `calls_max`, taken from a pool all
+/// sessions share, as a client that holds many responses at once needs.
+/// One peer can take at most this pool, never another session's own
+/// `calls_max`, so its calls in flight are never refused for another peer.
+/// A call that finds neither is answered `overloaded`: holding it back
+/// would wait for `Finish`es that come after it.
+pub fn answers_shared_max(o: Options) u32 {
+    return index_count(@as(u64, o.sessions_max) * o.calls_max);
+}
+
+/// Answers one session may keep: its own, and the whole shared pool.
+pub fn answers_per_session_max(o: Options) u32 {
+    return @as(u32, o.calls_max) + answers_shared_max(o);
 }
 
 /// Nodes a session's messages may make: imports, and pipelines and broken
@@ -1015,14 +1029,15 @@ fn index_count(count: u64) u32 {
 }
 
 /// Records a session may have unwritten, beyond its slots, from a peer
-/// that reads: a return per answer (`answers_max`), a finish per call out,
-/// a release per import and a resolve per export, a disembargo per embargo
-/// of either share, a reflection of each disembargo of a peer with as many
-/// embargoes as this vat, and a few more: 5C + 2K + 4 + `answers_max`.
+/// that reads: a return per answer (`answers_per_session_max`), a finish
+/// per call out, a release per import and a resolve per export, a
+/// disembargo per embargo of either share, a reflection of each disembargo
+/// of a peer with as many embargoes as this vat, and a few more.
 /// Records past these come from a peer that sends faster than it reads,
 /// which aborts.
 fn records_per_session(o: Options) u32 {
-    return 5 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4 + answers_max(o);
+    const c: u32 = o.calls_max;
+    return 5 * c + 2 * @as(u32, o.caps_max) + 4 + answers_per_session_max(o);
 }
 
 /// Entries a session's outbox and waiting list can hold: records are
@@ -1148,7 +1163,7 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
         .outbox_buffer = try a.alloc(u32, vat.queue_count()),
         .records = try a.alloc(Record, vat.records_count()),
     };
-    try s.answers.ensureTotalCapacity(a, answers_max(o));
+    try s.answers.ensureTotalCapacity(a, answers_per_session_max(o));
     try s.imports.ensureTotalCapacity(a, o.caps_max);
     try s.exports.ensureTotalCapacity(a, o.caps_max);
     reset_session(s);
@@ -1320,9 +1335,9 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     u.deferred = vat.deferred;
     // Clients released by tasks count as free.
     vat.drain_dropped();
-    var answers: u32 = 0;
-    for (vat.sessions) |*s| answers += s.answers.count();
-    assert(answers == vat.answers_count);
+    var shared: u32 = 0;
+    for (vat.sessions) |*s| shared += vat.answers_beyond_own(s);
+    assert(shared == vat.answers_shared);
     for (vat.sessions) |*s| {
         if (s.state != .free) u.sessions += 1;
         var at = s.parked.head;
@@ -3352,9 +3367,10 @@ fn answer_end(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
     const a = p.answer.?;
     assert(p.state == .done);
-    const removed = vat.sessions[a.session].answers.remove(a.id);
+    const s = &vat.sessions[a.session];
+    if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
+    const removed = s.answers.remove(a.id);
     assert(removed);
-    vat.answers_count -= 1;
     p.answer = null;
     vat.promise_unref(index);
 }
@@ -3629,14 +3645,21 @@ fn send_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) void {
 fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
     const s = &vat.sessions[session];
     if (s.answers.contains(id)) return vat.violate("question id already in use");
-    if (vat.answers_count >= answers_max(vat.options)) return null;
+    // Past its own, a session takes one of the shared pool.
+    const shared = s.answers.count() >= vat.options.calls_max;
+    if (shared and vat.answers_shared >= answers_shared_max(vat.options)) return null;
     const p = vat.promise_new() orelse return null;
+    if (shared) vat.answers_shared += 1;
     vat.promises[p].answer = .{ .session = session, .id = id, .sent_elsewhere = elsewhere };
     s.answers.putAssumeCapacity(id, p);
     s.answers_pending += 1;
     assert(s.answers_pending <= vat.options.calls_max);
-    vat.answers_count += 1;
     return p;
+}
+
+/// Answers `s` keeps from the shared pool.
+fn answers_beyond_own(vat: *const Vat, s: *const Session) u32 {
+    return s.answers.count() -| vat.options.calls_max;
 }
 
 fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
@@ -4579,7 +4602,7 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
         vat.promise_unref(kv.value_ptr.*);
     }
-    vat.answers_count -= s.answers.count();
+    vat.answers_shared -= vat.answers_beyond_own(s);
     s.answers.clearRetainingCapacity();
     s.answers_pending = 0;
     vat.teardown_tables(session, failure);

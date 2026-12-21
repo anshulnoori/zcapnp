@@ -176,15 +176,18 @@ refused: the call over the limit waits until one of the peer's calls
 returns, and the vat reads nothing more from that peer meanwhile, as C++'s
 `RpcSystem::setFlowLimit` stops reading. A call counts until its `Return`,
 as in C++. Returned answers stay until their `Finish`, for calls pipelined
-on them, from a budget every connection shares: `2 * sessions_max *
-calls_max` answers in flight or returned, 128 with the defaults, which one
-connection may take. A call past it is answered `overloaded`. As in C++,
-a peer can stall when every call in flight waits on it, on callbacks whose
-`Return`s it sent after the held call. Shutting the vat down ends a stall,
-and so does the peer going: the io_uring driver polls a held connection for
-it, and the std.Io driver reads ahead to see it while what the peer sent
-after the held call fits its 16 KiB read buffer. A larger `calls_max` makes
-a stall unlikely.
+on them. Each connection keeps `calls_max` answers, in flight or returned,
+of its own, and takes more from a pool of `sessions_max * calls_max` (64
+with the defaults) that all connections share, as a client that holds many
+responses at once needs. A call past both is answered `overloaded`. One
+peer can take the shared pool, never another connection's own answers.
+
+As in C++, a peer can stall when every call in flight waits on it, on
+callbacks whose `Return`s it sent after the held call. Shutting the vat
+down ends a stall, and so does the peer going: the io_uring driver polls a
+held connection for it, and the std.Io driver reads ahead to see it while
+what the peer sent after the held call fits its 16 KiB read buffer. A
+larger `calls_max` makes a stall unlikely.
 
 ## Testing
 
