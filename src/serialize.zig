@@ -255,7 +255,18 @@ const Unpacker = struct {
                 i += n * word_bytes;
             } else {
                 const tag = try u.r.takeByte();
-                for (dst[i..][0..word_bytes], 0..) |*b, bit| {
+                const word = dst[i..][0..word_bytes];
+                const buffered = u.r.buffered();
+                if (buffered.len >= word_bytes) {
+                    // The word's bytes are all buffered: one check, not eight.
+                    var n: usize = 0;
+                    for (word, 0..) |*b, bit| {
+                        const set = tag >> @intCast(bit) & 1;
+                        b.* = buffered[n] & (@as(u8, 0) -% set);
+                        n += set;
+                    }
+                    u.r.toss(n);
+                } else for (word, 0..) |*b, bit| {
                     b.* = if (tag >> @intCast(bit) & 1 == 1) try u.r.takeByte() else 0;
                 }
                 if (tag == 0) u.zero_words = try u.r.takeByte();
@@ -297,7 +308,12 @@ pub fn pack(w: *Io.Writer, bytes: []const u8) Io.Writer.Error!void {
             n += 1;
         };
         out[0] = tag;
-        try w.writeAll(out[0..n]);
+        // Copies all of `out` when it fits, a fixed size, and keeps `n`.
+        const free = w.unusedCapacitySlice();
+        if (free.len >= out.len) {
+            free[0..out.len].* = out;
+            w.advance(n);
+        } else try w.writeAll(out[0..n]);
         if (tag == 0) {
             var run_words: u8 = 0;
             while (run_words < max_run_words and i < bytes.len and
