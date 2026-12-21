@@ -63,6 +63,18 @@ pub const Options = struct {
     bootstrap: ?Server = null,
 };
 
+/// Hashes ids with a secret seed: with a known one, a peer could pick ids
+/// that share a slot and make each lookup walk all of them.
+const IdContext = struct {
+    seed: u64,
+    pub fn hash(c: IdContext, id: u32) u32 {
+        return @truncate(std.hash.Wyhash.hash(c.seed, std.mem.asBytes(&id)));
+    }
+    pub fn eql(_: IdContext, a: u32, b: u32, _: usize) bool {
+        return a == b;
+    }
+};
+
 /// Segments in one received message.
 pub const segments_per_frame_max = 32;
 /// The longest transform path of a pipelined call.
@@ -689,13 +701,13 @@ const Session = struct {
     /// The peer's questions this vat answers, by id, until their `Finish`:
     /// `calls_max` of its own, and more from the vat's shared ones: see
     /// `answers_shared_max`.
-    answers: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty,
+    answers: std.ArrayHashMapUnmanaged(u32, u32, IdContext, false) = .empty,
     /// Answers not returned yet: at most `calls_max`, as `rpc.c++` counts
     /// a call against its flow limit until it returns.
     answers_pending: u32 = 0,
     /// The node of each capability the peer exported to this vat, by the
     /// peer's export id.
-    imports: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty,
+    imports: std.ArrayHashMapUnmanaged(u32, u32, IdContext, false) = .empty,
     /// What the peer holds of each node exported to it, by node index,
     /// which is the export id.
     exports: std.AutoArrayHashMapUnmanaged(u32, Export) = .empty,
@@ -892,6 +904,8 @@ const Sync = struct {
 allocator: Allocator,
 io: Io,
 options: Options,
+/// Hashes the ids a peer chooses, keyed so it cannot choose colliding ones.
+ids: IdContext = .{ .seed = 0 },
 /// Slots, each for one whole message.
 slots: []Slot,
 slots_free: SlotStack,
@@ -1107,6 +1121,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .dropped = undefined,
     };
     comptime assert(@sizeOf(Entry) <= 160);
+    io.random(std.mem.asBytes(&vat.ids.seed));
     errdefer vat.arena.deinit();
     const a = vat.arena.allocator();
     try vat.init_slots(a);
@@ -1182,8 +1197,8 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
         .outbox_buffer = try a.alloc(u32, vat.queue_count()),
         .records = try a.alloc(Record, vat.records_count()),
     };
-    try s.answers.ensureTotalCapacity(a, answers_per_session_max(o));
-    try s.imports.ensureTotalCapacity(a, o.caps_max);
+    try s.answers.ensureTotalCapacityContext(a, answers_per_session_max(o), vat.ids);
+    try s.imports.ensureTotalCapacityContext(a, o.caps_max, vat.ids);
     try s.exports.ensureTotalCapacity(a, o.caps_max);
     reset_session(s);
 }
@@ -3550,7 +3565,7 @@ fn answer_end(vat: *Vat, index: u32) void {
     assert(p.state == .done);
     const s = &vat.sessions[a.session];
     if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
-    const removed = s.answers.swapRemove(a.id);
+    const removed = s.answers.swapRemoveContext(a.id, vat.ids);
     assert(removed);
     p.answer = null;
     vat.promise_unref(index);
@@ -3836,14 +3851,14 @@ fn send_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) void {
 /// Starts an answer: a promise a peer waits on under question `id`.
 fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
     const s = &vat.sessions[session];
-    if (s.answers.contains(id)) return vat.violate("question id already in use");
+    if (s.answers.containsContext(id, vat.ids)) return vat.violate("question id already in use");
     // Past its own, a session takes one of the shared pool.
     const shared = s.answers.count() >= vat.options.calls_max;
     if (shared and vat.answers_shared >= answers_shared_max(vat.options)) return null;
     const p = vat.promise_new() orelse return null;
     if (shared) vat.answers_shared += 1;
     vat.promises[p].answer = .{ .session = session, .id = id, .sent_elsewhere = elsewhere };
-    s.answers.putAssumeCapacity(id, p);
+    s.answers.putAssumeCapacityContext(id, p, vat.ids);
     s.answers_pending += 1;
     assert(s.answers_pending <= vat.options.calls_max);
     return p;
@@ -3965,7 +3980,7 @@ fn handle_return(
             // As in `rpc.c++`: the other call must have sent its results
             // here (`sendResultsTo.yourself`), and only one question takes
             // them. It may still be running.
-            const other = s.answers.get(ret.get_take_from_other_question()) orelse
+            const other = s.answers.getContext(ret.get_take_from_other_question(), vat.ids) orelse
                 return vat.violate("takeFromOtherQuestion names no answer");
             const o = &vat.promises[other];
             const a = &o.answer.?;
@@ -3997,7 +4012,7 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
     const s = &vat.sessions[session];
     // As in `rpc.c++`, a `Finish` for an answer that ended with a
     // `Return` marked `noFinishNeeded` is ignored, so any unknown one is.
-    const index = s.answers.get(finish.get_question_id()) orelse return;
+    const index = s.answers.getContext(finish.get_question_id(), vat.ids) orelse return;
     const p = &vat.promises[index];
     if (p.answer.?.finished) return vat.violate("finish sent twice");
     if (p.state == .pending) {
@@ -4215,7 +4230,7 @@ fn answer_client(
     const s = &vat.sessions[session];
     // As in `rpc.c++`: the answer may have ended with a `Return` marked
     // `noFinishNeeded`, which had no caps to pipeline on.
-    const answer = s.answers.get(pa.get_question_id()) orelse {
+    const answer = s.answers.getContext(pa.get_question_id(), vat.ids) orelse {
         const c = vat.client_new_for(session, .{ .broken = .init(
             .failed,
             "pipeline on a call that returned no capabilities or was finished",
@@ -4255,7 +4270,7 @@ fn read_ops(vat: *Vat, pa: wire.PromisedAnswer.Reader) (Error || Violation)!Ops 
 fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Violation)!Client {
     const s = &vat.sessions[session];
     assert(s.state == .open);
-    if (s.imports.get(id)) |c| {
+    if (s.imports.getContext(id, vat.ids)) |c| {
         const imp = &vat.clients[c].kind.import;
         imp.remote_refs = std.math.add(u32, imp.remote_refs, 1) catch
             return vat.violate("import reference count overflow");
@@ -4273,7 +4288,7 @@ fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Viol
         vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
         return .{};
     };
-    s.imports.putAssumeCapacity(id, c);
+    s.imports.putAssumeCapacityContext(id, c, vat.ids);
     return vat.client_handle(c);
 }
 
@@ -4286,7 +4301,7 @@ fn import_drop(vat: *Vat, imp: Import) void {
     // Behind calls still waiting for a question, which may name the import.
     const release: Record = .{ .release = .{ .id = imp.id, .count = imp.remote_refs } };
     vat.queue_record_ordered(imp.session, release);
-    const removed = vat.sessions[imp.session].imports.swapRemove(imp.id);
+    const removed = vat.sessions[imp.session].imports.swapRemoveContext(imp.id, vat.ids);
     assert(removed);
 }
 
@@ -4742,7 +4757,7 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
         _ => return vat.violate("unknown resolution"),
     }
     // A promise this vat already released resolves to nothing it needs.
-    const index = s.imports.get(id) orelse return vat.client_unref(resolution);
+    const index = s.imports.getContext(id, vat.ids) orelse return vat.client_unref(resolution);
     const imp = vat.clients[index].kind.import;
     // Held while it changes, even if a task just released it.
     const held = vat.client_revive(index);
@@ -4863,7 +4878,7 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     // end another of this session's answers, which `answer_end` removes.
     while (s.answers.count() > 0) {
         if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
-        const index = s.answers.pop().?.value;
+        const index = s.answers.popContext(vat.ids).?.value;
         const p = &vat.promises[index];
         p.answer = null;
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
