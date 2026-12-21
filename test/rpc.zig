@@ -5875,3 +5875,36 @@ fn test_reexported_promise_on_disconnect(driver: Driver) !void {
 test "a promise passed on breaks for its holder when its exporter goes away" {
     for (drivers) |driver| try test_reexported_promise_on_disconnect(driver);
 }
+
+/// A chain of promises the peer resolves each to the next. Dropping its
+/// head frees every link, which must not take a stack frame per link: at
+/// this length, recursion overflows a Debug build's stack.
+fn test_long_forward_chain(driver: Driver) !void {
+    const io = testing.io;
+    const links = 20_000;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.caps_max = links + 8;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 1 }},
+    });
+    var ret = try r.raw.next_return(1);
+    ret.deinit();
+    for (1..links) |i| {
+        try r.raw.send_resolve(io, @intCast(i), .{ .sender_promise = @intCast(i + 1) });
+        if (i % 512 == 0) _ = try r.raw.sync(io, 0);
+    }
+    try testing.expect((try r.raw.sync(io, 0)).clients > links);
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "a long chain of resolved promises frees without recursion" {
+    for (drivers) |driver| try test_long_forward_chain(driver);
+}

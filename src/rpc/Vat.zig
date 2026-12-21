@@ -1840,11 +1840,22 @@ fn client_revive(vat: *Vat, index: u32) Client {
 
 /// Frees the node if nothing refers to it and it does not wait in
 /// `dropped`, where the actor looks again. A task between the halves of
-/// `client_release` then finds it taken and queues nothing. Actor only.
+/// `client_release` then finds it taken and queues nothing. A freed
+/// forward drops its reference to the next node, which may free that one
+/// too: a loop, since a chain can be as long as there are nodes. Actor
+/// only.
 fn client_maybe_free(vat: *Vat, index: u32) void {
-    const e = &vat.clients[index];
-    if (e.refs.cmpxchgStrong(0, refs_free, .acq_rel, .monotonic) != null) return;
-    vat.client_unref_zero(index);
+    var at = index;
+    for (0..vat.clients.len) |_| {
+        const e = &vat.clients[at];
+        if (e.refs.cmpxchgStrong(0, refs_free, .acq_rel, .monotonic) != null) return;
+        const next = vat.client_unref_zero(at) orelse return;
+        const before = vat.clients[next].refs.fetchSub(1, .acq_rel);
+        assert(before & refs_count_mask > 0);
+        if (before != 1) return;
+        at = next;
+    }
+    unreachable;
 }
 
 fn client_dup_index(vat: *Vat, index: u32) Client {
@@ -1945,8 +1956,9 @@ fn resolve_pipelines(vat: *Vat, index: u32) void {
     while (p.pipelines != none) vat.resolve_pipeline(p.pipelines);
 }
 
-/// The last reference is gone: frees the entry and what it held.
-fn client_unref_zero(vat: *Vat, index: u32) void {
+/// The last reference is gone: frees the entry and what it held, but for
+/// the reference a forward held, whose node it returns.
+fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
     const e = &vat.clients[index];
     assert(e.refs.load(.acquire) == refs_free);
     assert(e.queued.is_empty());
@@ -1965,13 +1977,15 @@ fn client_unref_zero(vat: *Vat, index: u32) void {
             vat.pipeline_unlink(index);
             vat.promise_unref(pl.promise);
         },
-        .forward => |next| vat.client_unref_index(next),
+        .forward => {},
         // Its resolver holds a reference until it resolves it.
         .promise => unreachable,
     }
+    const next: ?u32 = if (e.kind == .forward) e.kind.forward else null;
     e.kind = .free;
     e.generation +%= 1;
     vat.client_free.putOneUncancelable(vat.io, index) catch unreachable;
+    return next;
 }
 
 /// Links a pipeline client a task made, unless it was released first.
