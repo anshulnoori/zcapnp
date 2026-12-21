@@ -217,6 +217,9 @@ fn run_client(
         try w.print("registered={}\n", .{node.uring.registered});
     }
     try w.flush();
+    // The measurement is done: exit without the teardown, whose cost and
+    // any hang in it belong to no workload.
+    std.process.exit(0);
 }
 
 fn now_ns(io: Io) i96 {
