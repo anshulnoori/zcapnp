@@ -94,7 +94,8 @@ pub const Client = struct {
 };
 
 /// Resolves a promise capability made by `new_promise`. Call `resolve` or
-/// `reject` exactly once.
+/// `reject` once: the promise keeps the first resolution, and later calls
+/// do nothing.
 pub const Resolver = struct {
     node: Client,
 

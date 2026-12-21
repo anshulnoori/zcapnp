@@ -841,6 +841,26 @@ fn client_local_server(io: Io, c: rpc.Client) rpc.Error!?rpc.Server {
     return c.local_server(io);
 }
 
+/// A resolver used again changes nothing: the first resolution stands.
+fn test_resolver_used_twice(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    const local = try vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    defer local.release(io);
+
+    const promise = try rpc.new_promise(TestInterface.Client, vat);
+    defer promise.client.raw.release(io);
+    promise.resolver.resolve(io, local);
+    promise.resolver.reject(io, .init(.failed, "too late"));
+    promise.resolver.resolve(io, .{});
+    try expect_foo(io, promise.client);
+    try testing.expectEqual(1, count.load(.monotonic));
+}
+
 /// `ReleaseOnCancel`: capabilities in a `Return` that crosses the caller's
 /// `Finish` are not leaked. The `Finish` asks the callee to release them
 /// (`releaseResultCaps`), so the caller neither imports them nor sends a
@@ -3279,6 +3299,10 @@ test "EmbargoUnwrap" {
 
 test "CapabilityServerSet" {
     for (drivers) |driver| try test_capability_server_set(driver);
+}
+
+test "resolver used twice" {
+    for (drivers) |driver| try test_resolver_used_twice(driver);
 }
 
 test "ReleaseOnCancel" {

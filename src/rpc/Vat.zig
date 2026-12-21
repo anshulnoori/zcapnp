@@ -1412,7 +1412,7 @@ pub fn promise_client(vat: *Vat) Error!Client {
 /// Resolves a promise from `promise_client` to `to`, taking the resolver's
 /// reference and one to `to`. A null `to` breaks the promise. Any task.
 pub fn promise_resolve(vat: *Vat, io: Io, node: Client, to: Client) void {
-    vat.check_client(node);
+    assert(node.vat == vat);
     vat.post_uncancelable(io, .{ .resolve = .{ .node = node, .to = to } });
 }
 
@@ -1425,10 +1425,14 @@ pub fn broken_client(vat: *Vat, failure: Failure) Error!Client {
 }
 
 fn resolve_local(vat: *Vat, node: Client, to: Client) void {
-    vat.check_client(node);
     const index = node.index;
     const e = &vat.clients[index];
-    assert(e.kind == .promise);
+    // A resolver used again: its reference went with the first use, and
+    // the first resolution stands.
+    if (e.generation != node.generation or e.kind != .promise) {
+        if (!to.is_null()) vat.client_unref(to);
+        return;
+    }
     assert(e.embargo == null);
     if (to.is_null()) {
         e.kind = .{ .broken = .init(.failed, "promise resolved to null") };
