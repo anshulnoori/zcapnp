@@ -840,8 +840,8 @@ const ReadGate = struct {
 pub const Command = union(enum) {
     /// A call built in a slot, with its target and promise set.
     call: u32,
-    /// A bootstrap, and the pipeline client on its result to link.
-    bootstrap: struct { session: u16, promise: Handle, client: Client },
+    /// A bootstrap, by the pipeline client on its result, to link.
+    bootstrap: struct { session: u16, client: Client },
     /// A pipeline client a task made, to link: see `pipeline_link`.
     link: Client,
     drop_promise: Handle,
@@ -1271,8 +1271,11 @@ pub fn apply(vat: *Vat, command: Command) void {
     switch (command) {
         .call => |slot| vat.start_call(slot),
         .bootstrap => |b| {
-            vat.start_bootstrap(b.session, b.promise.index);
-            vat.link_posted(b.client);
+            const e = &vat.clients[b.client.index];
+            // Released already, and its promise went with it.
+            if (e.generation != b.client.generation or e.kind != .pipeline) return;
+            vat.start_bootstrap(b.session, e.kind.pipeline.promise);
+            vat.pipeline_link(b.client.index);
         },
         .link => |c| vat.link_posted(c),
         .drop_promise => |h| {
@@ -2110,7 +2113,6 @@ pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
     vat.client_init(index, .{ .pipeline = .{ .promise = p, .ops = .{} } });
     vat.post_uncancelable(io, .{ .bootstrap = .{
         .session = session,
-        .promise = vat.promise_handle(p),
         .client = vat.client_handle(index),
     } });
     return vat.client_handle(index);

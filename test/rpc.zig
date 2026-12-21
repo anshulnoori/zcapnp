@@ -6005,3 +6005,26 @@ fn test_canceled_attach(driver: Driver) !void {
 test "a canceled attach frees its session" {
     for (drivers) |driver| try test_canceled_attach(driver);
 }
+
+test "a bootstrap client released before the actor applies its bootstrap" {
+    const io = testing.io;
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, Pair.options);
+    defer vat.deinit();
+    const session = try vat.session_take(io);
+    vat.apply(.{ .open = session });
+    const client = try vat.bootstrap(io, session);
+    client.release(io);
+    // The actor's batch, which the bootstrap came after, ends: it frees
+    // the client and its promise. The next batch holds the bootstrap.
+    vat.drain_dropped();
+    var batch: [8]rpc.Vat.Command = undefined;
+    const n = try vat.inbox.getUncancelable(io, &batch, 0);
+    for (batch[0..n]) |command| vat.apply(command);
+    vat.flush_wakes();
+    // No question was asked for the freed promise.
+    const s = &vat.sessions[session];
+    try testing.expectEqual(0, s.questions);
+    var out: [8]u32 = undefined;
+    _ = try s.outbox.getUncancelable(io, &out, 0);
+}
