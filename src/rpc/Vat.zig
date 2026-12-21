@@ -348,8 +348,8 @@ pub const Command = union(enum) {
     closed: u16,
     /// Stop: closes every outbox, so writers end, and then the inbox.
     shutdown,
-    /// Fill in the usage and set its event.
-    usage: *Usage,
+    /// Fill in the usage and wake its task: see `sync`.
+    sync: *Sync,
 };
 
 /// What a vat's tables hold at one moment, for tests and monitoring.
@@ -359,6 +359,14 @@ pub const Usage = struct {
     promises: u32 = 0,
     big_slots: u32 = 0,
     control_slots: u32 = 0,
+    /// Frames queued for peers and frames handled from them, over the
+    /// vat's life: a peer whose counts match has nothing in flight.
+    frames_sent: u64 = 0,
+    frames_received: u64 = 0,
+};
+
+const Sync = struct {
+    usage: Usage = .{},
     event: Io.Event = .unset,
 };
 
@@ -396,6 +404,9 @@ promise_exports_pending: u32 = 0,
 bootstrap_client: u32 = none,
 /// Whether waiting tasks spin before they sleep: only with several cores.
 spin: bool = false,
+/// Frames queued for every peer, and frames handled from them.
+frames_sent: u64 = 0,
+frames_received: u64 = 0,
 /// Why the peer being handled broke the protocol.
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
@@ -623,19 +634,24 @@ pub fn apply(vat: *Vat, command: Command) void {
             for (vat.sessions) |*s| s.outbox.close(vat.io);
             vat.inbox.close(vat.io);
         },
-        .usage => |u| vat.count_usage(u),
+        .sync => |barrier| vat.count_usage(barrier),
     }
 }
 
-/// The vat's usage, from its actor. Any task but the actor's.
-pub fn usage(vat: *Vat, io: Io) Error!Usage {
-    var u: Usage = .{};
-    try vat.post(io, .{ .usage = &u });
-    try u.event.wait(io);
-    return u;
+/// A barrier: the vat's usage once its actor has applied every command
+/// posted before, and freed every client released before. Any task but
+/// the actor's.
+pub fn sync(vat: *Vat, io: Io) Error!Usage {
+    var s: Sync = .{};
+    try vat.post(io, .{ .sync = &s });
+    try s.event.wait(io);
+    return s.usage;
 }
 
-fn count_usage(vat: *Vat, u: *Usage) void {
+fn count_usage(vat: *Vat, barrier: *Sync) void {
+    const u = &barrier.usage;
+    u.frames_sent = vat.frames_sent;
+    u.frames_received = vat.frames_received;
     // Clients released by tasks count as free.
     vat.drain_dropped();
     for (vat.sessions) |*s| {
@@ -652,7 +668,7 @@ fn count_usage(vat: *Vat, u: *Usage) void {
     for (vat.slots[0..vat.big_count]) |*slot| {
         if (slot.state != .free) u.big_slots += 1;
     }
-    u.event.set(vat.io);
+    barrier.event.set(vat.io);
 }
 
 // ---------------------------------------------------------------------------
@@ -849,7 +865,9 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
     s.outbox.putOneUncancelable(vat.io, index) catch {
         // The driver closed the outbox: the connection is gone.
         slot.writing = false;
+        return;
     };
+    vat.frames_sent += 1;
 }
 
 /// Builds a control message for `session` with `build`, then sends it.
@@ -1832,6 +1850,7 @@ pub fn receive(vat: *Vat, session: u16, index: u32) void {
     slot.target = .{};
     slot.promise = .{};
     slot.reader_ready = true;
+    vat.frames_received += 1;
     defer vat.slot_unref(index);
     if (s.state != .open) return;
     const frame = framing.parse_frame(slot.bytes, slot.segments, vat.options.reader) catch {

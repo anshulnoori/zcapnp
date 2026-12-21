@@ -500,14 +500,42 @@ test "large messages" {
     for (drivers) |driver| try test_large_messages(driver);
 }
 
-/// Yields to the vats a few times, as the C++ tests' `evalLater` loops do,
-/// by making round trips on `client`.
-fn settle(io: Io, client: t.TestMoreStuff.Client) !void {
-    for (0..4) |_| {
-        var p = try call_sequence(io, .{ .raw = client.raw }, 0);
-        _ = try sequence_of(io, &p);
+/// Barriers on both vats until neither has a frame in flight to the other,
+/// where the C++ tests run the event loop with `evalLater`. A vat sends
+/// only in reply to a command or a frame, so once the server has handled
+/// every frame the client had sent, and the client every frame the server
+/// had sent, commands posted before are applied and all they caused too.
+fn settle(io: Io, pair: *Pair) !void {
+    for (0..settle_rounds_max) |_| {
+        const c = try pair.client.vat.sync(io);
+        const s = try pair.server.vat.sync(io);
+        if (s.frames_received == c.frames_sent and c.frames_received == s.frames_sent) return;
+        try settle_pause(io);
     }
+    return error.NotSettled;
 }
+
+/// Barriers on `vat` until it has handled the `sent` frames its hand-driven
+/// peers wrote, which the kernel may still hold.
+fn settle_raw(io: Io, vat: *rpc.Vat, sent: u64) !rpc.Vat.Usage {
+    for (0..settle_rounds_max) |_| {
+        const u = try vat.sync(io);
+        assert(u.frames_received <= sent);
+        if (u.frames_received == sent) return u;
+        try settle_pause(io);
+    }
+    return error.NotSettled;
+}
+
+/// Lets the drivers' readers run: on one core, barriers back to back keep
+/// them off it. The pause decides only how long settling takes, never what
+/// it finds.
+fn settle_pause(io: Io) !void {
+    try io.sleep(.fromMicroseconds(100), .awake);
+}
+
+/// Rounds before settling gives up: tens of seconds, which bounds a hang.
+const settle_rounds_max = 200_000;
 
 fn more_stuff(
     pair: *Pair,
@@ -540,16 +568,16 @@ fn test_release(driver: Driver) !void {
     try testing.expectEqual(2, impl.handle_count.load(.monotonic));
 
     handle1.release(io);
-    try settle(io, client);
+    try settle(io, &pair);
     try testing.expectEqual(1, impl.handle_count.load(.monotonic));
 
     handle2.release(io);
-    try settle(io, client);
+    try settle(io, &pair);
     // The response still holds the handle.
     try testing.expectEqual(1, impl.handle_count.load(.monotonic));
 
     p2.deinit(io);
-    try settle(io, client);
+    try settle(io, &pair);
     try testing.expectEqual(0, impl.handle_count.load(.monotonic));
 }
 
@@ -651,16 +679,16 @@ fn test_cancel(driver: Driver) !void {
         try (try request.params()).set_cap(.{ .raw = cap });
         cap.release(io);
         var p = try request.send(io);
-        try settle(io, client);
+        try settle(io, &pair);
         try testing.expect(!destroyed.released.load(.acquire));
         try testing.expect(!impl.never.?.is_canceled());
         p.deinit(io);
     }
-    try settle(io, client);
+    try settle(io, &pair);
     try testing.expect(impl.never.?.is_canceled());
     try testing.expect(!destroyed.released.load(.acquire));
     impl.never.?.fail(io, .init(.failed, "canceled"));
-    try settle(io, client);
+    try settle(io, &pair);
     try testing.expect(destroyed.released.load(.acquire));
 }
 
@@ -679,7 +707,7 @@ fn test_method_throws_exception(driver: Driver) !void {
     try testing.expectError(error.Failed, p.wait(io));
     try testing.expect(p.failure() != null);
     // The connection survives.
-    try settle(io, client);
+    try settle(io, &pair);
 }
 
 fn test_call_unimplemented_method(driver: Driver) !void {
@@ -721,6 +749,8 @@ const Raw = struct {
     session: u16,
     read_buffer: [4096]u8 = undefined,
     write_buffer: [4096]u8 = undefined,
+    /// Messages sent with `send_message`, for `sync`.
+    frames_sent: u64 = 0,
 
     fn init(raw: *Raw, io: Io, driver: Driver, bootstrap: ?rpc.Server) !void {
         try raw.init_options(io, driver, bootstrap, Pair.options);
@@ -735,6 +765,7 @@ const Raw = struct {
     ) !void {
         raw.actors = .init;
         raw.connections = .init;
+        raw.frames_sent = 0;
         var o = options;
         o.bootstrap = bootstrap;
         try raw.node.start(io, driver, o, &raw.actors);
@@ -757,6 +788,8 @@ const Raw = struct {
         raw.node.deinit();
     }
 
+    /// Sends raw bytes, which `sync` does not count: they need not be one
+    /// frame the vat accepts.
     fn send(raw: *Raw, io: Io, bytes: []const u8) !void {
         var w = raw.stream.writer(io, &raw.write_buffer);
         try w.interface.writeAll(bytes);
@@ -767,6 +800,13 @@ const Raw = struct {
         var w = raw.stream.writer(io, &raw.write_buffer);
         try capnp.write_message(&w.interface, msg);
         try w.interface.flush();
+        raw.frames_sent += 1;
+    }
+
+    /// A barrier: the vat has applied every command posted before and
+    /// handled every message sent here.
+    fn sync(raw: *Raw, io: Io) !rpc.Vat.Usage {
+        return settle_raw(io, &raw.node.vat, raw.frames_sent);
     }
 
     /// The next message from the vat, or null once it closed the connection.
@@ -1211,20 +1251,6 @@ fn test_take_from_other_question_needs_a_finished_redirect(driver: Driver) !void
     try r.raw.expect_violation(io, 9);
 }
 
-/// Waits for a call's result, failing instead of hanging after 5 s.
-fn wait_bounded(io: Io, promise: anytype) !void {
-    const vat = promise.raw.vat;
-    const event = &vat.promises[promise.raw.handle.index].event;
-    const timeout: Io.Timeout = .{ .duration = .{
-        .raw = .fromSeconds(5),
-        .clock = .awake,
-    } };
-    event.waitTimeout(io, timeout) catch |err| switch (err) {
-        error.Timeout => return error.PromiseNeverSettled,
-        else => |e| return e,
-    };
-}
-
 /// Review blocker 3: a question that got its `Return` before the connection
 /// ended must not name a question of the next connection on that session.
 fn test_returned_question_outlives_its_session(driver: Driver) !void {
@@ -1275,17 +1301,12 @@ fn test_finish_before_return_gets_canceled(driver: Driver) !void {
         .method_id = MoreStuff.Methods.never_return.id,
     });
     try r.raw.send_finish(io, 1, true);
-    // A round trip, so the method ran and the finish arrived.
-    try r.raw.send_bootstrap(io, 8);
-    var probe = try r.raw.next_return(8);
-    probe.deinit();
+    _ = try r.raw.sync(io);
     try testing.expect(r.impl.never.?.is_canceled());
     r.impl.never.?.fail(io, .init(.failed, "canceled"));
     r.impl.never = null;
-    // The vat applied the failure before it sees the probe: the io_uring
-    // driver handles a frame that completes in the same batch as the wake
-    // before the commands.
-    _ = try r.raw.node.vat.usage(io);
+    // The vat applies the failure before it sees the probe.
+    _ = try r.raw.sync(io);
     // Its `Return` comes before the reply to a later probe.
     try r.raw.send_bootstrap(io, 9);
     while (true) {
@@ -1344,7 +1365,8 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
 
     // Before the fix the question counted as returned, so the abort left
     // the call waiting forever.
-    try wait_bounded(io, &promise);
+    _ = try raw.sync(io);
+    try testing.expect(promise.failure() != null);
     try testing.expectError(error.Disconnected, promise.wait(io));
 }
 
@@ -1671,7 +1693,7 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         // `hold` gave it.
         r.impl.held.release(io);
         r.impl.held = .{};
-        try expect_freed_on_disconnect(io, &r.raw, 1);
+        try expect_freed_on_disconnect(io, &r);
     }
 }
 
@@ -2058,7 +2080,7 @@ fn test_pipeline_cycle_freed_on_disconnect(driver: Driver) !void {
     try r.raw.send_finish(io, 3, true);
     try r.raw.send_return_cap(io, &r.minter, forwarded[1], .{ .receiver_answer = 2 });
     // Before the fix, two clients, two promises, and two slots leaked.
-    try expect_freed_on_disconnect(io, &r.raw, 1);
+    try expect_freed_on_disconnect(io, &r);
 }
 
 /// A call that targets its own answer would wait on itself forever, and
@@ -2076,22 +2098,28 @@ fn test_call_on_its_own_answer(driver: Driver) !void {
         .method_id = MoreStuff.Methods.echo.id,
     });
     try r.raw.expect_violation(io, 9);
-    try expect_freed_on_disconnect(io, &r.raw, 1);
+    try expect_freed_on_disconnect(io, &r);
 }
 
 /// Ends the connection and expects the vat to free everything it held for
-/// it, keeping at most `clients` clients, such as its bootstrap's.
-fn expect_freed_on_disconnect(io: Io, raw: *Raw, clients: u32) !void {
+/// it, but for the bootstrap capability's client, which lives as long as
+/// the vat.
+fn expect_freed_on_disconnect(io: Io, r: *RawMoreStuff) !void {
     // The vat may have closed the connection already.
-    raw.stream.shutdown(io, .both) catch {};
-    const vat = &raw.node.vat;
-    var u: rpc.Vat.Usage = .{};
-    for (0..500) |_| {
-        u = try vat.usage(io);
-        if (u.sessions == 0 and u.promises == 0 and u.big_slots == 0 and
-            u.control_slots == 0 and u.clients <= clients) return;
-        try io.sleep(.fromMilliseconds(10), .awake);
-    }
+    r.raw.stream.shutdown(io, .both) catch {};
+    const vat = &r.raw.node.vat;
+    // The driver notices the end on its own time: only this waits, and
+    // what is held afterwards does not depend on how long it took.
+    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    // Methods still running fail now that their peer is gone.
+    try r.impl.tasks.await(io);
+    const u = try vat.sync(io);
+    const freed: rpc.Vat.Usage = .{
+        .clients = 1,
+        .frames_sent = u.frames_sent,
+        .frames_received = u.frames_received,
+    };
+    if (std.meta.eql(u, freed)) return;
     std.debug.print("still held after disconnect: {any}\n", .{u});
     return error.Leaked;
 }
@@ -2254,7 +2282,7 @@ fn test_shutdown_with_a_full_outbox(driver: Driver) !void {
     // Canceling them queues a `Finish` each. Nothing posts to the vat
     // after the barrier but the shutdown, so nothing else wakes its loop.
     for (&promises) |*p| p.deinit(io);
-    _ = try raw.node.vat.usage(io);
+    _ = try raw.node.vat.sync(io);
     // Closing with unread data resets the connection, so writes fail.
     raw.stream.close(io);
     // `deinit` closes the stream again: give it one to close.
