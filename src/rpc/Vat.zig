@@ -145,8 +145,13 @@ pub const Failure = struct {
 
     pub fn init(kind: wire.Exception.Type, text: []const u8) Failure {
         var f: Failure = .{ .kind = kind };
-        f.reason_len = @intCast(@min(text.len, reason_bytes_max));
-        @memcpy(f.reason_bytes[0..f.reason_len], text[0..f.reason_len]);
+        var len = @min(text.len, reason_bytes_max);
+        // The reason is Text, UTF-8: the cut lands between characters.
+        if (len < text.len) {
+            while (len > 0 and text[len] & 0xc0 == 0x80) len -= 1;
+        }
+        f.reason_len = @intCast(len);
+        @memcpy(f.reason_bytes[0..len], text[0..len]);
         return f;
     }
 

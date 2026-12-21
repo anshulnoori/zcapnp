@@ -5271,8 +5271,8 @@ test "records fit their buffer" {
     var ops: Vat.Ops = .{};
     for (0..Vat.pipeline_ops_max) |i| ops.push(@intCast(1000 + i));
     // A longer reason, which the vat cuts.
-    const long: [Vat.reason_bytes_max + 3]u8 = @splat('r');
-    const reason = long[0..Vat.reason_bytes_max];
+    const long: [rpc.Vat.reason_bytes_max + 3]u8 = @splat('r');
+    const reason = long[0..rpc.Vat.reason_bytes_max];
     const failure: Vat.Failure = .init(.overloaded, &long);
     const largest = [_]Vat.Record{
         .{ .@"return" = .{ .id = 0xffff_fffe, .result = .{ .failure = failure } } },
@@ -7551,4 +7551,12 @@ test "a vat's message slots are not resident until used" {
     defer vat.deinit();
     const grown = try resident_bytes(io) -| before;
     try testing.expect(grown < vat.bytes_buffer.len / 2);
+}
+
+test "a cut exception reason stays valid UTF-8" {
+    // The cut would land inside the two bytes of "é".
+    const text = @as([rpc.Vat.reason_bytes_max - 1]u8, @splat('a')) ++ "é";
+    const f: rpc.Failure = .init(.failed, text);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.reason()));
+    try testing.expectEqual(rpc.Vat.reason_bytes_max - 1, f.reason().len);
 }
