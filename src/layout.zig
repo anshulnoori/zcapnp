@@ -414,7 +414,19 @@ pub const PointerReader = struct {
         default: ?[]const u8,
     ) Error!ListReader {
         const p = self.or_default(default);
-        const t = (try p.resolve()) orelse return .{};
+        const t = (try p.resolve()) orelse {
+            // Empty, but of the expected size: a copy of it reads back as
+            // that type, as C++'s `List<T>::Reader()` does.
+            const es = expected orelse return .{};
+            if (es == .inline_composite) return .{ .elem = .inline_composite };
+            const s: ListShape = .primitive(es, 0);
+            return .{
+                .elem = es,
+                .step_bits = s.step_bits,
+                .data_bits = s.data_bits,
+                .ptr_count = s.ptr_count,
+            };
+        };
         if (p.nesting == 0) return error.NestingLimitExceeded;
         if (kind_of(t.tag) != .list) return error.UnexpectedPointerType;
         const lp: ListPointer = @bitCast(t.tag);

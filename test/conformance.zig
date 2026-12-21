@@ -376,3 +376,31 @@ test "canonicalize keeps a pointer only an early list element has" {
     try testing.expectEqualStrings("kept", try rl.get(0).get_text_field());
     try testing.expectEqual(7, rl.get(1).get_int32_field());
 }
+
+// encoding-test.c++ SetListToEmpty: a list set from an empty reader keeps
+// the field's element size, so it reads back as the field's type.
+test "a list field set from an empty list reads back" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const root = try mb.init_root(t.TestAllTypes);
+    const empty: t.TestAllTypes.Reader = .{ ._r = .{} };
+    try root.set_void_list(try empty.get_void_list());
+    try root.set_bool_list(try empty.get_bool_list());
+    try root.set_u_int8_list(try empty.get_u_int8_list());
+    try root.set_int32_list(try empty.get_int32_list());
+    try root.set_float64_list(try empty.get_float64_list());
+    try root.set_text_list(try empty.get_text_list());
+    try root.set_data_list(try empty.get_data_list());
+    try root.set_struct_list(try empty.get_struct_list());
+    const segments = [_][]const u8{mb.segment(0)};
+    var mr = try capnp.MessageReader.init(&segments, .{});
+    const r = try mr.get_root(t.TestAllTypes);
+    try testing.expectEqual(0, (try r.get_void_list()).len());
+    try testing.expectEqual(0, (try r.get_bool_list()).len());
+    try testing.expectEqual(0, (try r.get_u_int8_list()).len());
+    try testing.expectEqual(0, (try r.get_int32_list()).len());
+    try testing.expectEqual(0, (try r.get_float64_list()).len());
+    try testing.expectEqual(0, (try r.get_text_list()).len());
+    try testing.expectEqual(0, (try r.get_data_list()).len());
+    try testing.expectEqual(0, (try r.get_struct_list()).len());
+}
