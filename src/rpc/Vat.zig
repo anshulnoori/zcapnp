@@ -266,37 +266,68 @@ pub const RecordBuffer = struct {
 /// Free slot indexes, handed out most recently freed first: the few slots
 /// in use stay in cache however large the pool, where a FIFO would cycle
 /// every message through all of them. Any task.
+///
+/// Lock-free: the caller tasks, the reader and the actor take and free
+/// slots on every call, and a mutex here made them queue in the kernel.
+/// Only a take that finds the stack empty locks, to wait.
 pub const SlotStack = struct {
+    /// The top slot, and in the high half a count of changes, so a take
+    /// that read a top since taken and freed again fails its swap.
+    head: std.atomic.Value(u64) = .init(none),
+    /// The slot below each free slot.
+    below: []u32,
+    /// Takes waiting in `take`: a put locks to wake one only then.
+    waiters: std.atomic.Value(u32) = .init(0),
     mutex: Io.Mutex = .init,
     freed: Io.Condition = .init,
-    items: []u32,
-    count: u32 = 0,
 
     /// Waits for a free slot.
     pub fn take(stack: *SlotStack, io: Io) Io.Cancelable!u32 {
+        if (stack.pop()) |index| return index;
         try stack.mutex.lock(io);
         defer stack.mutex.unlock(io);
-        while (stack.count == 0) try stack.freed.wait(io, &stack.mutex);
-        stack.count -= 1;
-        return stack.items[stack.count];
+        // Counted before the second look, so a put that pushes after that
+        // look sees the count and signals.
+        _ = stack.waiters.fetchAdd(1, .seq_cst);
+        defer _ = stack.waiters.fetchSub(1, .monotonic);
+        while (true) {
+            if (stack.pop()) |index| return index;
+            try stack.freed.wait(io, &stack.mutex);
+        }
     }
 
     /// A free slot if one is free now.
     pub fn try_take(stack: *SlotStack, io: Io) ?u32 {
-        stack.mutex.lockUncancelable(io);
-        defer stack.mutex.unlock(io);
-        if (stack.count == 0) return null;
-        stack.count -= 1;
-        return stack.items[stack.count];
+        _ = io;
+        return stack.pop();
     }
 
     pub fn put(stack: *SlotStack, io: Io, index: u32) void {
+        assert(index < stack.below.len);
+        var head = stack.head.load(.monotonic);
+        while (true) {
+            assert(@as(u32, @truncate(head)) != index);
+            @atomicStore(u32, &stack.below[index], @truncate(head), .monotonic);
+            const next = (head & 0xffff_ffff_0000_0000) +% (1 << 32) | index;
+            head = stack.head.cmpxchgWeak(head, next, .seq_cst, .monotonic) orelse break;
+        }
+        if (stack.waiters.load(.seq_cst) == 0) return;
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
-        assert(stack.count < stack.items.len);
-        stack.items[stack.count] = index;
-        stack.count += 1;
         stack.freed.signal(io);
+    }
+
+    fn pop(stack: *SlotStack) ?u32 {
+        var head = stack.head.load(.seq_cst);
+        while (true) {
+            const top: u32 = @truncate(head);
+            if (top == none) return null;
+            // Stale if another task took `top` meanwhile; the swap then
+            // fails, as the count changed.
+            const below = @atomicLoad(u32, &stack.below[top], .monotonic);
+            const next = (head & 0xffff_ffff_0000_0000) +% (1 << 32) | below;
+            head = stack.head.cmpxchgWeak(head, next, .seq_cst, .seq_cst) orelse return top;
+        }
     }
 };
 
@@ -894,7 +925,7 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
             .segments = vat.segments_buffer[i * segments_per_frame_max ..][0..segments_per_frame_max],
         };
     }
-    vat.slots_free = .{ .items = try a.alloc(u32, count) };
+    vat.slots_free = .{ .below = try a.alloc(u32, count) };
     // Taken from the top, so slot 0 first.
     var i = count;
     while (i > 0) {
