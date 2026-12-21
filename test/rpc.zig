@@ -6991,3 +6991,100 @@ test "a resolved import's Release waits behind calls that name it" {
         try test_release_after_waiting_calls(driver, true);
     }
 }
+
+/// A peer that returns a call only after its `Finish`, as `rpc.c++` may for
+/// a call still running when the caller cancels it. With every question
+/// taken and another call waiting for one, the `Finish` of a canceled call
+/// must not wait behind that call: only the `Return` it brings frees one.
+fn test_finish_before_waiting_calls(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 2;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    var promises: [3]rpc.Promise(TestInterface.Methods.foo) = undefined;
+    var questions: [2]u32 = undefined;
+    for (&promises, 0..) |*p, i| {
+        const request = try client.foo(io);
+        p.* = try request.send(io);
+        if (i < 2) questions[i] = try raw.next_call();
+    }
+    // The third waits for a question. The caller cancels the first two.
+    _ = try raw.node.vat.sync(io);
+    promises[0].deinit(io);
+    promises[1].deinit(io);
+    var finished: u32 = 0;
+    while (finished < 2) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .finish) finished += 1;
+    }
+    for (questions) |q| try raw.send_return_caps(io, &minter, q, &.{});
+    try raw.send_return_caps(io, &minter, try raw.next_call(), &.{});
+    _ = try promises[2].wait(io);
+    promises[2].deinit(io);
+}
+
+test "a canceled call's Finish goes before calls waiting for a question" {
+    for (drivers) |driver| try test_finish_before_waiting_calls(driver);
+}
+
+/// `calls_max` calls that get a capability, then a call on each result,
+/// keeping only the second calls' promises, as pipelining code does: each
+/// second call waits for a question, on the results of one that holds one.
+fn test_fanout_pipelined(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var chained: Counter = .init(0);
+    var pair: Pair = undefined;
+    var impl: TestPipelineImpl = .{
+        .io = io,
+        .call_count = &count,
+        .extends = .{ .call_count = &count },
+        .vat = &pair.server.vat,
+    };
+    try pair.init(io, driver, rpc.Server.of(t.TestPipeline, &impl));
+    defer pair.deinit(io);
+    defer impl.tasks.cancel(io);
+    const client = try pair.bootstrap(io, t.TestPipeline);
+    defer client.raw.release(io);
+    var in_impl: TestInterfaceImpl = .{ .call_count = &chained };
+    const in_cap = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &in_impl));
+    defer in_cap.release(io);
+    try settle(io, &pair, 0);
+    // The calls take every question; the calls on their results wait.
+    const n = Pair.options.calls_max;
+    var promises: [n]rpc.Promise(t.TestPipeline.Methods.get_cap) = undefined;
+    for (&promises) |*p| {
+        var request = try client.get_cap(io);
+        const params = try request.params();
+        params.set_n(234);
+        try params.set_in_cap(.{ .raw = in_cap.dup() });
+        p.* = try request.send(io);
+    }
+    var graults: [n]rpc.Promise(t.TestExtends.Methods.grault) = undefined;
+    for (&graults, &promises) |*g, *p| {
+        const out_cap = try p.pipeline().get_out_box().get_cap(io);
+        const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
+        g.* = try (try extends.grault(io)).send(io);
+        out_cap.raw.release(io);
+        p.deinit(io);
+    }
+    for (&graults) |*g| {
+        _ = try g.wait(io);
+        g.deinit(io);
+    }
+}
+
+test "calls pipelined on as many calls as calls_max all return" {
+    for (drivers) |driver| try test_fanout_pipelined(driver);
+}

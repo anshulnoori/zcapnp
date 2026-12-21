@@ -1600,7 +1600,7 @@ fn queue_record(vat: *Vat, session: u16, record: Record) void {
 }
 
 /// Like `queue_record`, but behind the calls still waiting for a question,
-/// for a `Disembargo`, which must not overtake them.
+/// for a record that must not overtake them.
 fn queue_record_ordered(vat: *Vat, session: u16, record: Record) void {
     const s = &vat.sessions[session];
     if (s.waiting.count == 0) return vat.queue_record(session, record);
@@ -3291,9 +3291,8 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
     const slot = &vat.slots[index];
     slot.wire_target = target;
     if (s.waiting.count > 0 or s.questions == vat.options.calls_max) {
-        // A call on a question's results keeps the question until it is
-        // sent: its `Finish` must not overtake the call.
-        if (target == .promised) vat.promise_ref(target.promised.question);
+        // A call on a question's results holds no reference to it, which
+        // would keep its turn: its `Finish` waits behind the call instead.
         return s.waiting.push(.{ .slot = index });
     }
     vat.send_call_now(session, index);
@@ -3307,11 +3306,7 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
         const next = s.waiting.peek() orelse return;
         if (next.* == .slot and s.questions == vat.options.calls_max) return;
         switch (s.waiting.pop()) {
-            .slot => |index| {
-                const target = vat.slots[index].wire_target;
-                vat.send_call_now(session, index);
-                if (target == .promised) vat.promise_unref(target.promised.question);
-            },
+            .slot => |index| vat.send_call_now(session, index),
             // Admitted when it was queued, so it has room now too.
             .record => |record| _ = vat.outbox_put(s, .{ .record = record }),
         }
@@ -3650,7 +3645,18 @@ fn send_finish(vat: *Vat, index: u32) void {
     const q = &vat.promises[index].route.question;
     if (q.finished) return;
     q.finished = true;
-    vat.queue_record(q.session, .{ .finish = .{ .question = index, .release = !q.returned } });
+    const finish: Record = .{ .finish = .{ .question = index, .release = !q.returned } };
+    if (q.returned) {
+        // Behind calls still waiting for a question that name this one:
+        // its pipelines resolved, so they no longer hold it.
+        vat.queue_record_ordered(q.session, finish);
+    } else {
+        // Before the `Return`, a waiting call that names this question
+        // holds its pipeline, so it holds the question too and none waits.
+        // The peer may answer only after this `Finish`, and only that
+        // `Return` frees a question for the calls waiting.
+        vat.queue_record(q.session, finish);
+    }
     if (q.returned) vat.question_settled(index);
 }
 
@@ -4809,11 +4815,7 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     }
     while (s.waiting.count > 0) {
         switch (s.waiting.pop()) {
-            .slot => |index| {
-                const target = vat.slots[index].wire_target;
-                vat.fail_call(index, failure);
-                if (target == .promised) vat.promise_unref(target.promised.question);
-            },
+            .slot => |index| vat.fail_call(index, failure),
             .record => {},
         }
     }
