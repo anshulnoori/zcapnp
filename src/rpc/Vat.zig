@@ -730,6 +730,9 @@ const Session = struct {
     parked: List = .{},
     /// Holds the std.Io reader back: see `ReadGate`.
     gate: ReadGate = .{},
+    /// The std.Io driver's stream, which `shutdown` hangs up: a reader or
+    /// writer blocked on the peer would not end otherwise.
+    stream: ?Io.net.Stream = null,
 };
 
 /// Holds a std.Io reader back while its session has a call parked, and
@@ -1199,6 +1202,7 @@ fn reset_session(s: *Session) void {
     s.outbox = .init(s.outbox_buffer);
     s.records_next = 0;
     s.abort = null;
+    s.stream = null;
     assert(s.parked.is_empty());
     assert(!s.gate.paused.load(.monotonic));
     // Its reader is done: the actor took every frame it posted.
@@ -1309,7 +1313,12 @@ pub fn apply(vat: *Vat, command: Command) void {
                 // io_uring driver stops: a `disconnected` its reader posts
                 // later finds the inbox closed.
                 const failure: Failure = .init(.disconnected, "vat shut down");
-                if (s.state == .open) vat.abort_session(@intCast(i), failure);
+                if (s.state == .open) {
+                    // While it is open, its writer has not ended, so the
+                    // stream has not closed.
+                    if (s.stream) |stream| stream.shutdown(vat.io, .both) catch {};
+                    vat.abort_session(@intCast(i), failure);
+                }
                 s.outbox.close(vat.io);
                 s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
             }

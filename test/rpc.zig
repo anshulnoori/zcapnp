@@ -7528,3 +7528,7 @@ test "canceling connections ends a writer blocked on its peer" {
     // The io_uring driver's connections are not in a group.
     try test_blocked_writer_ends(.io, .cancel);
 }
+
+test "shutdown ends a writer blocked on its peer" {
+    for (drivers) |driver| try test_blocked_writer_ends(driver, .shutdown);
+}
