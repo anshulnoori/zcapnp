@@ -2376,7 +2376,7 @@ fn stream_ended(vat: *Vat, index: u32) void {
         },
         .window => {
             // The window is where the node leads now.
-            const end = vat.walk(node.index);
+            const end = vat.stream_end(node.index);
             const w = &vat.clients[end].stream;
             w.bytes -= p.stream.bytes;
             w.calls -= 1;
@@ -2443,7 +2443,7 @@ fn stream_adopt(vat: *Vat, from: u32, target: u32) void {
         w.* = .{};
         return;
     }
-    const end = vat.walk(target);
+    const end = vat.stream_end(target);
     assert(end != from);
     const v = &vat.clients[end].stream;
     v.bytes += w.bytes;
@@ -2464,6 +2464,13 @@ fn stream_adopt(vat: *Vat, from: u32, target: u32) void {
     }
     w.* = .{};
     vat.stream_release(end);
+}
+
+/// The node whose window holds stream calls sent through node `index`: the
+/// end of its forwards, past embargoes, since one can start on a node after
+/// its window moved on.
+fn stream_end(vat: *Vat, index: u32) u32 {
+    return vat.follow(index, none, true);
 }
 
 /// Node `index` is being freed. Its stream calls in flight held it, so
@@ -4289,7 +4296,9 @@ fn resolve_pipeline(vat: *Vat, index: u32) void {
     // A peer can answer with a capability that leads back to this pipeline.
     if (!vat.link(index, c.index)) return;
     if (e.received_call) switch (p.route) {
-        .question => |q| if (!vat.reaches_session(c.index, q.session)) {
+        .question => |q| if (vat.reaches_session(c.index, q.session)) {
+            vat.pass_received_call(index);
+        } else {
             const target: WireTarget = .{ .promised = .{ .question = pl.promise, .ops = pl.ops } };
             // The embargo keeps the promise, and so its question, open.
             _ = vat.start_embargo(q.session, index, pl.promise, target);
@@ -4310,6 +4319,13 @@ fn reaches_session(vat: *Vat, index: u32, session: u16) bool {
         },
         else => false,
     };
+}
+
+/// Node `index` resolved to a promise on the peer its calls went to, where
+/// they wait: when that promise resolves elsewhere, its resolution must
+/// wait for them too.
+fn pass_received_call(vat: *Vat, index: u32) void {
+    vat.clients[vat.walk(index)].received_call = true;
 }
 
 /// Holds calls to `client` until the peer reflects a disembargo sent along
@@ -4507,8 +4523,12 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
         e.kind = .{ .broken = .init(.failed, "promise resolved to null") };
     } else {
         assert(vat.link(index, resolution.index));
-        if (e.received_call and !vat.reaches_session(resolution.index, session)) {
-            _ = vat.start_embargo(session, index, none, .{ .imported = id });
+        if (e.received_call) {
+            if (vat.reaches_session(resolution.index, session)) {
+                vat.pass_received_call(index);
+            } else {
+                _ = vat.start_embargo(session, index, none, .{ .imported = id });
+            }
         }
     }
     // The entry no longer refers to the import, so return it to the peer.

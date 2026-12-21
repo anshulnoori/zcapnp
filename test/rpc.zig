@@ -2263,6 +2263,7 @@ const Raw = struct {
         r.set_promise_id(id);
         if (to) |d| switch (d) {
             .sender_hosted => |e| (try r.init_cap()).set_sender_hosted(e),
+            .sender_promise => |e| (try r.init_cap()).set_sender_promise(e),
             .receiver_hosted => |e| (try r.init_cap()).set_receiver_hosted(e),
             .receiver_answer => |q| {
                 (try (try r.init_cap()).init_receiver_answer()).set_question_id(q);
@@ -2298,6 +2299,7 @@ const Raw = struct {
             const d = descriptors.get(@intCast(i));
             switch (cap) {
                 .sender_hosted => |id| d.set_sender_hosted(id),
+                .sender_promise => |id| d.set_sender_promise(id),
                 .receiver_hosted => |id| d.set_receiver_hosted(id),
                 .receiver_answer => |q| (try d.init_receiver_answer()).set_question_id(q),
             }
@@ -2320,6 +2322,7 @@ const Raw = struct {
         const d = (try results.init_cap_table(1)).get(0);
         switch (cap) {
             .sender_hosted => |id| d.set_sender_hosted(id),
+            .sender_promise => |id| d.set_sender_promise(id),
             .receiver_hosted => |id| d.set_receiver_hosted(id),
             .receiver_answer => |q| (try d.init_receiver_answer()).set_question_id(q),
         }
@@ -2427,7 +2430,12 @@ const CallSpec = struct {
 
 /// A capability in a hand-built message. `receiver_answer` names the
 /// results of one of the vat's answers, with no transform.
-const Descriptor = union(enum) { sender_hosted: u32, receiver_hosted: u32, receiver_answer: u32 };
+const Descriptor = union(enum) {
+    sender_hosted: u32,
+    sender_promise: u32,
+    receiver_hosted: u32,
+    receiver_answer: u32,
+};
 
 /// A vat no actor runs, for minting a client to put in a hand-built
 /// message: only its cap table's descriptors reach the peer.
@@ -5105,6 +5113,57 @@ fn test_streaming_then_unwrap(driver: Driver) !void {
     try testing.expect(unwrap.server.?.ptr == @as(*anyopaque, @ptrCast(&impl)));
 }
 
+/// A stream call sent on a pipeline, which resolves to a promise that
+/// resolves to a local server: the second resolution embargoes the call,
+/// and its `Return` may come while the embargo holds. Its window moved with
+/// the resolutions, past the embargo, and gets the room back there.
+fn test_stream_return_under_an_embargo(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(Streaming, &impl));
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const local = try raw.bootstrap_export(io);
+    const cap: Streaming.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer cap.raw.release(io);
+    const bootstrap = try raw.next_bootstrap();
+
+    var first = try cap.do_stream_i(io);
+    (try first.params()).set_i(1);
+    try first.send_stream(io);
+    const question = try raw.next_call();
+    try raw.send_return_cap(io, &minter, bootstrap, .{ .sender_promise = 5 });
+    try raw.send_resolve(io, 5, .{ .receiver_hosted = local });
+    // A probe: the embargo's `Disembargo` comes before its answer.
+    try raw.send_bootstrap(io, 1);
+    var id: ?u32 = null;
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .disembargo) {
+            id = (try root.get_disembargo()).get_context().get_sender_loopback();
+        }
+        if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == 1) break;
+    }
+    try raw.send_return_caps(io, &minter, question, &.{});
+    _ = try raw.sync(io, 0);
+    const embargo = id orelse return error.NotEmbargoed;
+    try raw.send_disembargo(io, .{ .receiver_loopback = .{ .target = local, .id = embargo } });
+
+    // Later calls run on the local server.
+    var second = try stream_i(io, cap, 2);
+    defer second.deinit(io);
+    try wait_running(io, &raw.node.vat, &impl);
+    try testing.expectEqual(2, impl.i_sum);
+    impl.fulfill(io);
+    _ = try second.wait(io);
+    try expect_finish(io, cap);
+}
+
 fn expect_finish(io: Io, cap: Streaming.Client) !void {
     var promise = try (try cap.finish_stream(io)).send(io);
     defer promise.deinit(io);
@@ -5589,6 +5648,10 @@ test "Streaming over RPC no premature cancellation when client dropped" {
 
 test "Streaming over a chain of local and remote RPC calls" {
     for (drivers) |driver| try test_streaming_over_a_chain(driver);
+}
+
+test "A stream call returns under an embargo" {
+    for (drivers) |driver| try test_stream_return_under_an_embargo(driver);
 }
 
 test "Streaming over RPC then unwrap with CapabilitySet" {
