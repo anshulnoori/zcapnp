@@ -23,22 +23,23 @@ pub const ReadError = layout.Error || Io.Reader.Error || error{
     InvalidPackedInput,
 };
 
-/// A message read from a stream. It owns its buffer; free it with `deinit`.
-/// Readers from `root` point into it, so it must not move while they are in
-/// use.
+/// A message read from a stream. It owns its buffer and its reader; free
+/// them with `deinit`. Readers from `get_root` point at the reader, which
+/// stays put however the message moves.
 pub const Message = struct {
     allocator: Allocator,
     buffer: []align(8) u8,
     segments: [][]const u8,
-    reader: layout.MessageReader,
+    reader: *layout.MessageReader,
 
     pub fn deinit(self: *Message) void {
+        self.allocator.destroy(self.reader);
         self.allocator.free(self.segments);
         self.allocator.free(self.buffer);
         self.* = undefined;
     }
 
-    pub fn get_root(self: *Message, comptime T: type) layout.Error!T.Reader {
+    pub fn get_root(self: *const Message, comptime T: type) layout.Error!T.Reader {
         return self.reader.get_root(T);
     }
 };
@@ -147,12 +148,10 @@ fn read_framed(
     errdefer allocator.free(segments);
     try src.read_all(buffer);
     split_segments(header[0..header_bytes], buffer, segments);
-    return .{
-        .allocator = allocator,
-        .buffer = buffer,
-        .segments = segments,
-        .reader = try layout.MessageReader.init(segments, options),
-    };
+    const reader = try allocator.create(layout.MessageReader);
+    errdefer allocator.destroy(reader);
+    reader.* = try .init(segments, options);
+    return .{ .allocator = allocator, .buffer = buffer, .segments = segments, .reader = reader };
 }
 
 fn split_segments(header: []const u8, body: []const u8, segments: [][]const u8) void {

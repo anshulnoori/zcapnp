@@ -852,3 +852,25 @@ test "hostile: pack writes the longest zero run C++ writes" {
     try capnp.pack(&out.writer, &zeros);
     try testing.expectEqualSlices(u8, &.{ 0, 255, 0, 43 }, out.written());
 }
+
+test "a message moved after get_root still reads" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    try fill_all_types(try mb.init_root(all.AllTypes));
+    const bytes = try frame(&mb);
+    defer gpa.free(bytes);
+    var r: std.Io.Reader = .fixed(bytes);
+    // Moved into a list that grows: each growth moves it again.
+    var list: std.ArrayList(capnp.Message) = .empty;
+    defer {
+        for (list.items) |*m| m.deinit();
+        list.deinit(gpa);
+    }
+    try list.append(gpa, try capnp.read_message(gpa, &r, .{}));
+    const root = try list.items[0].get_root(all.AllTypes);
+    for (0..64) |_| {
+        r = .fixed(bytes);
+        try list.append(gpa, try capnp.read_message(gpa, &r, .{}));
+    }
+    try check_all_types(root);
+}
