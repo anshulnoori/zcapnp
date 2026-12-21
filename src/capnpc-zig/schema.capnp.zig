@@ -1355,6 +1355,7 @@ pub const Field = struct {
         }
 
         pub fn init_ordinal(self: @This()) _root.Field.Ordinal.Builder {
+            self._b.write_data(u16, 10, 0, 0);
             self._b.write_data(u16, 12, 0, 0);
             return .{ ._b = self._b };
         }
@@ -2095,6 +2096,7 @@ pub const Type = struct {
 
             pub fn init_unconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Builder {
                 self._b.write_data(u16, 8, 0, 0);
+                self._b.write_data(u16, 10, 0, 0);
                 return .{ ._b = self._b };
             }
 
@@ -2327,6 +2329,8 @@ pub const Type = struct {
 
         pub fn init_any_pointer(self: @This()) _root.Type.AnyPointer.Builder {
             self._b.write_data(u16, 0, 18, 0);
+            self._b.write_data(u16, 8, 0, 0);
+            self._b.write_data(u16, 10, 0, 0);
             self._b.write_data(u64, 16, 0, 0);
             self._b.write_data(u16, 10, 0, 0);
             self._b.write_data(u16, 10, 0, 0);

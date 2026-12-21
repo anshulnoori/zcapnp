@@ -857,7 +857,12 @@ fn pointer_default(
 
 /// Emits code that resets every field of a group to its default.
 fn emit_clear_group(g: *Generator, n: Node.Reader) Error!void {
-    const fields = try n.get_struct().get_fields();
+    const s = n.get_struct();
+    // As C++'s `getSlots`: a group's union discriminant is one of its slots.
+    if (s.get_discriminant_count() > 0) {
+        try g.line("self._b.write_data(u16, {d}, 0, 0);", .{s.get_discriminant_offset() * 2});
+    }
+    const fields = try s.get_fields();
     for (0..fields.len()) |i| {
         const f = fields.get(@intCast(i));
         if (f.which() == .group) {

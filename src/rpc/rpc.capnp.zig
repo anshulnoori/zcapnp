@@ -679,6 +679,7 @@ pub const Call = struct {
         }
 
         pub fn init_send_results_to(self: @This()) _root.Call.SendResultsTo.Builder {
+            self._b.write_data(u16, 6, 0, 0);
             self._b.get_pointer(2).clear();
             return .{ ._b = self._b };
         }
@@ -1225,6 +1226,7 @@ pub const Disembargo = struct {
         }
 
         pub fn init_context(self: @This()) _root.Disembargo.Context.Builder {
+            self._b.write_data(u16, 4, 0, 0);
             self._b.write_data(u32, 0, 0, 0);
             self._b.write_data(u32, 0, 0, 0);
             self._b.write_data(u32, 0, 0, 0);

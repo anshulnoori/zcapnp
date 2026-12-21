@@ -343,3 +343,15 @@ test {
 test {
     _ = @import("canonical.zig");
 }
+
+test "initializing a group resets its union, as C++ does" {
+    var mb = capnp.MessageBuilder.init(testing.allocator);
+    defer mb.deinit();
+    const root = try mb.init_root(t.TestUnion);
+    try root.get_union0().set_u0f0sp("abc");
+    try testing.expectEqual(.u0f0sp, root.get_union0().which());
+    // C++'s initUnion0() zeroes every slot of the group, its discriminant
+    // included: the union holds its first member again.
+    const group = root.init_union0();
+    try testing.expectEqual(0, @backingInt(group.which()));
+}
