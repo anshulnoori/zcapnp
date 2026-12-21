@@ -1785,9 +1785,11 @@ fn promise_free_now(vat: *Vat, index: u32) void {
         const tail = &vat.promises[p.tail];
         assert(tail.tail_of == index);
         tail.tail_of = none;
-        // As in `rpc.c++`, a question that took a running answer's results
-        // owns that call: dropping it cancels the call.
-        if (tail.state == .pending and tail.answer != null and tail.answer.?.taken) {
+        // As in `rpc.c++`, the caller owns its tail call, local or a
+        // running answer whose results a question took: dropping the caller
+        // cancels it. A question goes with its `Finish`.
+        const taken = tail.answer != null and tail.answer.?.taken;
+        if (tail.state == .pending and (tail.route == .local or taken)) {
             @atomicStore(bool, &tail.canceled, true, .monotonic);
         }
         vat.promise_unref(p.tail);
@@ -2146,7 +2148,19 @@ fn deliver(vat: *Vat, index: u32) void {
                     } };
                     return vat.send_call(q.session, index, target);
                 },
-                .none, .local => return vat.list_push(&p.queued, index),
+                .none, .local => {
+                    // A call that would wait for its own result, such as a
+                    // tail call to a pipeline on the call it ends, never
+                    // runs: it fails, as a peer's call on its own answer
+                    // does.
+                    const own = vat.slots[index].promise.index;
+                    const own_list = &vat.promises[own].queued;
+                    if (pl.promise == own or vat.call_waits_in(pl.promise, own_list)) {
+                        const failure: Failure = .init(.failed, "call waits for its own result");
+                        return vat.fail_call(index, failure);
+                    }
+                    return vat.list_push(&p.queued, index);
+                },
             }
         },
     }
@@ -3318,10 +3332,17 @@ fn link(vat: *Vat, index: u32, target: u32) bool {
 /// Linking `index` to `from` would leave that call waiting on its own
 /// result.
 fn waits_for(vat: *Vat, from: u32, index: u32) bool {
-    var p = vat.pipeline_promise(from) orelse return false;
+    const p = vat.pipeline_promise(from) orelse return false;
+    return vat.call_waits_in(p, &vat.clients[index].queued);
+}
+
+/// Whether the unsent call of promise `start` waits in `list`: in it, or
+/// behind calls and embargoes that do.
+fn call_waits_in(vat: *Vat, start: u32, list: *const List) bool {
+    var p = start;
     for (0..vat.promises.len + vat.clients.len) |_| {
         const queue = vat.promises[p].queue orelse return false;
-        if (queue == &vat.clients[index].queued) return true;
+        if (queue == list) return true;
         // The call waits on another promise's pipeline, or on a node: an
         // embargo, or a promise that nothing here resolves.
         const offset = @intFromPtr(queue) -% @intFromPtr(vat.promises.ptr);

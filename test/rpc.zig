@@ -1672,6 +1672,32 @@ fn test_tail_call_cancel(driver: Driver) !void {
     try settle(io, &pair, 0);
 }
 
+/// Dropping a call cancels the tail call it ended with on a local server,
+/// as `rpc.c++` cancels the tail call's promise.
+fn test_tail_call_cancel_local(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var caller_impl: TestTailCallerImpl = .{ .io = io };
+    const caller: TailCaller.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(TailCaller, &caller_impl)),
+    };
+    defer caller.raw.release(io);
+    var callee_impl: HangingTailCallee = .{};
+    const callee = try vat.local_client(io, rpc.Server.of(TailCallee, &callee_impl));
+    var promise = try tail_foo(io, caller, callee);
+    callee.release(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(1, callee_impl.count);
+    try testing.expect(!callee_impl.deferred.?.is_canceled());
+    promise.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expect(callee_impl.deferred.?.is_canceled());
+    callee_impl.deferred.?.fail(io, .init(.failed, "canceled"));
+    _ = try vat.sync(io);
+}
+
 /// `Rpc.TailCallCancelRace`: the caller cancels as the server makes its
 /// tail call, from a deferred call. The callee is called once and canceled,
 /// whichever comes first.
@@ -2605,6 +2631,38 @@ fn test_take_from_other_question_names_an_untaken_redirect(driver: Driver) !void
     }
 }
 
+/// A tail call to a pipeline on the call it ends would wait for its own
+/// result: a peer passes `echo` a capability in that call's own answer.
+/// It fails, and nothing is left held, where it once queued on itself.
+fn test_tail_call_to_its_own_pipeline(driver: Driver) !void {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |field| {
+        var r: RawMoreStuff = undefined;
+        try r.init(io, driver, Pair.options);
+        defer r.deinit(io);
+        r.impl.tail_echo = true;
+        try r.call(io, .{
+            .question = 1,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = if (field)
+                &.{.{ .receiver_answer_field = .{ .question = 1, .field = 0 } }}
+            else
+                &.{.{ .receiver_answer = 1 }},
+        });
+        var m = try r.raw.next_return(1);
+        defer m.deinit();
+        const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.exception, ret.which());
+        try testing.expectEqualStrings(
+            "call waits for its own result",
+            try (try ret.get_exception()).get_reason(),
+        );
+        try expect_freed_on_disconnect(io, &r);
+    }
+}
+
 /// A peer must not redirect a tail call back to the call that made it: the
 /// two would wait for each other forever, and hold each other.
 fn test_take_from_other_question_cannot_close_a_cycle(driver: Driver) !void {
@@ -3293,8 +3351,14 @@ const Fuzzer = struct {
             .promised_field = if (random.boolean()) 0 else null,
             .interface_id = MoreStuff.type_id,
             .method_id = method,
-            .caps = switch (random.uintLessThan(u2, 3)) {
+            .caps = switch (random.uintLessThan(u3, 5)) {
                 0 => &.{},
+                // A capability in this call's own answer: a tail-calling
+                // `echo` then calls a pipeline on the call it ends.
+                1 => if (random.boolean())
+                    &.{.{ .receiver_answer = q }}
+                else
+                    &.{.{ .receiver_answer_field = .{ .question = q, .field = 0 } }},
                 else => if (promise)
                     &.{.{ .sender_promise = cap_id }}
                 else
@@ -4180,6 +4244,10 @@ test "TailCallCancel" {
     for (drivers) |driver| try test_tail_call_cancel(driver);
 }
 
+test "local: TailCallCancel" {
+    for (drivers) |driver| try test_tail_call_cancel_local(driver);
+}
+
 test "TailCallCancelRace" {
     for (drivers) |driver| try test_tail_call_cancel_race(driver);
 }
@@ -4246,6 +4314,10 @@ test "Resolve to itself or of a non-promise" {
 
 test "takeFromOtherQuestion names an untaken redirect" {
     for (drivers) |driver| try test_take_from_other_question_names_an_untaken_redirect(driver);
+}
+
+test "tail call to its own pipeline" {
+    for (drivers) |driver| try test_tail_call_to_its_own_pipeline(driver);
 }
 
 test "takeFromOtherQuestion cannot close a cycle" {
