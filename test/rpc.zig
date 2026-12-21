@@ -85,13 +85,9 @@ const Pair = struct {
     /// the default 8 MiB memory-lock limit.
     const options: rpc.Options = .{
         .sessions_max = 2,
-        .questions_max = 8,
-        .answers_max = 8,
+        .calls_max = 8,
         .message_bytes_max = 64 * 1024,
-        .imports_max = 32,
-        .exports_max = 32,
-        .clients_max = 128,
-        .promises_max = 64,
+        .caps_max = 32,
     };
 
     fn init(pair: *Pair, io: Io, driver: Driver, bootstrap_server: ?rpc.Server) !void {
@@ -1430,11 +1426,8 @@ fn test_return_aborts_its_session_midway(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
     // Room for one import, so all but one descriptor need a `Release`.
-    options.questions_max = 2;
-    options.answers_max = 2;
-    options.imports_max = 1;
-    options.exports_max = 2;
-    options.embargoes_max = 1;
+    options.calls_max = 2;
+    options.caps_max = 1;
     options.caps_per_message_max = 64;
     var raw: Raw = undefined;
     try raw.init_options(io, driver, null, options);
@@ -1728,11 +1721,8 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         // Tight tables, different for each run, so that some messages
         // overflow them. The bootstrap keeps one answer.
         var options = Pair.options;
-        options.questions_max = 1 + random.uintLessThan(u16, 4);
-        options.answers_max = 2 + random.uintLessThan(u16, 3);
-        options.imports_max = 1 + random.uintLessThan(u16, 4);
-        options.exports_max = 1 + random.uintLessThan(u16, 4);
-        options.embargoes_max = 1 + random.uintLessThan(u16, 2);
+        options.calls_max = 2 + random.uintLessThan(u16, 3);
+        options.caps_max = 1 + random.uintLessThan(u16, 4);
         // Up to 64, so one message can carry many more new imports than
         // the vat's table holds, each of which it releases.
         options.caps_per_message_max = 4 + random.uintLessThan(u16, 61);
@@ -2317,8 +2307,9 @@ fn test_return_without_caps_needs_no_finish(driver: Driver) !void {
 fn test_shutdown_with_a_full_outbox(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
-    options.questions_max = 512;
-    options.promises_max = 512;
+    // Room for the 400 calls below on the one connection.
+    options.sessions_max = 1;
+    options.calls_max = 400;
     var raw: Raw = undefined;
     try raw.init_options(io, driver, null, options);
     defer raw.deinit(io);

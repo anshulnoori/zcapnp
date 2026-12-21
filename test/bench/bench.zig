@@ -28,24 +28,17 @@ const depth_max = 256;
 /// Small messages: room for 256 calls in flight each way on one connection.
 const options_small: rpc.Options = .{
     .sessions_max = 1,
-    .questions_max = depth_max,
-    .answers_max = depth_max,
+    .calls_max = depth_max,
     .message_bytes_max = 16 * 1024,
-    .clients_max = 64,
-    .promises_max = 2 * depth_max + 16,
-    .local_slots = 4,
-    .inbox_count = 1024,
+    .caps_max = 16,
 };
 
 /// Messages up to 2 MiB, with few in flight.
 const options_large: rpc.Options = .{
     .sessions_max = 1,
-    .questions_max = 8,
-    .answers_max = 8,
+    .calls_max = 8,
     .message_bytes_max = 2 * 1024 * 1024,
-    .clients_max = 64,
-    .promises_max = 32,
-    .local_slots = 4,
+    .caps_max = 16,
 };
 
 const Driver = enum { io, uring };

@@ -36,32 +36,21 @@ pub const Options = struct {
     message_bytes_max: u32 = 256 * 1024,
     /// Connections open at once.
     sessions_max: u16 = 4,
-    /// Calls this vat has in flight on one connection. More wait their turn.
-    questions_max: u16 = 16,
-    /// Calls a peer may have in flight. More fail as overloaded.
-    answers_max: u16 = 16,
-    /// Capabilities a peer may have given this vat on one connection.
-    imports_max: u16 = 256,
-    /// Capabilities this vat may have given a peer on one connection.
-    exports_max: u16 = 256,
-    /// Promise resolutions waiting for a loopback on one connection.
-    embargoes_max: u16 = 16,
-    /// Clients of the whole vat: local servers, imports, and pipelines.
-    clients_max: u32 = 1024,
-    /// Results of the whole vat being computed or held.
-    promises_max: u32 = 256,
+    /// Calls in flight on one connection, in each direction. More calls
+    /// this vat makes wait their turn; more from the peer fail as
+    /// overloaded. Also the promise resolutions waiting for a loopback.
+    calls_max: u16 = 16,
+    /// Capabilities on one connection, in each direction: given by the
+    /// peer, and given to it.
+    caps_max: u16 = 256,
     /// Capabilities in one message.
     caps_per_message_max: u16 = 64,
-    /// Segments in one received message.
-    segments_per_frame_max: u16 = 32,
-    /// Message slots beyond what the connections need, for local calls.
-    local_slots: u32 = 16,
-    /// Commands waiting for the actor.
-    inbox_count: u32 = 256,
     /// The capability a peer's `Bootstrap` gets.
     bootstrap: ?Server = null,
 };
 
+/// Segments in one received message.
+pub const segments_per_frame_max = 32;
 /// The longest transform path of a pipelined call.
 pub const pipeline_ops_max = 8;
 /// Bytes of an exception's reason that a vat keeps.
@@ -299,7 +288,6 @@ pub const Slot = struct {
     /// message's first segment starts at `header_room`, so that its segment
     /// table ends exactly where the segment begins.
     bytes: []align(word_bytes) u8,
-    header_room: u32,
     state: enum { free, frame, building } = .free,
     caps: layout.CapTable,
     segments: [][]const u8,
@@ -592,20 +580,31 @@ deferred: u32 = 0,
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
 
-/// Slots for whole messages: for each session, two per question and answer
-/// (the call or params, and the results) and two spares, plus the local ones.
+/// Slots for whole messages: for each session, two per call each way (the
+/// call or params, and the results) and two spares, plus one per call for
+/// local calls.
 pub fn slots_count(o: Options) u32 {
-    const per_session = 2 * (@as(u32, o.questions_max) + o.answers_max) + 2;
-    return @as(u32, o.sessions_max) * per_session + o.local_slots;
+    return @as(u32, o.sessions_max) * (4 * @as(u32, o.calls_max) + 2) + o.calls_max;
 }
 
-/// Records a session may have unwritten, beyond its slots: one finish per
-/// question, one return per answer, one release per import, one resolve
-/// per export, one disembargo per embargo, and a few more. Records past
-/// these come from a peer that sends faster than it reads, which aborts.
+/// Nodes of the whole vat: for each session and once more for local use,
+/// one per capability and two per call, for pipelines.
+fn clients_count(o: Options) u32 {
+    return (@as(u32, o.sessions_max) + 1) * (@as(u32, o.caps_max) + 2 * @as(u32, o.calls_max));
+}
+
+/// Promises of the whole vat: one per call each way on each session, and
+/// as many again for local calls.
+fn promises_count(o: Options) u32 {
+    return (@as(u32, o.sessions_max) + 1) * 2 * @as(u32, o.calls_max);
+}
+
+/// Records a session may have unwritten, beyond its slots: one finish or
+/// return per call each way, one release per import, one resolve per
+/// export, one disembargo per embargo, and a few more. Records past these
+/// come from a peer that sends faster than it reads, which aborts.
 fn records_per_session(o: Options) u32 {
-    return @as(u32, o.questions_max) + o.answers_max + o.imports_max + o.exports_max +
-        o.embargoes_max + 4;
+    return 3 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4;
 }
 
 /// Entries a session's outbox and waiting list can hold: records are
@@ -616,10 +615,8 @@ fn queue_count(vat: *const Vat) u32 {
     return 2 * @as(u32, @intCast(vat.slots.len)) + records_per_session(vat.options) + 1;
 }
 
-/// Bytes of segment table room before a slot's first segment.
-fn header_room(o: Options) u32 {
-    return @intCast(std.mem.alignForward(usize, 4 + 4 * @as(usize, o.segments_per_frame_max), 8));
-}
+/// Bytes of segment table room before a built message's first segment.
+const header_room = std.mem.alignForward(u32, 4 + 4 * segments_per_frame_max, 8);
 
 /// Initializes the vat in place. Everything it will use is allocated here,
 /// from `gpa`, and freed by `deinit`; nothing is allocated later.
@@ -627,7 +624,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     assert(options.message_bytes_max >= 2 * first_segment_words * word_bytes);
     assert(options.message_bytes_max % word_bytes == 0);
     assert(options.sessions_max > 0);
-    assert(options.questions_max > 0 and options.answers_max > 0);
+    assert(options.calls_max > 0 and options.caps_max > 0);
     vat.* = .{
         .allocator = gpa,
         .io = io,
@@ -652,17 +649,20 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     errdefer vat.arena.deinit();
     const a = vat.arena.allocator();
     try vat.init_slots(a);
-    vat.clients = try a.alloc(ClientEntry, options.clients_max);
+    const clients_max = clients_count(options);
+    const promises_max = promises_count(options);
+    vat.clients = try a.alloc(ClientEntry, clients_max);
     @memset(vat.clients, .{});
-    vat.exports = try a.alloc(Export, @as(usize, options.clients_max) * options.sessions_max);
+    vat.exports = try a.alloc(Export, @as(usize, clients_max) * options.sessions_max);
     @memset(vat.exports, .{});
-    vat.client_free = try free_list(u32, a, io, 0, options.clients_max);
-    vat.promises = try a.alloc(PromiseEntry, options.promises_max);
+    vat.client_free = try free_list(u32, a, io, 0, clients_max);
+    vat.promises = try a.alloc(PromiseEntry, promises_max);
     @memset(vat.promises, .{});
-    vat.promise_free = try free_list(u32, a, io, 0, options.promises_max);
-    vat.wakes = try a.alloc(Handle, options.promises_max);
-    vat.inbox = .init(try a.alloc(Command, options.inbox_count));
-    vat.dropped = .init(try a.alloc(u32, options.clients_max));
+    vat.promise_free = try free_list(u32, a, io, 0, promises_max);
+    vat.wakes = try a.alloc(Handle, promises_max);
+    // Room for a command per slot: a call, a frame, or a write.
+    vat.inbox = .init(try a.alloc(Command, vat.slots.len));
+    vat.dropped = .init(try a.alloc(u32, clients_max));
     vat.sessions = try a.alloc(Session, options.sessions_max);
     for (vat.sessions) |*s| try vat.init_session(a, s);
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
@@ -686,17 +686,15 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     const bytes = @as(usize, count) * o.message_bytes_max;
     vat.bytes_buffer = try a.alignedAlloc(u8, .@"8", bytes);
     vat.slots = try a.alloc(Slot, count);
-    vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * o.segments_per_frame_max);
+    vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * segments_per_frame_max);
     vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
     const lists = try a.alignedAlloc(u8, .@"8", @as(usize, count) * list_bytes);
     for (vat.slots, 0..) |*slot, i| {
-        const segs_max = o.segments_per_frame_max;
         slot.* = .{
             .list_bytes = @alignCast(lists[i * list_bytes ..][0..list_bytes]),
             .bytes = @alignCast(vat.bytes_buffer[i * o.message_bytes_max ..][0..o.message_bytes_max]),
-            .header_room = header_room(o),
             .caps = .{ .clients = vat.caps_buffer[i * o.caps_per_message_max ..][0..o.caps_per_message_max] },
-            .segments = vat.segments_buffer[i * segs_max ..][0..segs_max],
+            .segments = vat.segments_buffer[i * segments_per_frame_max ..][0..segments_per_frame_max],
         };
     }
     vat.slots_free = try free_list(u32, a, vat.io, 0, count);
@@ -709,8 +707,8 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
         .outbox = undefined,
         .outbox_buffer = try a.alloc(Entry, vat.queue_count()),
     };
-    try s.answers.ensureTotalCapacity(a, o.answers_max);
-    try s.imports.ensureTotalCapacity(a, o.imports_max);
+    try s.answers.ensureTotalCapacity(a, o.calls_max);
+    try s.imports.ensureTotalCapacity(a, o.caps_max);
     reset_session(s);
 }
 
@@ -864,7 +862,7 @@ fn slot_build(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.state == .free);
     assert(slot.refs == 0 and !slot.writing);
-    const first = slot.bytes[slot.header_room..];
+    const first = slot.bytes[header_room..];
     const first_len = @min(first.len, first_segment_words * word_bytes);
     slot.list_fba = .init(slot.list_bytes);
     slot.rest_fba = .init(first[first_len..]);
@@ -953,9 +951,9 @@ fn slot_seal(vat: *Vat, index: u32) void {
     const count: u32 = @intCast(slot.builder.segment_count());
     assert(count > 0);
     const header_bytes: u32 = @intCast(std.mem.alignForward(usize, 4 + 4 * @as(usize, count), 8));
-    assert(header_bytes <= slot.header_room);
-    slot.frame_start = slot.header_room - header_bytes;
-    const header = slot.bytes[slot.frame_start..slot.header_room];
+    assert(header_bytes <= header_room);
+    slot.frame_start = header_room - header_bytes;
+    const header = slot.bytes[slot.frame_start..header_room];
     @memset(header, 0);
     std.mem.writeInt(u32, header[0..4], count - 1, .little);
     for (0..count) |i| {
@@ -963,7 +961,7 @@ fn slot_seal(vat: *Vat, index: u32) void {
         std.mem.writeInt(u32, header[4 + 4 * i ..][0..4], size_words, .little);
     }
     const first = @intFromPtr(slot.builder.segment(0).ptr);
-    assert(first == @intFromPtr(slot.bytes.ptr) + slot.header_room);
+    assert(first == @intFromPtr(slot.bytes.ptr) + header_room);
 }
 
 /// The pieces of a sealed slot's frame, in order: the segment table with
@@ -974,7 +972,7 @@ pub fn frame_parts(vat: *Vat, index: u32, parts: [][]const u8) [][]const u8 {
     const count = slot.builder.segment_count();
     assert(parts.len >= count);
     const first = slot.builder.segment(0);
-    parts[0] = slot.bytes[slot.frame_start .. slot.header_room + first.len];
+    parts[0] = slot.bytes[slot.frame_start .. header_room + first.len];
     for (1..count) |i| parts[i] = slot.builder.segment(i);
     return parts[0..count];
 }
@@ -985,7 +983,7 @@ pub fn frame_parts(vat: *Vat, index: u32, parts: [][]const u8) [][]const u8 {
 pub fn frame_bytes(vat: *Vat, prefix: []const u8) error{Refused}!?u32 {
     if (prefix.len < 4) return null;
     const count = std.mem.readInt(u32, prefix[0..4], .little) +% 1;
-    if (count == 0 or count > vat.options.segments_per_frame_max) return error.Refused;
+    if (count == 0 or count > segments_per_frame_max) return error.Refused;
     const size = (framing.frame_size(prefix, vat.options.reader) catch
         return error.Refused) orelse return null;
     if (size > vat.options.message_bytes_max) return error.Refused;
@@ -1757,7 +1755,7 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
     const slot = &vat.slots[index];
     slot.wire_target = target;
     slot.session = session;
-    if (s.waiting.count > 0 or s.questions == vat.options.questions_max) {
+    if (s.waiting.count > 0 or s.questions == vat.options.calls_max) {
         // A call on a question's results keeps the question until it is
         // sent: its `Finish` must not overtake the call.
         if (target == .promised) vat.promise_ref(target.promised.question);
@@ -1772,7 +1770,7 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     while (s.state == .open) {
         const next = s.waiting.peek() orelse return;
-        if (next.* == .slot and s.questions == vat.options.questions_max) return;
+        if (next.* == .slot and s.questions == vat.options.calls_max) return;
         switch (s.waiting.pop()) {
             .slot => |index| {
                 const target = vat.slots[index].wire_target;
@@ -1993,7 +1991,7 @@ fn failure_of(e: wire.Exception.Reader) Failure {
 /// Sends promise `index` to the peer on `session` as a question.
 fn question_start(vat: *Vat, session: u16, index: u32) void {
     const s = &vat.sessions[session];
-    assert(s.questions < vat.options.questions_max);
+    assert(s.questions < vat.options.calls_max);
     s.questions += 1;
     vat.promises[index].route = .{ .question = .{ .session = session } };
 }
@@ -2052,7 +2050,7 @@ fn question_wanted(vat: *Vat, index: u32) bool {
 fn start_bootstrap(vat: *Vat, session: u16, p_index: u32) void {
     const s = &vat.sessions[session];
     const p = &vat.promises[p_index];
-    if (s.state != .open or s.questions == vat.options.questions_max) {
+    if (s.state != .open or s.questions == vat.options.calls_max) {
         p.route = .local;
         const f: Failure = if (s.state != .open)
             .init(.disconnected, "connection closed")
@@ -2144,7 +2142,7 @@ fn send_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) void {
 fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
     const s = &vat.sessions[session];
     if (s.answers.contains(id)) return vat.violate("question id already in use");
-    if (s.answers.count() >= vat.options.answers_max) return null;
+    if (s.answers.count() >= vat.options.calls_max) return null;
     const p = vat.promise_new() orelse return null;
     vat.promises[p].answer = .{ .session = session, .id = id, .sent_elsewhere = elsewhere };
     s.answers.putAssumeCapacity(id, p);
@@ -2477,7 +2475,7 @@ fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Viol
         // freed it, so it serves again.
         return vat.client_revive(c);
     }
-    const c = (if (s.imports.count() < vat.options.imports_max) vat.client_new(.{ .import = .{
+    const c = (if (s.imports.count() < vat.options.caps_max) vat.client_new(.{ .import = .{
         .session = session,
         .id = id,
         .remote_refs = 1,
@@ -2632,7 +2630,7 @@ fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
     if (s.state != .open) return error.Disconnected;
     const x = vat.export_of(session, index);
     if (x.refs == 0) {
-        if (s.exports == vat.options.exports_max) return error.Overloaded;
+        if (s.exports == vat.options.caps_max) return error.Overloaded;
         s.exports += 1;
         _ = vat.client_dup_index(index);
         x.* = .{ .promise = promise };
@@ -2718,7 +2716,7 @@ fn reaches_session(vat: *Vat, index: u32, session: u16) bool {
 fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: WireTarget) bool {
     const s = &vat.sessions[session];
     if (s.state != .open) return false;
-    if (s.embargoes == vat.options.embargoes_max) {
+    if (s.embargoes == vat.options.calls_max) {
         vat.abort_later(session, .init(.overloaded, "too many embargoes"));
         return false;
     }

@@ -29,10 +29,8 @@ const function_caps_max = 16;
 
 const options: rpc.Options = .{
     .sessions_max = 4,
-    .questions_max = 8,
-    .answers_max = 8,
+    .calls_max = 8,
     .message_bytes_max = 64 * 1024,
-    .local_slots = 8,
 };
 
 const Driver = enum { io, uring };

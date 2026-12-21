@@ -140,9 +140,11 @@ objects) and the nesting limit (default 64). `read_message` refuses segment
 tables over 512 segments or larger than the traversal limit before allocating.
 
 An RPC peer is held to more: a frame over `message_bytes_max` (256 KiB) or
-`segments_per_frame_max` (32) segments ends the connection before it is
-read, and every table it can grow (questions, answers, imports, exports,
-embargoes, caps per message, pipeline path length) has a fixed bound. A
+32 segments ends the connection before it is read, and everything it can
+grow has a fixed bound: calls in flight each way (`calls_max`, 16),
+capabilities each way (`caps_max`, 256), caps per message
+(`caps_per_message_max`, 64), and pipeline path length (8). The vat sizes
+its tables, message slots, and queues from these and `sessions_max`. A
 message that breaks the protocol gets `Abort`, as in C++.
 
 ## Testing
