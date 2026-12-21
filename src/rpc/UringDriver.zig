@@ -478,7 +478,9 @@ fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void 
     if (res <= 0) {
         c.read_ended = true;
         driver.release_read_slot(c);
-        if (c.state == .open) driver.disconnect(c, session);
+        // What the vat queued, its `Abort` last, goes out first, as C++
+        // writes before it shuts the stream: `step` disconnects then.
+        if (c.state == .open) driver.vat.apply(.{ .disconnected = session });
         return;
     }
     c.read_bytes += @intCast(res);

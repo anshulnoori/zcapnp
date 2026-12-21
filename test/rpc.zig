@@ -7421,3 +7421,35 @@ fn test_take_from_a_freed_answer(driver: Driver) !void {
 test "takeFromOtherQuestion of an answer freed meanwhile fails" {
     for (drivers) |driver| try test_take_from_a_freed_answer(driver);
 }
+
+/// A peer sends two Bootstraps, then shuts its write side and reads to
+/// the end: as C++ and the std.Io driver do, the vat writes what it queued,
+/// then its `Abort`, before it hangs up.
+fn test_half_closed_peer(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    try raw.send_bootstrap(io, 0);
+    try raw.send_bootstrap(io, 1);
+    try raw.stream.shutdown(io, .send);
+    var returns: u32 = 0;
+    var aborts: u32 = 0;
+    while (try raw.next()) |m| {
+        var reply = m;
+        defer reply.deinit();
+        switch ((try reply.get_root(rpc.wire.Message)).which()) {
+            .@"return" => returns += 1,
+            .abort => aborts += 1,
+            else => {},
+        }
+    }
+    try testing.expectEqual(2, returns);
+    try testing.expectEqual(1, aborts);
+}
+
+test "a half-closed peer gets every answer, then the Abort" {
+    for (0..10) |_| for (drivers) |driver| try test_half_closed_peer(driver);
+}
