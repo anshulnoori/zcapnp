@@ -77,6 +77,8 @@ const list_bytes_control = 256;
 const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
+/// Spins of a task waiting for a result before it sleeps: about 20 µs.
+const spin_count = 4096;
 
 comptime {
     assert(reason_bytes_max + 128 < control_bytes);
@@ -392,6 +394,8 @@ wake: ?struct { ctx: *anyopaque, function: *const fn (ctx: *anyopaque) void } = 
 promise_exports_pending: u32 = 0,
 /// The bootstrap capability's client, made on first use and held by the vat.
 bootstrap_client: u32 = none,
+/// Whether waiting tasks spin before they sleep: only with several cores.
+spin: bool = false,
 /// Why the peer being handled broke the protocol.
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
@@ -444,6 +448,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .dropped = undefined,
     };
     errdefer vat.arena.deinit();
+    vat.spin = (std.Thread.getCpuCount() catch 1) > 1;
     const a = vat.arena.allocator();
     try vat.init_slots(a);
     vat.clients = try a.alloc(ClientEntry, options.clients_max);
@@ -581,6 +586,16 @@ pub fn post(vat: *Vat, io: Io, command: Command) Error!void {
 pub fn post_uncancelable(vat: *Vat, io: Io, command: Command) void {
     vat.inbox.putOneUncancelable(io, command) catch return;
     if (vat.wake) |w| w.function(w.ctx);
+}
+
+/// Whether commands wait in the inbox, for a driver about to sleep. Taking
+/// the inbox's lock orders this look against every post. Only the actor
+/// closes the inbox, so a close needs no wake.
+pub fn inbox_pending(vat: *Vat) bool {
+    const q = &vat.inbox.type_erased;
+    q.mutex.lockUncancelable(vat.io);
+    defer q.mutex.unlock(vat.io);
+    return q.len > 0 or q.putters.first != null;
 }
 
 /// Applies one command. Actor only.
@@ -1228,6 +1243,15 @@ pub const RawPromise = struct {
         const vat = self.vat;
         vat.check_promise(self.handle);
         const p = &vat.promises[self.handle.index];
+        // A result often lands within microseconds. Spinning that long
+        // first spares the actor a futex wake for each result, which only
+        // pays while another core runs the actor.
+        if (vat.spin) {
+            for (0..spin_count) |_| {
+                if (p.event.isSet()) break;
+                std.atomic.spinLoopHint();
+            }
+        }
         try p.event.wait(io);
         assert(p.state == .done);
         if (p.failed) return p.failure.to_error();

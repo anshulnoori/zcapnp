@@ -52,6 +52,10 @@ event_fd: linux.fd_t,
 /// Where the eventfd read lands.
 wake_count: u64 = 0,
 wake_armed: bool = false,
+/// Whether the loop may be about to wait in the kernel, so a post must
+/// write the eventfd to wake it. Otherwise the loop applies the post on
+/// its next turn without one, sparing a syscall on each side.
+sleeping: std.atomic.Value(bool) = .init(false),
 /// Whether the slots are one registered buffer. Registering fails when the
 /// slots exceed the memory-lock limit; plain reads and writes then serve.
 registered: bool = false,
@@ -116,6 +120,8 @@ pub fn deinit(driver: *UringDriver) void {
 
 fn wake(ctx: *anyopaque) void {
     const driver: *UringDriver = @ptrCast(@alignCast(ctx));
+    // One poster writes; the loop clears the flag itself once it runs.
+    if (driver.sleeping.cmpxchgStrong(true, false, .acq_rel, .monotonic) != null) return;
     const one: u64 = 1;
     // A full counter already wakes the loop, so a failed write loses nothing.
     _ = linux.write(driver.event_fd, std.mem.asBytes(&one), @sizeOf(u64));
@@ -171,7 +177,18 @@ pub fn run(driver: *UringDriver) !void {
             }, 0);
             driver.wake_armed = true;
         }
-        _ = try ring.submit_and_wait(1);
+        // Announce the wait, then look once more: the inbox lock orders a
+        // post either before this look or after the announcement, so the
+        // poster then writes the eventfd. Commands that came meanwhile are
+        // applied on the next turn instead of waiting.
+        driver.sleeping.store(true, .seq_cst);
+        if (driver.vat.inbox_pending()) {
+            driver.sleeping.store(false, .monotonic);
+            _ = try ring.submit();
+        } else {
+            _ = try ring.submit_and_wait(1);
+            driver.sleeping.store(false, .monotonic);
+        }
         const n = try ring.copy_cqes(&cqes, 0);
         for (cqes[0..n]) |cqe| driver.complete(cqe);
     }
