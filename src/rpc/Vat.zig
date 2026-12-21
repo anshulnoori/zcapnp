@@ -606,6 +606,9 @@ const PromiseEntry = struct {
     /// Whether the result slot went to the peer as a `Return`, so its cap
     /// table names exports that a `Finish` may release.
     returned: bool = false,
+    /// The reader `RawPromise.wait` gives its response: here, it stays in
+    /// place while the response moves. Only the waiting task touches it.
+    reader: layout.MessageReader = undefined,
     canceled: bool = false,
     /// Whether a task holds the call deferred and may still end it. The
     /// task and a shutdown each take it, under `Vat.deferred_lock`, and
@@ -2663,7 +2666,8 @@ pub const RawPromise = struct {
         assert(p.state == .done);
         if (p.failed) return p.failure.to_error();
         if (p.result == none) return .{ .reader = null };
-        return .{ .reader = vat.slots[p.result].reader };
+        p.reader = vat.slots[p.result].reader;
+        return .{ .reader = &p.reader };
     }
 
     /// Waits for a result that is not done yet. A result often lands within
@@ -2700,13 +2704,14 @@ pub const RawPromise = struct {
     }
 };
 
-/// Results to read. Keep it in place while reading: readers point into it.
+/// Results to read, valid until the promise's `deinit`.
 pub const RawResponse = struct {
-    /// A copy of the result slot's reader, with its own traversal budget.
-    reader: ?layout.MessageReader,
+    /// A copy of the result slot's reader, with its own traversal budget,
+    /// kept in the promise's entry so the response can move.
+    reader: ?*layout.MessageReader,
 
     pub fn content(self: *RawResponse) Error!layout.PointerReader {
-        const r = if (self.reader) |*r| r else return .{};
+        const r = self.reader orelse return .{};
         const ret = try (try r.get_root(wire.Message)).get_return();
         return (try ret.get_results()).get_content();
     }

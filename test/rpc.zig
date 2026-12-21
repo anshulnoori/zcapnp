@@ -6799,3 +6799,27 @@ fn test_shutdown_fails_deferred_local_call(driver: Driver) !void {
 test "a vat that shuts down fails a deferred local call" {
     for (drivers) |driver| try test_shutdown_fails_deferred_local_call(driver);
 }
+
+test "a response moved after results still reads" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var pair: Pair = undefined;
+    try pair.init(io, .io, rpc.Server.of(TestInterface, &impl));
+    defer pair.deinit(io);
+    const client = try pair.bootstrap(io, TestInterface);
+    defer client.raw.release(io);
+    var request = try client.foo(io);
+    const params = try request.params();
+    params.set_i(123);
+    params.set_j(true);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    var first = try promise.wait(io);
+    const results = try first.results();
+    // Moved, and its old place reused: readers must not point into it.
+    const moved = first;
+    @memset(std.mem.asBytes(&first), 0);
+    _ = moved;
+    try testing.expectEqualStrings("foo", try results.get_x());
+}

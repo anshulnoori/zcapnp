@@ -260,8 +260,8 @@ pub fn Promise(comptime M: type) type {
 
         const Self = @This();
 
-        /// Waits for the call to return. The response stays valid until
-        /// `deinit`.
+        /// Waits for the call to return. The response stays valid, and may
+        /// move, until `deinit`.
         pub fn wait(self: *Self, io: Io) Error!Response(M) {
             return .{ .raw = try self.raw.wait(io) };
         }
