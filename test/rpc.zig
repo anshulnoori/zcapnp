@@ -6823,3 +6823,83 @@ test "a response moved after results still reads" {
     _ = moved;
     try testing.expectEqualStrings("foo", try results.get_x());
 }
+
+/// A peer chains tail links with `takeFromOtherQuestion` on calls the vat
+/// forwards back to it, then frees the chain from its head.
+fn test_take_chain_frees(driver: Driver) !void {
+    // The vat's actor runs with a small stack, which one frame per link
+    // would overflow.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const n = 2000;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = @intCast(n + 2);
+    options.message_bytes_max = 16 * 1024;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    // Question 1: echo returns the peer's capability 7, an import in the vat.
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(1);
+    echoed.deinit();
+    // Calls b_k on that capability, results to stay in the vat: the vat
+    // forwards each back here as its question q_k.
+    const qs = try testing.allocator.alloc(u32, n);
+    defer testing.allocator.free(qs);
+    for (0..n) |k| {
+        try r.call(io, .{
+            .question = @intCast(100 + k),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .promised = 1,
+            .promised_field = 0,
+            .yourself = true,
+        });
+        qs[k] = try r.raw.next_call();
+    }
+    // q_k takes its results from b_{k+1}: promise b_k's tail is b_{k+1}.
+    for (0..n - 1) |k| {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(qs[k]);
+        ret.set_release_param_caps(false);
+        ret.set_take_from_other_question(@intCast(100 + k + 1));
+        try r.raw.send_message(io, &msg);
+    }
+    // The last returns: the whole chain completes, in a loop.
+    {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(qs[n - 1]);
+        ret.set_release_param_caps(false);
+        _ = try ret.init_results();
+        try r.raw.send_message(io, &msg);
+    }
+    _ = try r.raw.sync(io, 0);
+    // Finish every answer but the head: each is then held by its link only.
+    var k: u32 = n;
+    while (k > 1) {
+        k -= 1;
+        try r.raw.send_finish(io, 100 + k, false);
+    }
+    const before = try r.raw.sync(io, 0);
+    try testing.expect(before.promises > n);
+    try r.raw.send_finish(io, 100, false);
+    const after = try r.raw.sync(io, 0);
+    try testing.expect(after.promises < 4);
+}
+
+test "a peer's chain of takeFromOtherQuestion links frees in a loop" {
+    for (drivers) |driver| try test_take_chain_frees(driver);
+}

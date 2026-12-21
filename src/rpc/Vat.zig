@@ -2191,6 +2191,11 @@ fn promise_unref(vat: *Vat, index: u32) void {
 /// Nobody wants the result any more: cancels the call it waits for, if it
 /// is remote, and frees the entry, or leaves that to its `Return`.
 fn promise_free_entry(vat: *Vat, index: u32) void {
+    if (vat.promise_free_ready(index)) vat.promise_free_now(index);
+}
+
+/// Sends a question's `Finish`; whether the entry can be freed now.
+fn promise_free_ready(vat: *Vat, index: u32) bool {
     const p = &vat.promises[index];
     assert(p.refs.load(.acquire) == 0);
     assert(p.answer == null);
@@ -2200,14 +2205,31 @@ fn promise_free_entry(vat: *Vat, index: u32) void {
     assert(p.state == .done or p.route != .local or p.tail != none);
     if (p.route == .question) {
         vat.send_finish(index);
-        if (!p.route.question.returned) return;
+        if (!p.route.question.returned) return false;
     }
-    vat.promise_free_now(index);
+    return true;
+}
+
+/// Frees entry `index`, and each tail call it held the last reference to.
+/// A loop: a peer chains tail links with `takeFromOtherQuestion` on calls
+/// this vat forwards back to it, as many as there are promises.
+fn promise_free_now(vat: *Vat, index: u32) void {
+    var at = index;
+    for (0..vat.promises.len) |_| {
+        const tail = vat.promise_free_one(at);
+        if (tail == none) return;
+        const before = vat.promises[tail].refs.fetchSub(1, .acq_rel);
+        assert(before > 0);
+        if (before != 1 or !vat.promise_free_ready(tail)) return;
+        at = tail;
+    }
+    unreachable;
 }
 
 /// The one place an entry is freed: no references, and no question the
-/// peer still answers.
-fn promise_free_now(vat: *Vat, index: u32) void {
+/// peer still answers. Returns its tail call, whose reference the caller
+/// drops next.
+fn promise_free_one(vat: *Vat, index: u32) u32 {
     const p = &vat.promises[index];
     assert(p.refs.load(.acquire) == 0);
     assert(p.route != .question or p.route.question.returned);
@@ -2215,8 +2237,9 @@ fn promise_free_now(vat: *Vat, index: u32) void {
     assert(p.queue == null);
     // The tail holds no reference back, so it never outlives this one.
     assert(p.tail_of == none);
-    if (p.tail != none) {
-        const tail = &vat.promises[p.tail];
+    const tail_index = p.tail;
+    if (tail_index != none) {
+        const tail = &vat.promises[tail_index];
         assert(tail.tail_of == index);
         tail.tail_of = none;
         // As in `rpc.c++`, the caller owns its tail call, local or a
@@ -2226,7 +2249,6 @@ fn promise_free_now(vat: *Vat, index: u32) void {
         if (tail.state == .pending and (tail.route == .local or taken)) {
             @atomicStore(bool, &tail.canceled, true, .monotonic);
         }
-        vat.promise_unref(p.tail);
     }
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
@@ -2234,6 +2256,7 @@ fn promise_free_now(vat: *Vat, index: u32) void {
     p.state = .free;
     p.generation +%= 1;
     vat.promise_free.putOneUncancelable(vat.io, index) catch unreachable;
+    return tail_index;
 }
 
 /// The promise of a call now has a route, so calls queued on its pipeline
