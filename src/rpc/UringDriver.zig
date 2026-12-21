@@ -115,10 +115,11 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
     vat.wake = .{ .ctx = driver, .function = wake };
     // The loop has a thread of its own, so a task waiting for a result may
     // spin while it runs on another core. With every thread pinned to one
-    // core, spinning would only delay the loop, so the task yields to it.
-    // The std.Io driver's tasks need the cores more than its waiters would
+    // core, spinning would only delay the loop, and yielding to it hands
+    // it the core before it has much to do: the task just sleeps. The
+    // std.Io driver's tasks need the cores more than its waiters would
     // gain.
-    vat.before_sleep = if (cores > 1) .spin else .yield;
+    vat.spin_before_sleep = cores > 1;
 }
 
 pub fn deinit(driver: *UringDriver) void {

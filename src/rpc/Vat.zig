@@ -622,13 +622,10 @@ dropped: Io.Queue(u32),
 wake: ?struct { ctx: *anyopaque, function: *const fn (ctx: *anyopaque) void } = null,
 /// The bootstrap capability's client, made on first use and held by the vat.
 bootstrap_client: u32 = none,
-/// What a task waiting for a result does before it sleeps, set by a
-/// driver whose actor runs on a thread of its own. With a core for that
-/// thread and one for the task, it spins. With one core, it yields once:
-/// the actor's thread often waits preempted mid-turn, and finishing the
-/// turn completes more results, so the task then finds a batch done
-/// instead of sleeping once per result.
-before_sleep: enum { nothing, spin, yield } = .nothing,
+/// Whether a task waiting for a result spins before it sleeps, set by a
+/// driver whose actor runs on a thread of its own, when there is a core
+/// for that thread and one for the task.
+spin_before_sleep: bool = false,
 /// Recent waits for results that were not done yet, in nanoseconds: a
 /// moving average that tasks update without ordering, as a hint.
 wait_ns: std.atomic.Value(u32) = .init(0),
@@ -1788,8 +1785,7 @@ pub const RawPromise = struct {
     fn wait_slow(vat: *Vat, io: Io, event: *Io.Event) Io.Cancelable!void {
         const start = Io.Clock.awake.now(io).nanoseconds;
         const average = vat.wait_ns.load(.monotonic);
-        if (vat.before_sleep == .yield) std.Thread.yield() catch {};
-        if (vat.before_sleep == .spin and average <= spin_ns_max) {
+        if (vat.spin_before_sleep and average <= spin_ns_max) {
             spin: while (true) {
                 for (0..spin_check_count) |_| {
                     if (event.isSet()) break :spin;
