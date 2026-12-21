@@ -166,7 +166,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Message.data_words, _root.Message.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_unimplemented(self: @This(), _value: _root.Message.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 0, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -185,7 +185,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Exception.data_words, _root.Exception.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_abort(self: @This(), _value: _root.Exception.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 1, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -204,7 +204,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Call.data_words, _root.Call.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_call(self: @This(), _value: _root.Call.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 2, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -223,7 +223,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Return.data_words, _root.Return.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_return(self: @This(), _value: _root.Return.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 3, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -242,7 +242,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Finish.data_words, _root.Finish.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_finish(self: @This(), _value: _root.Finish.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 4, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -261,7 +261,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Resolve.data_words, _root.Resolve.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_resolve(self: @This(), _value: _root.Resolve.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 5, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -280,7 +280,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Release.data_words, _root.Release.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_release(self: @This(), _value: _root.Release.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 6, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -308,7 +308,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Bootstrap.data_words, _root.Bootstrap.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_bootstrap(self: @This(), _value: _root.Bootstrap.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 8, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -336,7 +336,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Provide.data_words, _root.Provide.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_provide(self: @This(), _value: _root.Provide.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 10, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -355,7 +355,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Accept.data_words, _root.Accept.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_accept(self: @This(), _value: _root.Accept.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 11, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -374,7 +374,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Join.data_words, _root.Join.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_join(self: @This(), _value: _root.Join.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 12, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -393,7 +393,7 @@ pub const Message = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Disembargo.data_words, _root.Disembargo.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_disembargo(self: @This(), _value: _root.Disembargo.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 13, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -636,7 +636,7 @@ pub const Call = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.MessageTarget.data_words, _root.MessageTarget.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_target(self: @This(), _value: _root.MessageTarget.Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_struct(_value._r);
         }
@@ -669,7 +669,7 @@ pub const Call = struct {
             return .{ ._b = try self._b.get_pointer(1).init_struct(_root.Payload.data_words, _root.Payload.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_params(self: @This(), _value: _root.Payload.Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_struct(_value._r);
         }
@@ -828,7 +828,7 @@ pub const Return = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Payload.data_words, _root.Payload.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_results(self: @This(), _value: _root.Payload.Reader) capnp.Error!void {
             self._b.write_data(u16, 6, 0, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -847,7 +847,7 @@ pub const Return = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Exception.data_words, _root.Exception.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_exception(self: @This(), _value: _root.Exception.Reader) capnp.Error!void {
             self._b.write_data(u16, 6, 1, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -1021,7 +1021,7 @@ pub const Resolve = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.CapDescriptor.data_words, _root.CapDescriptor.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_cap(self: @This(), _value: _root.CapDescriptor.Reader) capnp.Error!void {
             self._b.write_data(u16, 4, 0, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -1040,7 +1040,7 @@ pub const Resolve = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Exception.data_words, _root.Exception.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_exception(self: @This(), _value: _root.Exception.Reader) capnp.Error!void {
             self._b.write_data(u16, 4, 1, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -1216,7 +1216,7 @@ pub const Disembargo = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.MessageTarget.data_words, _root.MessageTarget.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_target(self: @This(), _value: _root.MessageTarget.Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_struct(_value._r);
         }
@@ -1299,7 +1299,7 @@ pub const Provide = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.MessageTarget.data_words, _root.MessageTarget.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_target(self: @This(), _value: _root.MessageTarget.Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_struct(_value._r);
         }
@@ -1432,7 +1432,7 @@ pub const Join = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.MessageTarget.data_words, _root.MessageTarget.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_target(self: @This(), _value: _root.MessageTarget.Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_struct(_value._r);
         }
@@ -1514,7 +1514,7 @@ pub const MessageTarget = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.PromisedAnswer.data_words, _root.PromisedAnswer.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_promised_answer(self: @This(), _value: _root.PromisedAnswer.Reader) capnp.Error!void {
             self._b.write_data(u16, 4, 1, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -1578,7 +1578,7 @@ pub const Payload = struct {
             return capnp.init_list(_root.CapDescriptor, self._b.get_pointer(1), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_cap_table(self: @This(), _value: capnp.List(_root.CapDescriptor).Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_list(_value.raw);
         }
@@ -1696,7 +1696,7 @@ pub const CapDescriptor = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.PromisedAnswer.data_words, _root.PromisedAnswer.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_receiver_answer(self: @This(), _value: _root.PromisedAnswer.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 4, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -1715,7 +1715,7 @@ pub const CapDescriptor = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.ThirdPartyCapDescriptor.data_words, _root.ThirdPartyCapDescriptor.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_third_party_hosted(self: @This(), _value: _root.ThirdPartyCapDescriptor.Reader) capnp.Error!void {
             self._b.write_data(u16, 0, 5, 0);
             return self._b.get_pointer(0).set_struct(_value._r);
@@ -1837,7 +1837,7 @@ pub const PromisedAnswer = struct {
             return capnp.init_list(_root.PromisedAnswer.Op, self._b.get_pointer(0), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_transform(self: @This(), _value: capnp.List(_root.PromisedAnswer.Op).Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_list(_value.raw);
         }

@@ -9,11 +9,10 @@
 //! the start of the next frame, read along with it, is copied to a fresh
 //! slot. Writes gather a batch of frames into one `writev`; a lone
 //! one-segment frame goes out with `write_fixed` from the registered buffer.
-//! Zero-copy sends would not pay: a frame larger than the 8 KiB first
-//! segment has several segments, and `send_zc` takes one buffer.
 //!
-//! Tasks on other threads post to the vat as with any driver; posting writes
-//! an eventfd that the ring always has a read queued on.
+//! Tasks on other threads post to the vat as with any driver. A post writes
+//! the eventfd, which the ring keeps a read queued on, only while the loop
+//! may sleep.
 
 const std = @import("std");
 const assert = std.debug.assert;

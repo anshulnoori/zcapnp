@@ -207,7 +207,7 @@ pub const Node = struct {
                 return capnp.init_list(_root.Node.SourceInfo.Member, self._b.get_pointer(1), _len);
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_members(self: @This(), _value: capnp.List(_root.Node.SourceInfo.Member).Reader) capnp.Error!void {
                 return self._b.get_pointer(1).set_list(_value.raw);
             }
@@ -338,7 +338,7 @@ pub const Node = struct {
                 return capnp.init_list(_root.Field, self._b.get_pointer(3), _len);
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_fields(self: @This(), _value: capnp.List(_root.Field).Reader) capnp.Error!void {
                 return self._b.get_pointer(3).set_list(_value.raw);
             }
@@ -381,7 +381,7 @@ pub const Node = struct {
                 return capnp.init_list(_root.Enumerant, self._b.get_pointer(3), _len);
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_enumerants(self: @This(), _value: capnp.List(_root.Enumerant).Reader) capnp.Error!void {
                 return self._b.get_pointer(3).set_list(_value.raw);
             }
@@ -432,7 +432,7 @@ pub const Node = struct {
                 return capnp.init_list(_root.Method, self._b.get_pointer(3), _len);
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_methods(self: @This(), _value: capnp.List(_root.Method).Reader) capnp.Error!void {
                 return self._b.get_pointer(3).set_list(_value.raw);
             }
@@ -449,7 +449,7 @@ pub const Node = struct {
                 return capnp.init_list(_root.Superclass, self._b.get_pointer(4), _len);
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_superclasses(self: @This(), _value: capnp.List(_root.Superclass).Reader) capnp.Error!void {
                 return self._b.get_pointer(4).set_list(_value.raw);
             }
@@ -500,7 +500,7 @@ pub const Node = struct {
                 return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
                 return self._b.get_pointer(3).set_struct(_value._r);
             }
@@ -517,7 +517,7 @@ pub const Node = struct {
                 return .{ ._b = try self._b.get_pointer(4).init_struct(_root.Value.data_words, _root.Value.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_value(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
                 return self._b.get_pointer(4).set_struct(_value._r);
             }
@@ -616,7 +616,7 @@ pub const Node = struct {
                 return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
                 return self._b.get_pointer(3).set_struct(_value._r);
             }
@@ -877,7 +877,7 @@ pub const Node = struct {
             return capnp.init_list(_root.Node.NestedNode, self._b.get_pointer(1), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_nested_nodes(self: @This(), _value: capnp.List(_root.Node.NestedNode).Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_list(_value.raw);
         }
@@ -894,7 +894,7 @@ pub const Node = struct {
             return capnp.init_list(_root.Annotation, self._b.get_pointer(2), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
             return self._b.get_pointer(2).set_list(_value.raw);
         }
@@ -985,7 +985,7 @@ pub const Node = struct {
             return capnp.init_list(_root.Node.Parameter, self._b.get_pointer(5), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_parameters(self: @This(), _value: capnp.List(_root.Node.Parameter).Reader) capnp.Error!void {
             return self._b.get_pointer(5).set_list(_value.raw);
         }
@@ -1102,7 +1102,7 @@ pub const Field = struct {
                 return .{ ._b = try self._b.get_pointer(2).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
                 return self._b.get_pointer(2).set_struct(_value._r);
             }
@@ -1119,7 +1119,7 @@ pub const Field = struct {
                 return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Value.data_words, _root.Value.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_default_value(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
                 return self._b.get_pointer(3).set_struct(_value._r);
             }
@@ -1314,7 +1314,7 @@ pub const Field = struct {
             return capnp.init_list(_root.Annotation, self._b.get_pointer(1), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_list(_value.raw);
         }
@@ -1442,7 +1442,7 @@ pub const Enumerant = struct {
             return capnp.init_list(_root.Annotation, self._b.get_pointer(1), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_list(_value.raw);
         }
@@ -1497,7 +1497,7 @@ pub const Superclass = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_struct(_value._r);
         }
@@ -1624,7 +1624,7 @@ pub const Method = struct {
             return capnp.init_list(_root.Annotation, self._b.get_pointer(1), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_annotations(self: @This(), _value: capnp.List(_root.Annotation).Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_list(_value.raw);
         }
@@ -1641,7 +1641,7 @@ pub const Method = struct {
             return .{ ._b = try self._b.get_pointer(2).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_param_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
             return self._b.get_pointer(2).set_struct(_value._r);
         }
@@ -1658,7 +1658,7 @@ pub const Method = struct {
             return .{ ._b = try self._b.get_pointer(3).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_result_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
             return self._b.get_pointer(3).set_struct(_value._r);
         }
@@ -1675,7 +1675,7 @@ pub const Method = struct {
             return capnp.init_list(_root.Node.Parameter, self._b.get_pointer(4), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_implicit_parameters(self: @This(), _value: capnp.List(_root.Node.Parameter).Reader) capnp.Error!void {
             return self._b.get_pointer(4).set_list(_value.raw);
         }
@@ -1731,7 +1731,7 @@ pub const Type = struct {
                 return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_element_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
                 return self._b.get_pointer(0).set_struct(_value._r);
             }
@@ -1790,7 +1790,7 @@ pub const Type = struct {
                 return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
                 return self._b.get_pointer(0).set_struct(_value._r);
             }
@@ -1849,7 +1849,7 @@ pub const Type = struct {
                 return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
                 return self._b.get_pointer(0).set_struct(_value._r);
             }
@@ -1908,7 +1908,7 @@ pub const Type = struct {
                 return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
                 return self._b.get_pointer(0).set_struct(_value._r);
             }
@@ -2428,7 +2428,7 @@ pub const Brand = struct {
                 return capnp.init_list(_root.Brand.Binding, self._b.get_pointer(0), _len);
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_bind(self: @This(), _value: capnp.List(_root.Brand.Binding).Reader) capnp.Error!void {
                 self._b.write_data(u16, 8, 0, 0);
                 return self._b.get_pointer(0).set_list(_value.raw);
@@ -2496,7 +2496,7 @@ pub const Brand = struct {
                 return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Type.data_words, _root.Type.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_type(self: @This(), _value: _root.Type.Reader) capnp.Error!void {
                 self._b.write_data(u16, 0, 1, 0);
                 return self._b.get_pointer(0).set_struct(_value._r);
@@ -2539,7 +2539,7 @@ pub const Brand = struct {
             return capnp.init_list(_root.Brand.Scope, self._b.get_pointer(0), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_scopes(self: @This(), _value: capnp.List(_root.Brand.Scope).Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_list(_value.raw);
         }
@@ -2916,7 +2916,7 @@ pub const Annotation = struct {
             return .{ ._b = try self._b.get_pointer(0).init_struct(_root.Value.data_words, _root.Value.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_value(self: @This(), _value: _root.Value.Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_struct(_value._r);
         }
@@ -2933,7 +2933,7 @@ pub const Annotation = struct {
             return .{ ._b = try self._b.get_pointer(1).init_struct(_root.Brand.data_words, _root.Brand.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_brand(self: @This(), _value: _root.Brand.Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_struct(_value._r);
         }
@@ -3240,7 +3240,7 @@ pub const CodeGeneratorRequest = struct {
                     return capnp.init_list(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier, self._b.get_pointer(0), _len);
                 }
 
-                /// Sets the field to a deep copy of `value`.
+                /// Sets the field to a deep copy of `_value`.
                 pub fn set_identifiers(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier).Reader) capnp.Error!void {
                     return self._b.get_pointer(0).set_list(_value.raw);
                 }
@@ -3318,7 +3318,7 @@ pub const CodeGeneratorRequest = struct {
                 return capnp.init_list(_root.CodeGeneratorRequest.RequestedFile.Import, self._b.get_pointer(1), _len);
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_imports(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile.Import).Reader) capnp.Error!void {
                 return self._b.get_pointer(1).set_list(_value.raw);
             }
@@ -3335,7 +3335,7 @@ pub const CodeGeneratorRequest = struct {
                 return .{ ._b = try self._b.get_pointer(2).init_struct(_root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.data_words, _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.ptr_count) };
             }
 
-            /// Sets the field to a deep copy of `value`.
+            /// Sets the field to a deep copy of `_value`.
             pub fn set_file_source_info(self: @This(), _value: _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Reader) capnp.Error!void {
                 return self._b.get_pointer(2).set_struct(_value._r);
             }
@@ -3401,7 +3401,7 @@ pub const CodeGeneratorRequest = struct {
             return capnp.init_list(_root.Node, self._b.get_pointer(0), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_nodes(self: @This(), _value: capnp.List(_root.Node).Reader) capnp.Error!void {
             return self._b.get_pointer(0).set_list(_value.raw);
         }
@@ -3418,7 +3418,7 @@ pub const CodeGeneratorRequest = struct {
             return capnp.init_list(_root.CodeGeneratorRequest.RequestedFile, self._b.get_pointer(1), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_requested_files(self: @This(), _value: capnp.List(_root.CodeGeneratorRequest.RequestedFile).Reader) capnp.Error!void {
             return self._b.get_pointer(1).set_list(_value.raw);
         }
@@ -3435,7 +3435,7 @@ pub const CodeGeneratorRequest = struct {
             return .{ ._b = try self._b.get_pointer(2).init_struct(_root.CapnpVersion.data_words, _root.CapnpVersion.ptr_count) };
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_capnp_version(self: @This(), _value: _root.CapnpVersion.Reader) capnp.Error!void {
             return self._b.get_pointer(2).set_struct(_value._r);
         }
@@ -3452,7 +3452,7 @@ pub const CodeGeneratorRequest = struct {
             return capnp.init_list(_root.Node.SourceInfo, self._b.get_pointer(3), _len);
         }
 
-        /// Sets the field to a deep copy of `value`.
+        /// Sets the field to a deep copy of `_value`.
         pub fn set_source_info(self: @This(), _value: capnp.List(_root.Node.SourceInfo).Reader) capnp.Error!void {
             return self._b.get_pointer(3).set_list(_value.raw);
         }

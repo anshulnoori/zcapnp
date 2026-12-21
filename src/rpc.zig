@@ -2,7 +2,7 @@
 //! capabilities passed in both directions.
 //!
 //! A `Vat` owns every table, message slot, and client of the capabilities it
-//! hosts or holds. One actor runs it: `Vat.run` on a `std.Io`, or the
+//! hosts or holds. One actor runs it: `IoDriver.run` on a `std.Io`, or the
 //! io_uring driver on Linux. Any task may hold clients, send requests, and
 //! wait for results; those operations hand work to the actor through a
 //! bounded inbox and never touch its tables.

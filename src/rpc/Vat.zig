@@ -5,7 +5,7 @@
 //! run to completion without suspending: they use `io` only to wake tasks
 //! that wait on an `Io.Event` and to put into queues that always have room.
 //! Other tasks reach the actor through `post`, and touch only atomics and the
-//! free lists, which are thread-safe `Io.Queue`s.
+//! free lists: `Io.Queue`s, and the lock-free `SlotStack` of slots.
 //!
 //! The protocol follows the C++ reference implementation, `rpc.c++` at
 //! capnproto v1.1.0, and the comments in `rpc.capnp`.
@@ -265,7 +265,8 @@ pub const Record = union(enum) {
     }
 };
 
-/// What a session's outbox holds: a message built in a slot, or a record.
+/// What the actor queues for a session's driver: a message built in a slot,
+/// or a record. The outbox carries it as a four-byte handle.
 pub const Entry = union(enum) {
     slot: u32,
     record: Record,
@@ -443,7 +444,8 @@ const PromiseStream = struct {
 };
 
 /// Bytes of stream calls in flight through one node before their senders
-/// wait: `RpcFlowController::DEFAULT_WINDOW_SIZE` in C++.
+/// wait: `RpcFlowController::DEFAULT_WINDOW_SIZE` in C++, the window its
+/// two-party network uses when the socket's send buffer size is unknown.
 pub const stream_window_bytes = 64 * 1024;
 
 /// A message buffer: a frame read from a peer, or a message being built.
@@ -1494,7 +1496,7 @@ fn slot_seal(vat: *Vat, index: u32) void {
 }
 
 /// The pieces of a sealed slot's frame, in order: the segment table with
-/// the first segment, then the other segments. Drivers write these.
+/// the first segment, then the other segments.
 pub fn frame_parts(vat: *Vat, index: u32, parts: [][]const u8) [][]const u8 {
     const slot = &vat.slots[index];
     assert(slot.writing);

@@ -711,7 +711,7 @@ fn emit_field(
                 );
                 try g.close("}}", .{});
                 try g.line("", .{});
-                try g.line("/// Sets the field to a deep copy of `value`.", .{});
+                try g.line("/// Sets the field to a deep copy of `_value`.", .{});
                 try g.open(
                     "pub fn set_{s}(self: @This(), _value: {s}.Reader) capnp.Error!void {{",
                     .{ cap, path },
@@ -758,7 +758,7 @@ fn emit_field(
             );
             try g.close("}}", .{});
             try g.line("", .{});
-            try g.line("/// Sets the field to a deep copy of `value`.", .{});
+            try g.line("/// Sets the field to a deep copy of `_value`.", .{});
             try g.open(
                 "pub fn set_{s}(self: @This(), _value: capnp.List({s}).Reader) capnp.Error!void {{",
                 .{ cap, elem },
