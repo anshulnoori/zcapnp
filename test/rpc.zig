@@ -1282,6 +1282,10 @@ fn test_finish_before_return_gets_canceled(driver: Driver) !void {
     try testing.expect(r.impl.never.?.is_canceled());
     r.impl.never.?.fail(io, .init(.failed, "canceled"));
     r.impl.never = null;
+    // The vat applied the failure before it sees the probe: the io_uring
+    // driver handles a frame that completes in the same batch as the wake
+    // before the commands.
+    _ = try r.raw.node.vat.usage(io);
     // Its `Return` comes before the reply to a later probe.
     try r.raw.send_bootstrap(io, 9);
     while (true) {
@@ -2166,6 +2170,43 @@ fn get_held_promise(raw: *Raw, io: Io, minter: *Minter, bootstrap: u32, question
     return d.get_sender_promise();
 }
 
+/// A vat with hundreds of frames queued for a peer that stopped reading,
+/// and then reset the connection, still shuts down: before the fix the
+/// io_uring loop drained a failed connection's outbox 64 frames per turn,
+/// and waited for a completion that never came once none was in flight.
+fn test_shutdown_with_a_full_outbox(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.questions_max = 512;
+    options.promises_max = 512;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: t.TestExtends.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    // 16 MiB of calls, more than the socket buffers hold.
+    var promises: [400]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
+    for (&promises) |*p| {
+        const request = try client.corge(io);
+        @memset(try (try request.params()).init_data_field(40 * 1024), 7);
+        p.* = try request.send(io);
+    }
+    // Canceling them queues a `Finish` each. Nothing posts to the vat
+    // after the barrier but the shutdown, so nothing else wakes its loop.
+    for (&promises) |*p| p.deinit(io);
+    _ = try raw.node.vat.usage(io);
+    // Closing with unread data resets the connection, so writes fail.
+    raw.stream.close(io);
+    // `deinit` closes the stream again: give it one to close.
+    const spare, const other = try loopback(io);
+    other.close(io);
+    raw.stream = spare;
+}
+
 /// Review follow-up 5: shutting a std.Io vat down ends its connections'
 /// writers, so its tasks finish without being canceled.
 fn test_shutdown_ends_writers(driver: Driver) !void {
@@ -2297,6 +2338,10 @@ test "Resolve cycle through an embargo" {
 
 test "fuzz: random rpc.capnp messages" {
     for (drivers) |driver| try test_fuzz(driver);
+}
+
+test "shutdown with a full outbox" {
+    for (drivers) |driver| try test_shutdown_with_a_full_outbox(driver);
 }
 
 test "shutdown ends writers" {

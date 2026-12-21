@@ -288,8 +288,15 @@ fn take_slot(vat: *Vat) ?u32 {
     return if (n == 1) buffer[0] else null;
 }
 
-/// Gathers the frames waiting in the outbox into one write.
+/// Gathers the frames waiting in the outbox into one write. After a write
+/// failed, returns them all to the vat at once instead: no completion may
+/// be left to come, so nothing would bring the loop back for the rest.
 fn queue_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
+    while (try driver.queue_batch(ring, c, session)) {}
+}
+
+/// One batch of `queue_write`. Returns whether to gather another.
+fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !bool {
     const vat = driver.vat;
     assert(c.write_count == 0);
     c.iovec_count = 0;
@@ -324,9 +331,13 @@ fn queue_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
         c.write_slots[c.write_count] = slot;
         c.write_count += 1;
     }
-    if (c.write_count == 0) return;
-    if (c.write_failed) return driver.write_done(c);
+    if (c.write_count == 0) return false;
+    if (c.write_failed) {
+        driver.write_done(c);
+        return true;
+    }
     try driver.submit_write(ring, c, session);
+    return false;
 }
 
 fn submit_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
