@@ -1019,6 +1019,56 @@ fn test_promise_resolved_to_its_own_call(driver: Driver) !void {
     try testing.expectEqual(before.promises, after.promises);
 }
 
+/// A tail call queued on a local promise that later resolves to a pipeline
+/// on the call the tail call ends would wait for its own result: the
+/// promise breaks, and the call fails. With `forward`, the tail call first
+/// moves to a second promise, the one that resolves so, as the first
+/// promise is linked to it after the enqueue.
+fn test_tail_call_on_a_promise_resolved_to_its_own_pipeline(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count, .echo_mode = .tail };
+    defer impl.deinit();
+    const server: t.TestMoreStuff.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(t.TestMoreStuff, &impl)),
+    };
+    defer server.raw.release(io);
+    const before = try vat.sync(io);
+
+    for ([_]bool{ false, true }) |forward| {
+        const first = try rpc.new_promise(t.TestMoreStuff.Client, vat);
+        const second = try rpc.new_promise(t.TestMoreStuff.Client, vat);
+        var request = try server.echo(io);
+        try (try request.params()).set_cap(.{ .raw = first.client.raw });
+        var echo = try request.send(io);
+        // `echo` has run, and its tail call waits on `first`.
+        _ = try vat.sync(io);
+        try testing.expectEqual(@as(u32, 1) + @intFromBool(forward), count.load(.monotonic));
+        const pipeline = try echo.pipeline().get_cap(io);
+        if (forward) {
+            first.resolver.resolve(io, second.client.raw);
+            _ = try vat.sync(io);
+            second.resolver.resolve(io, pipeline.raw);
+        } else {
+            first.resolver.resolve(io, pipeline.raw);
+            second.resolver.resolve(io, server.raw);
+        }
+        try testing.expectError(error.Failed, echo.wait(io));
+        try testing.expectError(error.Failed, expect_foo(io, .{ .raw = first.client.raw }));
+        pipeline.raw.release(io);
+        first.client.raw.release(io);
+        second.client.raw.release(io);
+        echo.deinit(io);
+    }
+    const after = try vat.sync(io);
+    try testing.expectEqual(before.clients, after.clients);
+    try testing.expectEqual(before.promises, after.promises);
+    try testing.expectEqual(before.slots, after.slots);
+}
+
 /// A resolver used again changes nothing: the first resolution stands.
 fn test_resolver_used_twice(driver: Driver) !void {
     const io = testing.io;
@@ -4286,6 +4336,10 @@ test "unwraps take no slot" {
 
 test "promise resolved to its own call breaks" {
     for (drivers) |driver| try test_promise_resolved_to_its_own_call(driver);
+}
+
+test "tail call on a promise resolved to its own pipeline" {
+    for (drivers) |driver| try test_tail_call_on_a_promise_resolved_to_its_own_pipeline(driver);
 }
 
 test "resolver used twice" {
