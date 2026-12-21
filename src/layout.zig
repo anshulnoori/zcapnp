@@ -1223,7 +1223,10 @@ pub const PointerBuilder = struct {
     pub fn set_capability(self: PointerBuilder, client: Client) Error!void {
         if (client.is_null()) return self.clear();
         const table = self.msg.cap_table orelse return error.UnsupportedCapability;
-        const index = try table.add(client.dup());
+        // The reference is taken once the table holds the client: a full
+        // table must not leak one.
+        const index = try table.add(client);
+        _ = client.dup();
         self.zero_target();
         self.set(@bitCast(CapabilityPointer{ .index = index }));
         assert(kind_of(self.get()) == .other);

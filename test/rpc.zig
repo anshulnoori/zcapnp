@@ -5676,3 +5676,58 @@ test "A stream call returns under an embargo" {
 test "Streaming over RPC then unwrap with CapabilitySet" {
     for (drivers) |driver| try test_streaming_then_unwrap(driver);
 }
+
+/// Sends call `question` on `promisedAnswer(on).field0`, an `echo` whose
+/// params hold `copies` capability pointers that all name cap table entry
+/// 0, a senderHosted `cap`. Copying it adds one table entry per pointer.
+fn send_call_repeated_cap(r: *RawMoreStuff, io: Io, question: u32, on: u32, cap: u32, copies: u32) !void {
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const c = try (try msg.init_root(rpc.wire.Message)).init_call();
+    c.set_question_id(question);
+    c.set_interface_id(MoreStuff.type_id);
+    c.set_method_id(MoreStuff.Methods.echo.id);
+    const pa = try (try c.init_target()).init_promised_answer();
+    pa.set_question_id(on);
+    (try pa.init_transform(1)).get(0).set_get_pointer_field(0);
+    const params = try c.init_params();
+    var buffer: [1]rpc.Client = undefined;
+    var table: capnp.CapTable = .{ .clients = &buffer };
+    msg.cap_table = &table;
+    const list = try params.get_content().init_list(.pointer, copies);
+    for (0..copies) |i| {
+        for (table.items()) |cl| cl.release(io);
+        table.count = 0;
+        try list.get_pointer(@intCast(i)).set_capability(r.minter.client);
+    }
+    for (table.items()) |cl| cl.release(io);
+    (try params.init_cap_table(1)).get(0).set_sender_hosted(cap);
+    try r.raw.send_message(io, &msg);
+}
+
+fn test_forwarded_cap_table_overflow(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    // The vat echoes capability 7 of this peer: its answer holds import 7.
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(1);
+    echoed.deinit();
+    // A call on it comes back here, so the vat copies its params, one cap
+    // table entry per pointer: one more than the table holds.
+    try send_call_repeated_cap(&r, io, 2, 1, 8, Pair.options.caps_per_message_max + 1);
+    var ret = try r.raw.next_return(2);
+    ret.deinit();
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "a forwarded message with more cap pointers than its cap table frees everything" {
+    for (drivers) |driver| try test_forwarded_cap_table_overflow(driver);
+}
