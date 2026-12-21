@@ -99,6 +99,10 @@ pub const Ops = struct {
         self.count += 1;
     }
 
+    pub fn eql(self: *const Ops, other: Ops) bool {
+        return std.mem.eql(u16, self.slice(), other.slice());
+    }
+
     pub fn slice(self: *const Ops) []const u16 {
         return self.items[0..self.count];
     }
@@ -480,6 +484,7 @@ const Question = struct {
     /// `embargo_forwarded`.
     pipelined: bool = false,
     embargo: u32 = none,
+    embargo_ops: Ops = .{},
 
     /// Whether the peer is done with the id: it sent the `Return`, and
     /// needs no `Finish` or has it.
@@ -2806,6 +2811,7 @@ fn answer_client(
         return error.Overloaded;
     };
     vat.pipeline_link(c);
+    vat.embargo_forwarded(session, c, p, ops);
     return vat.client_handle(c);
 }
 
@@ -3148,21 +3154,15 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
     const ctx = d.get_context();
     switch (ctx.which()) {
         .sender_loopback => {
-            const t = try d.get_target();
-            const c = try vat.read_target(session, t);
+            const c = try vat.read_target(session, try d.get_target());
             defer vat.client_unref(c);
             const id = ctx.get_sender_loopback();
             // The reflection must not overtake calls made to the target
             // before: it waits where they wait in this vat, behind an
             // embargo or a promise, as `rpc.c++` waits for the target to
-            // resolve. When the target is an answer this vat forwarded and
-            // pipelined calls on, those calls come back to the sender
-            // through here, so it waits behind an embargo started now.
-            const forwarded = if (t.which() == .promised_answer)
-                try vat.embargo_forwarded(session, c.index, try t.get_promised_answer())
-            else
-                null;
-            const at = forwarded orelse vat.walk(c.index);
+            // resolve. A target on an answer this vat forwarded waits
+            // behind the embargo `embargo_forwarded` put it behind.
+            const at = vat.walk(c.index);
             const list = vat.calls_wait_at(at) orelse {
                 if (!vat.reflect(session, at, id)) return vat.violate(reflect_violation);
                 return;
@@ -3205,36 +3205,39 @@ fn reflect(vat: *Vat, session: u16, at: u32, id: u32) bool {
     return true;
 }
 
-/// The embargoed node a disembargo through `pa`, which resolved to node
-/// `index`, waits behind, when the answer was a call this vat forwarded
-/// to another peer and pipelined calls on: those calls come back through
-/// this vat, and the embargo lifts once they have. Starts the embargo on
-/// `index` unless one for the answer waits already.
-fn embargo_forwarded(
-    vat: *Vat,
-    session: u16,
-    index: u32,
-    pa: wire.PromisedAnswer.Reader,
-) (Error || Violation)!?u32 {
-    const p = vat.sessions[session].answers.get(pa.get_question_id()) orelse return null;
+/// Holds calls through node `index`, a new pipeline on promise `p` with
+/// `ops` that resolved at once, behind an embargo when the answer was a
+/// call this vat forwarded to another peer and pipelined calls on: those
+/// calls come back through this vat, and must not be overtaken. As
+/// `rpc.c++` keeps one pipeline client per answer, the first such node
+/// starts the embargo and later ones on the same path forward to it.
+fn embargo_forwarded(vat: *Vat, session: u16, index: u32, p: u32, ops: Ops) void {
     const promise = &vat.promises[p];
-    if (promise.state != .done or promise.failed or promise.route != .question) return null;
+    if (promise.state != .done or promise.failed or promise.route != .question) return;
     const q = &promise.route.question;
-    if (q.session == session) return null;
-    if (q.embargo != none) return q.embargo;
-    if (!q.pipelined or vat.clients[vat.walk(index)].embargo != null) return null;
-    const s = &vat.sessions[q.session];
-    // Without room for one the reflection goes now, as before calls
+    if (q.session == session) return;
+    // A broken or null result orders nothing.
+    const e = &vat.clients[index];
+    if (e.kind != .forward) return;
+    if (q.embargo != none and q.embargo_ops.eql(ops)) {
+        vat.client_unref_index(e.kind.forward);
+        assert(vat.link(index, vat.client_dup_index(q.embargo).index));
+        return;
+    }
+    if (q.embargo == none and !q.pipelined) return;
+    if (vat.clients[vat.walk(index)].embargo != null) return;
+    // Without room for one, calls go on unordered, as before this vat
     // pipelined: the other peer is the one holding the embargoes.
-    if (s.state != .open or s.embargoes == vat.options.calls_max) return null;
-    const ops = try vat.read_ops(pa);
+    const s = &vat.sessions[q.session];
+    if (s.state != .open or s.embargoes == vat.options.calls_max) return;
     vat.promise_ref(p);
     const target: WireTarget = .{ .promised = .{ .question = p, .ops = ops } };
     assert(vat.start_embargo(q.session, index, p, target));
+    if (q.embargo != none) return;
     // The `Disembargo` goes after every call pipelined so far.
     q.pipelined = false;
     q.embargo = index;
-    return index;
+    q.embargo_ops = ops;
 }
 
 /// Where a capability the peer resolved into one of its own lives on the

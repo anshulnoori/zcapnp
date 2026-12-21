@@ -3165,10 +3165,11 @@ fn test_resolve_cycle_through_an_embargo(driver: Driver) !void {
 
 /// `Two-hop embargo` with the far peer held back: the vat forwards A's
 /// call to B, and a call A pipelines on it. B answers with A's own
-/// capability but returns the pipelined call only after A's disembargoes
-/// reached the vat. The vat must reflect them only after the call came
-/// back through it, as `rpc.c++` does: it embargoes on B first.
-fn test_disembargo_waits_for_a_forwarded_answer(driver: Driver) !void {
+/// capability but returns the pipelined call only after A's next call
+/// and disembargoes on the answer reached the vat. The vat must pass
+/// those on only after the call came back through it, as `rpc.c++` does:
+/// it embargoes on B first.
+fn test_forwarded_answer_keeps_e_order(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
     options.sessions_max = 2;
@@ -3231,6 +3232,16 @@ fn test_disembargo_waits_for_a_forwarded_answer(driver: Driver) !void {
     try b.send_return_cap(io, &a.minter, question, .{ .receiver_hosted = a_at_b });
     reply = try a.raw.next_return(2);
     reply.deinit();
+    // A pipelines another call on the answer, which reaches A's own
+    // capability through the vat now, and must wait for the first.
+    try a.raw.send_call(io, &a.minter, .{
+        .question = 4,
+        .target = 0,
+        .promised = 2,
+        .promised_field = null,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.bar.id,
+    });
     // Two of A's pipelines embargo, so two disembargoes come.
     try a.raw.send_disembargo(io, .{ .sender_loopback = .{ .question = 2, .id = 77 } });
     try a.raw.send_disembargo(io, .{ .sender_loopback = .{ .question = 2, .id = 78 } });
@@ -3243,14 +3254,9 @@ fn test_disembargo_waits_for_a_forwarded_answer(driver: Driver) !void {
         .interface_id = TestInterface.type_id,
         .method_id = TestInterface.Methods.foo.id,
     });
-    while (true) {
-        var m = (try a.raw.next()) orelse return error.ConnectionClosed;
-        defer m.deinit();
-        const root = try m.get_root(rpc.wire.Message);
-        if (root.which() == .call) break;
-        try testing.expect(root.which() != .disembargo);
-    }
-    // The vat's own disembargo to B comes back, and then A's, in order.
+    try testing.expectEqual(TestInterface.Methods.foo.id, try next_call_method(&a.raw));
+    // The vat's own disembargo to B comes back, and then A's second call
+    // and A's disembargoes, in order.
     var embargo = try b.next_kind(.disembargo);
     const id = blk: {
         defer embargo.deinit();
@@ -3258,12 +3264,25 @@ fn test_disembargo_waits_for_a_forwarded_answer(driver: Driver) !void {
         break :blk d.get_context().get_sender_loopback();
     };
     try b.send_disembargo(io, .{ .receiver_loopback = .{ .target = a_at_b, .id = id } });
+    try testing.expectEqual(TestInterface.Methods.bar.id, try next_call_method(&a.raw));
     for ([_]u32{ 77, 78 }) |expected| {
         var reflected = try a.raw.next_kind(.disembargo);
         defer reflected.deinit();
         const d = try (try reflected.get_root(rpc.wire.Message)).get_disembargo();
         try testing.expectEqual(expected, d.get_context().get_receiver_loopback());
         try testing.expectEqual(3, (try d.get_target()).get_imported_cap());
+    }
+}
+
+/// The method of the vat's next `Call`, which must come before any
+/// `Disembargo`.
+fn next_call_method(raw: *Raw) !u16 {
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .call) return (try root.get_call()).get_method_id();
+        try testing.expect(root.which() != .disembargo);
     }
 }
 
@@ -3578,8 +3597,8 @@ test "Dropping capability during call doesn't destroy server" {
     for (drivers) |driver| try test_dropping_capability_during_call(driver);
 }
 
-test "disembargo waits for a forwarded answer" {
-    for (drivers) |driver| try test_disembargo_waits_for_a_forwarded_answer(driver);
+test "a forwarded answer keeps E-order" {
+    for (drivers) |driver| try test_forwarded_answer_keeps_e_order(driver);
 }
 
 test "Two-hop embargo" {
