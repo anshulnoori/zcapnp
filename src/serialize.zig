@@ -10,9 +10,9 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const layout = @import("layout.zig");
 
-/// The most segments a framed message may have. The C++ implementation uses
-/// the same limit.
-pub const max_segments = 512;
+/// The most segments a framed message may have: C++ requires fewer than 512
+/// (`serialize.c++`).
+pub const max_segments = 511;
 
 pub const ReadError = layout.Error || Io.Reader.Error || error{
     /// The segment table claims too many segments.

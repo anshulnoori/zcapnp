@@ -160,7 +160,7 @@ Readers check every pointer against its segment and fail with an error
 instead of reading out of bounds. `ReaderOptions` sets two limits: the
 traversal limit (default 64 MiB of reads, counting repeated reads of shared
 objects) and the nesting limit (default 64). `read_message` refuses segment
-tables over 512 segments or larger than the traversal limit before allocating.
+tables over 511 segments or larger than the traversal limit before allocating.
 
 An RPC peer is held to more: a frame over `message_bytes_max` (256 KiB) or
 32 segments ends the connection before it is read, and everything it can

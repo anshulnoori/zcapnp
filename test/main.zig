@@ -649,6 +649,28 @@ test "hostile: many pointers to one object hit the traversal limit" {
     try expect_root_error(error.TraversalLimitExceeded, &words, .{ .traversal_limit_words = 1 << 19 });
 }
 
+/// A frame of `count` segments of one zero word each.
+fn frame_of_segments(count: u32) ![]u8 {
+    const table = std.mem.alignForward(usize, 4 + 4 * @as(usize, count), 8);
+    const bytes = try gpa.alloc(u8, table + 8 * @as(usize, count));
+    @memset(bytes, 0);
+    std.mem.writeInt(u32, bytes[0..4], count - 1, .little);
+    for (0..count) |i| std.mem.writeInt(u32, bytes[4 + 4 * i ..][0..4], 1, .little);
+    return bytes;
+}
+
+test "hostile: framing allows 511 segments, as C++ does, and no more" {
+    const ok = try frame_of_segments(511);
+    defer gpa.free(ok);
+    var r: std.Io.Reader = .fixed(ok);
+    var m = try capnp.read_message(gpa, &r, .{});
+    m.deinit();
+    const too_many = try frame_of_segments(512);
+    defer gpa.free(too_many);
+    r = .fixed(too_many);
+    try testing.expectError(error.TooManySegments, capnp.read_message(gpa, &r, .{}));
+}
+
 test "hostile: framing refuses absurd segment tables before allocating" {
     var huge = @as([16]u8, @splat(0));
     std.mem.writeInt(u32, huge[0..4], 0, .little);
