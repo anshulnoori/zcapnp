@@ -9,6 +9,7 @@ const all = @import("gen/all.capnp.zig");
 const imp = @import("gen/uses_import.capnp.zig");
 const v1 = @import("gen/evolve_v1.capnp.zig");
 const t = @import("gen/test.capnp.zig");
+const gaps = @import("gen/gaps.capnp.zig");
 const v2 = @import("gen/evolve_v2.capnp.zig");
 
 const gpa = testing.allocator;
@@ -1058,4 +1059,77 @@ test "a primitive list read as structs at the nesting limit fails" {
     var mr = try capnp.MessageReader.init(&segs, .{ .nesting_limit = 2 });
     const p = (try mr.get_root(v1.Record))._r.get_pointer(3);
     try testing.expectError(error.NestingLimitExceeded, capnp.read_list(v1.Item, p, null));
+}
+
+// float defaults are written as bits, so -0.0 survives.
+test "generator: a -0.0 default reads as -0.0 and +0.0 is encoded as C++ does" {
+    const empty: gaps.NegZero.Reader = .{ ._r = .{} };
+    try testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(empty.get_f32())));
+    try testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), @as(u64, @bitCast(empty.get_f64())));
+    var mb = capnp.MessageBuilder.init(testing.allocator);
+    defer mb.deinit();
+    const b = try mb.init_root(gaps.NegZero);
+    b.set_f32(0.0);
+    b.set_f64(0.0);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try capnp.write_message(&out.writer, &mb);
+    // `echo '(f32 = 0, f64 = 0)' | capnp encode gaps.capnp NegZero`
+    const cxx = [_]u8{
+        0, 0, 0, 0,    3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80,
+    };
+    try testing.expectEqualSlices(u8, &cxx, out.written());
+}
+
+// an acronym inside a name becomes its own word.
+test "probe G15b: acronyms in names become their own snake_case word" {
+    try testing.expect(@hasDecl(gaps.Names.Reader, "get_foo_http_bar"));
+    try testing.expect(@hasDecl(gaps.Names.Reader, "get_parse_url"));
+}
+
+// setting an interface member of a union selects it.
+test "generator: set_ of an interface union member sets the discriminant" {
+    var mb = capnp.MessageBuilder.init(testing.allocator);
+    defer mb.deinit();
+    const b = try mb.init_root(gaps.CapUnion);
+    b.set_n(5);
+    try b.set_cap(.{});
+    try testing.expectEqual(gaps.CapUnion.Which.cap, b.which());
+}
+
+// Bool constants keep their value.
+test "generator: a Bool constant keeps its value" {
+    try testing.expect(gaps.bool_const);
+}
+
+// init_<group> resets nested groups, enums, and bools.
+test "generator: init of a group resets its nested group's enum and bool" {
+    var mb = capnp.MessageBuilder.init(testing.allocator);
+    defer mb.deinit();
+    const b = try mb.init_root(gaps.Nested);
+    const inner = b.get_outer().get_inner();
+    inner.set_color(.green);
+    inner.set_flag(true);
+    const fresh = b.init_outer().get_inner();
+    try testing.expectEqual(gaps.Color.red, fresh.get_color());
+    try testing.expect(!fresh.get_flag());
+}
+
+// init_ of a Data member and set_ of a List member select them.
+test "generator: init_ of Data and set_ of List union members set the discriminant" {
+    var mb = capnp.MessageBuilder.init(testing.allocator);
+    defer mb.deinit();
+    const b = try mb.init_root(gaps.Nested);
+    const u = b.get_u();
+    u.set_n(1);
+    _ = try u.init_d(3);
+    try testing.expectEqual(gaps.Nested.U.Which.d, u.which());
+    // A List(UInt8) of 1, 2: a list pointer, then its word.
+    var words = [_]u64{ 1 | (2 << 32) | (2 << 35), 0x0201 };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    u.set_n(1);
+    try u.set_l(try capnp.read_list(u8, mr.root(), null));
+    try testing.expectEqual(gaps.Nested.U.Which.l, u.which());
 }
