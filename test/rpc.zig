@@ -864,13 +864,25 @@ fn test_unwraps_take_no_slot(driver: Driver) !void {
         _ = try held.wait(io);
     }
     const vat = &pair.server.vat;
+    // Settled, nothing takes a slot, but a written frame's slot may still
+    // come back: its `written` command can trail the peer's reading it.
+    try settle(io, &pair, 0);
     const before = try vat.sync(io);
     const probes_max = (Pair.options.sessions_max + 1) * Pair.options.calls_max;
     const half = probes_max / 2;
     var unwraps: [probes_max]Io.Future(rpc.Error!?rpc.Server) = undefined;
-    for (&unwraps) |*u| u.* = try io.concurrent(client_local_server, .{ io, impl.held });
+    var started: u32 = 0;
+    // A failed check still ends every unwrap: resolving the promise ends
+    // those not canceled.
+    errdefer for (unwraps[0..started]) |*u| {
+        _ = u.cancel(io) catch {};
+    };
+    for (&unwraps) |*u| {
+        u.* = try io.concurrent(client_local_server, .{ io, impl.held });
+        started += 1;
+    }
     const usage = try probes_waiting(io, vat, probes_max);
-    try testing.expectEqual(before.slots, usage.slots);
+    try testing.expect(usage.slots <= before.slots);
     try testing.expectError(error.Overloaded, impl.held.local_server(io));
 
     // A canceled unwrap gives its probe back.
