@@ -132,9 +132,10 @@ connection on one io_uring: reads land in registered message buffers and are
 parsed in place, and writes go out in batches. When the buffers exceed the
 memory-lock limit, it falls back to plain reads and writes.
 
-`test/interop` ports the C++ calculator sample, server and client;
-`nix build .#checks.<system>.zcapnp-interop` runs it against the C++ one in
-every pairing.
+`test/interop` ports the C++ calculator sample, server and client, and a
+test peer that serves and calls the C++ `test-util.c++` interfaces through
+`rpc-test.c++` scenarios. `nix build .#checks.<system>.zcapnp-interop` runs
+both against their C++ counterparts in every pairing.
 
 ## Untrusted input
 
@@ -159,7 +160,7 @@ generator's own bindings and checks they are unchanged, runs the tests, has
 the C++ `capnp decode` read messages this library wrote, and builds a static
 musl binary. `test/rpc.zig` ports tests from the C++ implementation's
 `rpc-test.c++` and runs each on both drivers. `test/interop/run.sh` runs the
-calculator against the C++ one. `test/conformance` holds capnproto v1.1.0's `test.capnp` and test
+calculator and the test peer against the C++ ones. `test/conformance` holds capnproto v1.1.0's `test.capnp` and test
 messages, under their MIT license, and `test/interop/calculator.capnp` is
 the C++ sample's schema, under the same license.
 

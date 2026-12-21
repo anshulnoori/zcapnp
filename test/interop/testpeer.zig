@@ -1,0 +1,419 @@
+//! The Zig side of test/interop/testpeer.c++: it serves TestMoreStuff as the
+//! C++ reference's TestMoreStuffImpl does, for the methods the scenarios
+//! use, or runs those scenarios as a client.
+//!
+//!     testpeer server [--uring] 127.0.0.1:0   prints "Listening on port N..."
+//!     testpeer client [--uring] 127.0.0.1:N   prints PASS for each scenario
+//!
+//! The scenarios are ports of rpc-test.c++ cases: Basic, Embargo,
+//! PromiseResolve, CallBrokenPromise, EmbargoNull, SendTwice, and a method
+//! that throws.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const Io = std.Io;
+const capnp = @import("capnp");
+const rpc = capnp.rpc;
+const t = @import("test_schema");
+
+const TestInterface = t.TestInterface;
+const TestCallOrder = t.TestCallOrder;
+const MoreStuff = t.TestMoreStuff;
+const Counter = std.atomic.Value(u32);
+
+const options: rpc.Options = .{
+    .sessions_max = 4,
+    .calls_max = 8,
+    .message_bytes_max = 64 * 1024,
+};
+
+const Driver = enum { io, uring };
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len < 3 or args.len > 4) return usage();
+    const uring = args.len == 4 and std.mem.eql(u8, args[2], "--uring");
+    const driver: Driver = if (uring) .uring else .io;
+    if (args.len == 4 and driver != .uring) return usage();
+    const address = try parse_address(args[args.len - 1]);
+    if (std.mem.eql(u8, args[1], "server")) return serve(io, address, driver);
+    if (std.mem.eql(u8, args[1], "client")) return run_client(io, address, driver);
+    return usage();
+}
+
+fn usage() error{Usage} {
+    std.debug.print("usage: testpeer (server|client) [--uring] HOST:PORT\n", .{});
+    return error.Usage;
+}
+
+fn parse_address(text: []const u8) !Io.net.IpAddress {
+    const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.Usage;
+    const port = try std.fmt.parseInt(u16, text[colon + 1 ..], 10);
+    return Io.net.IpAddress.parse(text[0..colon], port);
+}
+
+/// A vat run by either driver.
+const Node = struct {
+    vat: rpc.Vat = undefined,
+    driver: Driver,
+    uring: if (builtin.os.tag == .linux) rpc.UringDriver else void = undefined,
+    actors: Io.Group = .init,
+    connections: Io.Group = .init,
+
+    fn start(node: *Node, io: Io, o: rpc.Options) !void {
+        try node.vat.init(std.heap.page_allocator, io, o);
+        switch (node.driver) {
+            .io => try node.actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+            .uring => if (builtin.os.tag == .linux) {
+                try node.uring.init(&node.vat, std.heap.page_allocator);
+                try node.actors.concurrent(io, run_uring, .{&node.uring});
+            } else return error.Unsupported,
+        }
+    }
+
+    fn run_uring(driver: *rpc.UringDriver) void {
+        driver.run() catch |err| std.debug.panic("io_uring driver failed: {t}", .{err});
+    }
+
+    fn stop(node: *Node, io: Io) void {
+        if (builtin.os.tag == .linux and node.driver == .uring) node.uring.shutdown(io);
+        node.connections.cancel(io);
+        node.actors.cancel(io);
+    }
+
+    fn attach(node: *Node, io: Io, stream: Io.net.Stream) !u16 {
+        return switch (node.driver) {
+            .io => rpc.IoDriver.attach(&node.vat, io, &node.connections, stream),
+            .uring => if (builtin.os.tag == .linux) node.uring.attach(io, stream) else unreachable,
+        };
+    }
+};
+
+/// `TestInterfaceImpl` in `test-util.c++`.
+const TestInterfaceImpl = struct {
+    count: *Counter,
+
+    pub const partial = true;
+
+    pub fn foo(self: *TestInterfaceImpl, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = self.count.fetchAdd(1, .monotonic);
+        const params = try call.params();
+        if (params.get_i() != 123 or !params.get_j()) return error.Failed;
+        try (try call.results()).set_x("foo");
+    }
+};
+
+/// `TestCallOrderImpl` in `test-util.c++`.
+const TestCallOrderImpl = struct {
+    count: u32 = 0,
+
+    pub fn get_call_sequence(
+        self: *TestCallOrderImpl,
+        call: rpc.Call(TestCallOrder.Methods.get_call_sequence),
+    ) rpc.Error!void {
+        (try call.results()).set_n(self.count);
+        self.count += 1;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Server
+
+/// `TestMoreStuffImpl` in `test-util.c++`, for the methods the scenarios
+/// use. A method that calls another capability defers its return and
+/// finishes in a task, since methods run on the actor and must not wait.
+const TestMoreStuffImpl = struct {
+    io: Io,
+    call_count: u32 = 0,
+    held: rpc.Client = .{},
+    tasks: Io.Group = .init,
+
+    pub const partial = true;
+    const Self = @This();
+    const M = MoreStuff.Methods;
+
+    pub fn get_call_sequence(
+        self: *Self,
+        call: rpc.Call(TestCallOrder.Methods.get_call_sequence),
+    ) rpc.Error!void {
+        (try call.results()).set_n(self.call_count);
+        self.call_count += 1;
+    }
+
+    pub fn call_foo(self: *Self, call: rpc.Call(M.call_foo)) rpc.Error!void {
+        self.call_count += 1;
+        try self.spawn_foo(call.defer_return(), (try (try call.params()).get_cap()).raw.dup());
+    }
+
+    /// Calls to a promise wait for it to resolve, so this is `call_foo`.
+    pub fn call_foo_when_resolved(self: *Self, call: rpc.Call(M.call_foo_when_resolved)) rpc.Error!void {
+        self.call_count += 1;
+        try self.spawn_foo(call.defer_return(), (try (try call.params()).get_cap()).raw.dup());
+    }
+
+    pub fn hold(self: *Self, call: rpc.Call(M.hold)) rpc.Error!void {
+        self.call_count += 1;
+        const cap = (try (try call.params()).get_cap()).raw.dup();
+        self.held.release(self.io);
+        self.held = cap;
+    }
+
+    pub fn call_held(self: *Self, call: rpc.Call(M.call_held)) rpc.Error!void {
+        self.call_count += 1;
+        try self.spawn_foo(call.defer_return(), self.held.dup());
+    }
+
+    pub fn get_held(self: *Self, call: rpc.Call(M.get_held)) rpc.Error!void {
+        self.call_count += 1;
+        try (try call.results()).set_cap(.{ .raw = self.held });
+    }
+
+    pub fn echo(self: *Self, call: rpc.Call(M.echo)) rpc.Error!void {
+        self.call_count += 1;
+        try (try call.results()).set_cap(try (try call.params()).get_cap());
+    }
+
+    pub fn get_null(self: *Self, call: rpc.Call(M.get_null)) rpc.Error!void {
+        _ = self;
+        _ = try call.results();
+    }
+
+    pub fn throw_exception(self: *Self, call: rpc.Call(M.throw_exception)) rpc.Error!void {
+        _ = self;
+        _ = call;
+        return error.Failed;
+    }
+
+    fn spawn_foo(self: *Self, deferred: anytype, cap: rpc.Client) rpc.Error!void {
+        const finish = FooFinish(@TypeOf(deferred)).run;
+        self.tasks.concurrent(self.io, finish, .{ self, deferred, cap }) catch {
+            cap.release(self.io);
+            return error.Overloaded;
+        };
+    }
+
+    /// Calls `foo(123, true)` on a capability, expects "foo", and returns
+    /// "bar" from a deferred call.
+    fn FooFinish(comptime D: type) type {
+        return struct {
+            fn run(self: *Self, deferred: D, cap: rpc.Client) Io.Cancelable!void {
+                var d = deferred;
+                defer cap.release(self.io);
+                call_foo_on(self.io, .{ .raw = cap }) catch
+                    return d.fail(self.io, .init(.failed, "foo failed"));
+                const results = d.results(self.io) catch
+                    return d.fail(self.io, .init(.failed, "results"));
+                results.set_s("bar") catch return d.fail(self.io, .init(.failed, "s"));
+                d.finish(self.io);
+            }
+        };
+    }
+};
+
+fn call_foo_on(io: Io, cap: TestInterface.Client) !void {
+    var request = try cap.foo(io);
+    (try request.params()).set_i(123);
+    (try request.params()).set_j(true);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    var response = try promise.wait(io);
+    if (!std.mem.eql(u8, "foo", try (try response.results()).get_x())) return error.Failed;
+}
+
+fn serve(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
+    var impl: TestMoreStuffImpl = .{ .io = io };
+    var o = options;
+    o.bootstrap = rpc.Server.of(MoreStuff, &impl);
+    var node: Node = .{ .driver = driver };
+    try node.start(io, o);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var out_buffer: [64]u8 = undefined;
+    var out = Io.File.stdout().writer(io, &out_buffer);
+    try out.interface.print("Listening on port {d}...\n", .{listener.socket.address.getPort()});
+    try out.interface.flush();
+    // A server: it runs until the process is killed.
+    while (true) {
+        const stream = try listener.accept(io);
+        _ = node.attach(io, stream) catch |err| {
+            std.debug.print("refused a connection: {t}\n", .{err});
+            stream.close(io);
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client
+
+fn run_client(io: Io, address: Io.net.IpAddress, driver: Driver) !void {
+    var node: Node = .{ .driver = driver };
+    try node.start(io, options);
+    defer node.stop(io);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    const session = try node.attach(io, stream);
+    const client: MoreStuff.Client = .{ .raw = try node.vat.bootstrap(io, session) };
+    defer client.raw.release(io);
+    var out_buffer: [256]u8 = undefined;
+    var out = Io.File.stdout().writer(io, &out_buffer);
+    const Scenario = struct {
+        name: []const u8,
+        run: *const fn (*rpc.Vat, Io, MoreStuff.Client) anyerror!void,
+    };
+    const scenarios = [_]Scenario{
+        .{ .name = "basic", .run = basic },
+        .{ .name = "embargo", .run = embargo },
+        .{ .name = "promise resolve", .run = promise_resolve },
+        .{ .name = "broken promise", .run = broken_promise },
+        .{ .name = "embargo null", .run = embargo_null },
+        .{ .name = "send twice", .run = send_twice },
+        .{ .name = "exception", .run = exception },
+    };
+    for (scenarios) |scenario| {
+        scenario.run(&node.vat, io, client) catch |err| {
+            std.debug.print("FAIL {s}: {t}\n", .{ scenario.name, err });
+            return err;
+        };
+        try out.interface.print("PASS {s}\n", .{scenario.name});
+        try out.interface.flush();
+    }
+}
+
+fn call_sequence(io: Io, cap: TestCallOrder.Client, expected: u32) !rpc.Promise(TestCallOrder.Methods.get_call_sequence) {
+    var request = try cap.get_call_sequence(io);
+    (try request.params()).set_expected(expected);
+    return request.send(io);
+}
+
+fn sequence_of(io: Io, promise: *rpc.Promise(TestCallOrder.Methods.get_call_sequence)) !u32 {
+    defer promise.deinit(io);
+    var response = try promise.wait(io);
+    return (try response.results()).get_n();
+}
+
+/// Waits for a `getCallSequence` on the bootstrap: everything sent before
+/// it has reached the server.
+fn round_trip(io: Io, client: MoreStuff.Client) !void {
+    var promise = try call_sequence(io, .{ .raw = client.raw }, 0);
+    _ = try sequence_of(io, &promise);
+}
+
+fn expect_bar(io: Io, promise: anytype) !void {
+    defer promise.deinit(io);
+    var response = try promise.wait(io);
+    if (!std.mem.eql(u8, "bar", try (try response.results()).get_s())) return error.Failed;
+}
+
+fn basic(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .count = &count };
+    const cap = try vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    var request = try client.call_foo(io);
+    try (try request.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    var promise = try request.send(io);
+    try expect_bar(io, &promise);
+    if (count.load(.monotonic) != 1) return error.Failed;
+}
+
+fn embargo(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
+    var order: TestCallOrderImpl = .{};
+    const cap = try vat.local_client(io, rpc.Server.of(TestCallOrder, &order));
+    var early = try call_sequence(io, .{ .raw = client.raw }, 0);
+    var echo_request = try client.echo(io);
+    try (try echo_request.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    var echo = try echo_request.send(io);
+    defer echo.deinit(io);
+    const pipeline = try echo.pipeline().get_cap(io);
+    defer pipeline.raw.release(io);
+    var calls: [6]rpc.Promise(TestCallOrder.Methods.get_call_sequence) = undefined;
+    calls[0] = try call_sequence(io, pipeline, 0);
+    calls[1] = try call_sequence(io, pipeline, 1);
+    _ = try sequence_of(io, &early);
+    calls[2] = try call_sequence(io, pipeline, 2);
+    _ = try echo.wait(io);
+    calls[3] = try call_sequence(io, pipeline, 3);
+    calls[4] = try call_sequence(io, pipeline, 4);
+    calls[5] = try call_sequence(io, pipeline, 5);
+    for (&calls, 0..) |*call, i| {
+        if (try sequence_of(io, call) != i) return error.OutOfOrder;
+    }
+}
+
+fn promise_resolve(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
+    const promise = try rpc.new_promise(TestInterface.Client, vat);
+    var request = try client.call_foo(io);
+    try (try request.params()).set_cap(promise.client);
+    var request2 = try client.call_foo_when_resolved(io);
+    try (try request2.params()).set_cap(promise.client);
+    promise.client.raw.release(io);
+    var call = try request.send(io);
+    var call2 = try request2.send(io);
+    try round_trip(io, client);
+    var chained: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .count = &chained };
+    const local = try vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    promise.resolver.resolve(io, local);
+    local.release(io);
+    try expect_bar(io, &call);
+    try expect_bar(io, &call2);
+    if (chained.load(.monotonic) != 2) return error.Failed;
+}
+
+fn broken_promise(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
+    const promise = try rpc.new_promise(TestInterface.Client, vat);
+    {
+        var request = try client.hold(io);
+        try (try request.params()).set_cap(promise.client);
+        promise.client.raw.release(io);
+        var held = try request.send(io);
+        defer held.deinit(io);
+        _ = try held.wait(io);
+    }
+    var call = try (try client.call_held(io)).send(io);
+    defer call.deinit(io);
+    try round_trip(io, client);
+    promise.resolver.reject(io, .init(.failed, "foo"));
+    if (call.wait(io)) |_| return error.Failed else |_| {}
+    try round_trip(io, client);
+}
+
+fn embargo_null(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
+    _ = vat;
+    var promise = try (try client.get_null(io)).send(io);
+    defer promise.deinit(io);
+    const cap = try promise.pipeline().get_null_cap(io);
+    defer cap.raw.release(io);
+    var call0 = try call_sequence(io, .{ .raw = cap.raw }, 0);
+    _ = try promise.wait(io);
+    var call1 = try call_sequence(io, .{ .raw = cap.raw }, 1);
+    if (sequence_of(io, &call0)) |_| return error.Failed else |_| {}
+    if (sequence_of(io, &call1)) |_| return error.Failed else |_| {}
+    try round_trip(io, client);
+}
+
+fn send_twice(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .count = &count };
+    const cap = try vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    var request = try client.call_foo(io);
+    var request2 = try client.call_foo(io);
+    try (try request.params()).set_cap(.{ .raw = cap });
+    try (try request2.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    var call = try request.send(io);
+    var call2 = try request2.send(io);
+    try expect_bar(io, &call);
+    try expect_bar(io, &call2);
+    if (count.load(.monotonic) != 2) return error.Failed;
+}
+
+fn exception(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
+    _ = vat;
+    var promise = try (try client.throw_exception(io)).send(io);
+    defer promise.deinit(io);
+    if (promise.wait(io)) |_| return error.Failed else |_| {}
+    try round_trip(io, client);
+}
