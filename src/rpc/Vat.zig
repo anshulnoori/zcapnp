@@ -2787,6 +2787,9 @@ pub const CallContext = struct {
     /// The results' pointer, in a slot taken on first use: from the actor
     /// without waiting (`io` null), or from another task, waiting.
     pub fn results_content(self: *CallContext, io: ?Io) Error!layout.PointerBuilder {
+        // After `defer_return` the results are the handle's: the method's
+        // copy of the context would take a slot nobody sends or frees.
+        assert(io != null or !self.deferred);
         return self.vat.return_content(&self.results_slot, io);
     }
 
