@@ -1173,6 +1173,113 @@ fn test_two_hop_embargo(driver: Driver) !void {
     for (&calls, 0..) |*call, i| try testing.expectEqual(i, try sequence_of(io, call));
 }
 
+/// `Capability.Basic` in `capability-test.c++`: calls to a server in the
+/// same vat, including one to a method it does not implement.
+fn test_local_basic(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    const client: TestInterface.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+    };
+    defer client.raw.release(io);
+
+    var foo = try client.foo(io);
+    (try foo.params()).set_i(123);
+    (try foo.params()).set_j(true);
+    var foo_promise = try foo.send(io);
+    defer foo_promise.deinit(io);
+    var bar_promise = try (try client.bar(io)).send(io);
+    defer bar_promise.deinit(io);
+    var response = try foo_promise.wait(io);
+    try testing.expectEqualStrings("foo", try (try response.results()).get_x());
+    try testing.expectError(error.Unimplemented, bar_promise.wait(io));
+    try testing.expectEqual(1, count.load(.monotonic));
+}
+
+/// `Capability.Inheritance`: a client of a base interface reaches the
+/// derived server's methods.
+fn test_local_inheritance(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var count: Counter = .init(0);
+    var impl: TestExtendsImpl = .{ .call_count = &count };
+    const base: TestInterface.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(t.TestExtends, &impl)),
+    };
+    defer base.raw.release(io);
+    const client: t.TestExtends.Client = .{ .raw = base.raw };
+
+    var foo = try client.foo(io);
+    (try foo.params()).set_i(321);
+    var foo_promise = try foo.send(io);
+    defer foo_promise.deinit(io);
+    var grault_promise = try (try client.grault(io)).send(io);
+    defer grault_promise.deinit(io);
+    var grault = try grault_promise.wait(io);
+    try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
+    var response = try foo_promise.wait(io);
+    try testing.expectEqualStrings("bar", try (try response.results()).get_x());
+    try testing.expectEqual(2, count.load(.monotonic));
+}
+
+/// `Capability.Pipelining`, and "use pipeline after dropping response"
+/// when `wait_first`: pipelined calls on a server in the same vat.
+fn test_local_pipelining(driver: Driver, wait_first: bool) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var count: Counter = .init(0);
+    var chained: Counter = .init(0);
+    var impl: TestPipelineImpl = .{
+        .io = io,
+        .call_count = &count,
+        .extends = .{ .call_count = &count },
+        .vat = vat,
+    };
+    defer impl.tasks.cancel(io);
+    const client: t.TestPipeline.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(t.TestPipeline, &impl)),
+    };
+    defer client.raw.release(io);
+
+    var in_impl: TestInterfaceImpl = .{ .call_count = &chained };
+    const in_cap = try vat.local_client(io, rpc.Server.of(TestInterface, &in_impl));
+    var request = try client.get_cap(io);
+    (try request.params()).set_n(234);
+    try (try request.params()).set_in_cap(.{ .raw = in_cap });
+    in_cap.release(io);
+    var promise = try request.send(io);
+    if (wait_first) {
+        var response = try promise.wait(io);
+        try testing.expectEqualStrings("bar", try (try response.results()).get_s());
+    }
+    const out_cap = try promise.pipeline().get_out_box().get_cap(io);
+    defer out_cap.raw.release(io);
+    // Just to be annoying, drop the original promise.
+    promise.deinit(io);
+
+    var foo = try out_cap.foo(io);
+    (try foo.params()).set_i(321);
+    var foo_promise = try foo.send(io);
+    defer foo_promise.deinit(io);
+    const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
+    var grault_promise = try (try extends.grault(io)).send(io);
+    defer grault_promise.deinit(io);
+    var response = try foo_promise.wait(io);
+    try testing.expectEqualStrings("bar", try (try response.results()).get_x());
+    var grault = try grault_promise.wait(io);
+    try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
+    try testing.expectEqual(3, count.load(.monotonic));
+    try testing.expectEqual(1, chained.load(.monotonic));
+}
+
 fn test_cancel(driver: Driver) !void {
     const io = testing.io;
     var count: Counter = .init(0);
@@ -3200,6 +3307,22 @@ test "Dropping capability during call doesn't destroy server" {
 
 test "Two-hop embargo" {
     for (drivers) |driver| try test_two_hop_embargo(driver);
+}
+
+test "local: Capability.Basic" {
+    for (drivers) |driver| try test_local_basic(driver);
+}
+
+test "local: Capability.Inheritance" {
+    for (drivers) |driver| try test_local_inheritance(driver);
+}
+
+test "local: Capability.Pipelining" {
+    for (drivers) |driver| try test_local_pipelining(driver, false);
+}
+
+test "local: use pipeline after dropping response" {
+    for (drivers) |driver| try test_local_pipelining(driver, true);
 }
 
 test "Cancel" {
