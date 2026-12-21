@@ -625,8 +625,9 @@ const PromiseEntry = struct {
 const Question = struct {
     session: u16,
     returned: bool = false,
-    finish_sent: bool = false,
-    no_finish_needed: bool = false,
+    /// No `Finish` is due: this vat sent it, or the `Return` said none is
+    /// needed.
+    finished: bool = false,
     /// A tail call sent with `sendResultsTo.yourself`: its `Return` carries
     /// no results, and pipelined calls go on to the peer after it.
     redirected: bool = false,
@@ -640,7 +641,7 @@ const Question = struct {
     /// Whether the peer is done with the id: it sent the `Return`, and
     /// needs no `Finish` or has it.
     fn settled(q: Question) bool {
-        return q.returned and (q.finish_sent or q.no_finish_needed);
+        return q.returned and q.finished;
     }
 };
 
@@ -3532,8 +3533,8 @@ fn question_start(vat: *Vat, session: u16, index: u32) void {
 /// them; after it, this vat imported them and releases each one itself.
 fn send_finish(vat: *Vat, index: u32) void {
     const q = &vat.promises[index].route.question;
-    if (q.finish_sent or q.no_finish_needed) return;
-    q.finish_sent = true;
+    if (q.finished) return;
+    q.finished = true;
     vat.queue_record(q.session, .{ .finish = .{ .question = index, .release = !q.returned } });
     if (q.returned) vat.question_settled(index);
 }
@@ -3555,7 +3556,7 @@ fn question_returned(vat: *Vat, index: u32, no_finish_needed: bool) void {
     const q = &p.route.question;
     assert(!q.returned);
     q.returned = true;
-    q.no_finish_needed = no_finish_needed;
+    if (no_finish_needed) q.finished = true;
     if (q.settled()) vat.question_settled(index);
     if (p.refs.load(.acquire) == 0) vat.promise_free_now(index);
 }
