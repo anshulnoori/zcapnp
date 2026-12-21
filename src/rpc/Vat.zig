@@ -49,6 +49,10 @@ pub const Options = struct {
     /// returned, of its own, and more from a pool of `sessions_max *
     /// calls_max` that all connections share. A call past both is answered
     /// `overloaded`. Also the promise resolutions waiting for a loopback.
+    /// A tail call redirected to the peer (`sendResultsTo.yourself`) counts
+    /// among this vat's calls until the peer finishes the answer it ends,
+    /// which C++ does not cap: a peer holding `calls_max` such results
+    /// holds this vat's further calls to it, on that connection alone.
     calls_max: u16 = 16,
     /// Capabilities on one connection, in each direction: given by the
     /// peer, and given to it.
