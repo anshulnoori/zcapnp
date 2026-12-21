@@ -29,7 +29,7 @@
         config.packages.bench-cpp
         pkgs.perf
         pkgs.strace
-        pkgs.time
+        pkgs.procps
         pkgs.bc
         pkgs.util-linux
         pkgs.gawk

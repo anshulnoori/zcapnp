@@ -20,7 +20,9 @@ function add(key, v) {
   vals[key, n[key]] = v + 0
 }
 $1 == "syscalls" {
-  sys[$2 " " $3, $4] = field("syscalls") / field("calls")
+  skey = $2 " " $3 " " $4
+  sys[skey, $5] = field("syscalls") / field("calls")
+  skeys[skey] = 1
   next
 }
 {
@@ -29,8 +31,11 @@ $1 == "syscalls" {
     split($f, kv, "=")
     if (kv[1] ~ /^(p50_ns|p99_ns|calls_per_s|mib_per_s)$/) add(key SUBSEP kv[1], kv[2])
   }
+  # The warm-up adds 1000 calls.
   calls = field("calls") + 1000
-  add(key SUBSEP "cpu_us_per_call", (field("client_cpu_s") + field("server_cpu_s")) * 1e6 / calls)
+  add(key SUBSEP "client_us", field("client_cpu_s") * 1e6 / calls)
+  add(key SUBSEP "server_us", field("server_cpu_s") * 1e6 / calls)
+  add(key SUBSEP "cs", (field("client_cs") + field("server_cs")) / calls)
   keys[key] = 1
 }
 function stat(k,   i, j, t, m, a) {
@@ -48,8 +53,8 @@ function fmt(x) {
   return sprintf("%.2g", x)
 }
 END {
-  print "| transport | peer | workload | p50 ns | p99 ns | calls/s | MiB/s | CPU us/call |"
-  print "| --- | --- | --- | --- | --- | --- | --- | --- |"
+  print "| transport | peer | workload | p50 ns | p99 ns | calls/s | MiB/s | client CPU us/call | server CPU us/call | context switches/call |"
+  print "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
   for (key in keys) order[++count] = key
   for (i = 1; i <= count; i++)
     for (j = i + 1; j <= count; j++)
@@ -57,14 +62,23 @@ END {
   for (i = 1; i <= count; i++) {
     key = order[i]
     split(key, p, " ")
-    printf "| %s | %s | %s | %s | %s | %s | %s | %s |\n", p[1], p[2], p[3],
+    printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", p[1], p[2], p[3],
       stat(key SUBSEP "p50_ns"), stat(key SUBSEP "p99_ns"), stat(key SUBSEP "calls_per_s"),
-      stat(key SUBSEP "mib_per_s"), stat(key SUBSEP "cpu_us_per_call")
+      stat(key SUBSEP "mib_per_s"), stat(key SUBSEP "client_us"), stat(key SUBSEP "server_us"),
+      stat(key SUBSEP "cs")
   }
   print ""
-  print "| peer | client syscalls/call | server syscalls/call |"
-  print "| --- | --- | --- |"
-  for (k in sys) { split(k, q, SUBSEP); peers[q[1]] = 1 }
-  for (pk in peers) printf "| %s | %.2f | %.2f |\n", pk, sys[pk, "client"], sys[pk, "server"]
+  print "| transport | peer | workload | client syscalls/call | server syscalls/call |"
+  print "| --- | --- | --- | --- | --- |"
+  count = 0
+  for (k in skeys) sorder[++count] = k
+  for (i = 1; i <= count; i++)
+    for (j = i + 1; j <= count; j++)
+      if (sorder[j] < sorder[i]) { t = sorder[i]; sorder[i] = sorder[j]; sorder[j] = t }
+  for (i = 1; i <= count; i++) {
+    k = sorder[i]
+    split(k, q, " ")
+    printf "| %s | %s | %s | %.2f | %.2f |\n", q[1], q[2], q[3], sys[k, "client"], sys[k, "server"]
+  }
 }
 ' "$results"
