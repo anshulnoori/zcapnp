@@ -5047,7 +5047,7 @@ fn test_streaming_over_a_chain(driver: Driver) !void {
     const promise = try rpc.new_promise(Streaming.Client, client);
     defer promise.client.raw.release(io);
     const window = Pair.options.calls_max / 2;
-    var sender: StreamSender = .{ .cap = promise.client, .limit = window };
+    var sender: StreamSender = .{ .cap = promise.client, .limit = window - 1 };
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
     try tasks.concurrent(io, StreamSender.run, .{ &sender, io });
@@ -5062,8 +5062,11 @@ fn test_streaming_over_a_chain(driver: Driver) !void {
     const cap = try client.bootstrap(io, client_session);
     promise.resolver.resolve(io, cap);
     cap.release(io);
-    // The last call fills the window, so its sender waits.
+    // The last call goes out from here, after the sender's, so it surely
+    // comes before `finish_stream`.
     try sender.wait_sent(io, window - 1);
+    var last = try stream_i(io, promise.client, window);
+    defer last.deinit(io);
     var finish = try (try promise.client.finish_stream(io)).send(io);
     defer finish.deinit(io);
 
@@ -5098,12 +5101,15 @@ fn test_streaming_then_unwrap(driver: Driver) !void {
     const cap: Streaming.Client = .{ .raw = try client.bootstrap(io, client_session) };
     defer cap.raw.release(io);
     const window = Pair.options.calls_max / 2;
-    var sender: StreamSender = .{ .cap = cap, .limit = window };
+    var sender: StreamSender = .{ .cap = cap, .limit = window - 1 };
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
     try tasks.concurrent(io, StreamSender.run, .{ &sender, io });
-    // The last call fills the window, so its sender waits.
+    // The last call goes out from here, after the sender's, so it surely
+    // comes before the unwrap.
     try sender.wait_sent(io, window - 1);
+    var last = try stream_i(io, cap, window);
+    defer last.deinit(io);
 
     var unwrap: Unwrap = .{ .cap = cap.raw };
     try tasks.concurrent(io, Unwrap.run, .{ &unwrap, io });
