@@ -107,6 +107,8 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
     var writer = stream.writer(io, &buffer);
     const outbox = &vat.sessions[session].outbox;
     var batch: [write_batch_count]u32 = undefined;
+    // The handles it holds: see `Vat.records_count`.
+    comptime assert(batch.len <= Vat.write_batch_max);
     // The writer copies or sends what it is given before it returns, so
     // one buffer serves every record.
     var record: Vat.RecordBuffer = .{};
@@ -136,6 +138,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
 fn drain(vat: *Vat, io: Io, session: u16) void {
     const outbox = &vat.sessions[session].outbox;
     var batch: [write_batch_count]u32 = undefined;
+    comptime assert(batch.len <= Vat.write_batch_max);
     while (true) {
         const n = outbox.getUncancelable(io, &batch, 1) catch return;
         for (batch[0..n]) |handle| written(vat, io, handle);

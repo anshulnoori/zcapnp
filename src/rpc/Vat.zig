@@ -575,7 +575,6 @@ const Session = struct {
     reflections: u16 = 0,
     /// Nodes its messages made: see `nodes_per_session`.
     nodes: u32 = 0,
-    /// What the driver writes, in order.
     /// What the driver writes, in order, as handles: a slot's index, or
     /// `slots.len` plus a record's place in `records`. A handle is four
     /// bytes, where an `Entry` is up to 160, and the queue copies each

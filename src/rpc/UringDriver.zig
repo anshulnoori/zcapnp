@@ -39,6 +39,9 @@ const none: u32 = std.math.maxInt(u32);
 comptime {
     assert(std.math.isPowerOfTwo(ring_entries));
     assert(write_iovecs_max >= write_batch_count);
+    // The handles a connection holds, the batch in flight and the one it
+    // carries, fit in `write_entries`: see `Vat.records_count`.
+    assert(@typeInfo(@FieldType(Connection, "write_entries")).array.len <= Vat.write_batch_max);
 }
 
 /// What a completion is for, in the low byte of its user data. The session
@@ -354,7 +357,8 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
         var parts_buffer: [write_iovecs_max][]const u8 = undefined;
         const parts = vat.handle_parts(session, entry, &c.records[at], &parts_buffer);
         if (c.iovec_count + parts.len > write_iovecs_max) {
-            assert(c.write_count > 0);
+            // It takes the place of an entry this batch leaves unused.
+            assert(c.write_count > 0 and c.write_count < c.write_entries.len);
             c.carry = entry;
             break;
         }
