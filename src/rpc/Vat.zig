@@ -766,12 +766,13 @@ peer_nodes: u32 = 0,
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
 
-/// Slots for whole messages: for each session, two per call each way (the
-/// call or params, and the results) and two spares, plus one per call for
-/// local calls.
+/// Slots for whole messages: for each session, two per call out (the call,
+/// and the results), three per call in (the params, a pipeline the server
+/// sets, and the results) and two spares, plus one per call for local
+/// calls.
 pub fn slots_count(o: Options) u32 {
     const n: u64 = o.sessions_max;
-    return index_count(n * (4 * @as(u64, o.calls_max) + 2) + o.calls_max);
+    return index_count(n * (5 * @as(u64, o.calls_max) + 2) + o.calls_max);
 }
 
 /// Nodes a session's messages may make: imports, and pipelines and broken
@@ -2142,7 +2143,7 @@ pub const RawDeferred = struct {
     pub fn tail_call(self: *RawDeferred, io: Io, request: RawRequest) void {
         assert(!request.actor);
         assert(self.ctx.results_slot == none);
-        assert(self.ctx.pipeline_slot == none);
+        self.drop_pipeline(io);
         self.ctx.vat.post_uncancelable(io, .{ .tail = .{
             .promise = self.ctx.promise,
             .slot = request.slot,
@@ -2155,14 +2156,20 @@ pub const RawDeferred = struct {
         const vat = self.ctx.vat;
         const p = &vat.promises[self.ctx.promise.index];
         assert(p.state == .pending and p.route == .local);
-        // A pipeline built is set: its slot would be lost.
-        assert(self.ctx.pipeline_slot == none);
+        self.drop_pipeline(io);
         p.result = self.ctx.results_slot;
         if (failure) |f| p.failure = f;
         vat.post_uncancelable(io, .{ .deferred_return = .{
             .promise = self.ctx.promise,
             .failed = failure != null,
         } });
+    }
+
+    /// A pipeline built but never set goes back unused.
+    fn drop_pipeline(self: *RawDeferred, io: Io) void {
+        if (self.ctx.pipeline_slot == none) return;
+        self.ctx.vat.post_uncancelable(io, .{ .discard = self.ctx.pipeline_slot });
+        self.ctx.pipeline_slot = none;
     }
 };
 

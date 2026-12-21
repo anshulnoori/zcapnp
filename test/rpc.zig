@@ -209,6 +209,8 @@ const TestPipelineImpl = struct {
     /// `get_cap_pipeline_only` sets its pipeline from a task, through the
     /// deferred call.
     pipeline_from_task: bool = false,
+    /// The task builds the pipeline but never sets it.
+    pipeline_unset: bool = false,
     /// The call `get_cap_pipeline_only` never finishes, until the test
     /// fails it.
     pipeline_only: ?rpc.Deferred(PO) = null,
@@ -249,7 +251,7 @@ const TestPipelineImpl = struct {
         const pipeline = d.pipeline(self.io) catch return;
         const box = pipeline.init_out_box() catch return;
         box.set_cap(.{ .raw = client }) catch return;
-        d.set_pipeline(self.io);
+        if (!self.pipeline_unset) d.set_pipeline(self.io);
     }
 
     pub fn get_cap(self: *TestPipelineImpl, call: rpc.Call(M)) rpc.Error!void {
@@ -1580,6 +1582,40 @@ fn test_set_pipeline(driver: Driver, remote: bool, from_task: bool) !void {
     try testing.expect(!vat.promises[promise.raw.handle.index].event.isSet());
     impl.pipeline_only.?.fail(io, .init(.failed, "test over"));
     try testing.expectError(error.Failed, promise.wait(io));
+}
+
+/// A deferred call that builds a pipeline and finishes without setting it
+/// gives the pipeline's slot and capability back.
+fn test_pipeline_never_set(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    var count: Counter = .init(0);
+    var impl: TestPipelineImpl = .{
+        .io = io,
+        .call_count = &count,
+        .extends = .{ .call_count = &count },
+        .vat = try chain.add(io, driver, null),
+        .pipeline_from_task = true,
+        .pipeline_unset = true,
+    };
+    defer impl.tasks.cancel(io);
+    const client: t.TestPipeline.Client = .{
+        .raw = try impl.vat.local_client(io, rpc.Server.of(t.TestPipeline, &impl)),
+    };
+    defer client.raw.release(io);
+    const before = try impl.vat.sync(io);
+
+    var promise = try (try client.get_cap_pipeline_only(io)).send(io);
+    _ = try impl.vat.sync(io);
+    try impl.tasks.await(io);
+    impl.pipeline_only.?.fail(io, .init(.failed, "test over"));
+    try testing.expectError(error.Failed, promise.wait(io));
+    promise.deinit(io);
+    const after = try impl.vat.sync(io);
+    try testing.expectEqual(before.clients, after.clients);
+    try testing.expectEqual(before.promises, after.promises);
+    try testing.expectEqual(before.slots, after.slots);
 }
 
 fn test_cancel(driver: Driver) !void {
@@ -4408,6 +4444,10 @@ test "local: context.setPipeline" {
 
 test "RPC context.setPipeline" {
     for (drivers) |driver| try test_set_pipeline(driver, true, false);
+}
+
+test "pipeline built and never set" {
+    for (drivers) |driver| try test_pipeline_never_set(driver);
 }
 
 test "context.setPipeline from a deferred call" {
