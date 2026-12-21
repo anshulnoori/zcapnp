@@ -568,7 +568,9 @@ const ClientEntry = struct {
 const PromiseEntry = struct {
     generation: u32 = 0,
     refs: std.atomic.Value(u32) = .init(0),
-    state: enum { free, pending, done } = .free,
+    /// Written by a task that takes the entry from the free list, while
+    /// the actor may scan it: see `promise_init`.
+    state: enum(u8) { free, pending, done } = .free,
     event: Io.Event = .unset,
     /// A slot holding a `Return` with the results. Null for empty results.
     result: u32 = none,
@@ -1887,11 +1889,12 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     const e = &vat.clients[index];
     assert(e.kind == .free);
     assert(e.refs.load(.monotonic) == refs_free);
+    // `owner` and `embargo`, which the actor scans in every entry, were
+    // reset as the entry was freed.
+    assert(e.owner == no_owner and e.embargo == null);
     e.kind = kind;
-    e.owner = no_owner;
     e.refs.store(1, .monotonic);
     e.received_call = false;
-    e.embargo = null;
     e.queued = .{};
     e.stream = .{};
     e.pipeline_prev = none;
@@ -1974,6 +1977,7 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
     }
     const next: ?u32 = if (e.kind == .forward) e.kind.forward else null;
     e.kind = .free;
+    e.owner = no_owner;
     e.generation +%= 1;
     vat.client_free.putOneUncancelable(vat.io, index) catch unreachable;
     return next;
@@ -2134,8 +2138,10 @@ fn check_promise(vat: *Vat, h: Handle) void {
 fn promise_init(vat: *Vat, index: u32, refs: u32) void {
     const p = &vat.promises[index];
     assert(p.state == .free);
-    const generation = p.generation;
-    p.* = .{ .generation = generation, .state = .pending };
+    // The actor scans every entry, this one too while a task initializes
+    // it, so a task writes only `state` and `refs`: `promise_free_now`
+    // reset the rest.
+    @atomicStore(@TypeOf(p.state), &p.state, .pending, .monotonic);
     p.refs.store(refs, .monotonic);
 }
 
@@ -2253,8 +2259,7 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     if (p.pipeline != none) vat.slot_unref(p.pipeline);
-    p.state = .free;
-    p.generation +%= 1;
+    p.* = .{ .generation = p.generation +% 1 };
     vat.promise_free.putOneUncancelable(vat.io, index) catch unreachable;
     return tail_index;
 }
@@ -4799,7 +4804,9 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     s.outbox.close(vat.io);
     vat.parked_drop(session);
     for (vat.promises, 0..) |*p, i| {
-        if (p.state == .free or p.route != .question) continue;
+        // A task may be initializing a free entry: see `promise_init`.
+        const state = @atomicLoad(@TypeOf(p.state), &p.state, .monotonic);
+        if (state == .free or p.route != .question) continue;
         const q = p.route.question;
         if (q.session != session) continue;
         // A question's promise outlives the session: unroute it, so

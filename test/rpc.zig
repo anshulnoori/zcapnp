@@ -7088,3 +7088,60 @@ fn test_fanout_pipelined(driver: Driver) !void {
 test "calls pipelined on as many calls as calls_max all return" {
     for (drivers) |driver| try test_fanout_pipelined(driver);
 }
+
+/// Calls `foo` until told to stop.
+const Churn = struct {
+    io: Io,
+    cap: TestInterface.Client,
+    stop: std.atomic.Value(bool) = .init(false),
+    failures: Counter = .init(0),
+
+    fn run(self: *Churn) Io.Cancelable!void {
+        while (!self.stop.load(.monotonic)) {
+            expect_foo(self.io, self.cap) catch {
+                _ = self.failures.fetchAdd(1, .monotonic);
+            };
+        }
+    }
+};
+
+/// Tasks start calls, taking promise entries, while sessions the actor
+/// tears down come and go: the teardown scans every entry.
+fn test_teardown_races_new_requests(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer pair.deinit(io);
+    const cap = try pair.bootstrap(io, TestInterface);
+    defer cap.raw.release(io);
+    var churn: Churn = .{ .io = io, .cap = cap };
+    var tasks: Io.Group = .init;
+    defer tasks.cancel(io);
+    for (0..16) |_| try tasks.concurrent(io, Churn.run, .{&churn});
+    // Unix sockets: thousands of TCP connections a second would leave the
+    // machine's ports in TIME_WAIT.
+    var path_buffer: [64]u8 = undefined;
+    const pid = std.os.linux.getpid();
+    const path = try std.fmt.bufPrint(&path_buffer, "/tmp/zcapnp-teardown-{d}.sock", .{pid});
+    Io.Dir.cwd().deleteFile(io, path) catch {};
+    const address = try Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    defer Io.Dir.cwd().deleteFile(io, path) catch {};
+    const end = Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s;
+    while (Io.Clock.awake.now(io).nanoseconds < end) {
+        const a = try address.connect(io);
+        _ = try pair.client.attach(io, &pair.connections, try listener.accept(io));
+        a.close(io);
+    }
+    churn.stop.store(true, .monotonic);
+    try tasks.await(io);
+    try testing.expectEqual(0, churn.failures.load(.monotonic));
+}
+
+test "a session's teardown fails no call another task is starting" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for (drivers) |driver| try test_teardown_races_new_requests(driver);
+}
