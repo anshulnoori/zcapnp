@@ -2390,6 +2390,7 @@ pub const Brand = struct {
             }
 
             pub fn has_bind(self: @This()) bool {
+                if (self.which() != .bind) return false;
                 return self._r.has_pointer(0);
             }
 
@@ -2416,6 +2417,7 @@ pub const Brand = struct {
             }
 
             pub fn has_bind(self: @This()) bool {
+                if (self.which() != .bind) return false;
                 return !self._b.get_pointer(0).is_null();
             }
 
@@ -2464,6 +2466,7 @@ pub const Brand = struct {
             pub fn get_unbound(_: @This()) void {}
 
             pub fn has_type(self: @This()) bool {
+                if (self.which() != .type) return false;
                 return self._r.has_pointer(0);
             }
 
@@ -2484,6 +2487,7 @@ pub const Brand = struct {
             }
 
             pub fn has_type(self: @This()) bool {
+                if (self.which() != .type) return false;
                 return !self._b.get_pointer(0).is_null();
             }
 
@@ -2631,6 +2635,7 @@ pub const Value = struct {
         }
 
         pub fn has_text(self: @This()) bool {
+            if (self.which() != .text) return false;
             return self._r.has_pointer(0);
         }
 
@@ -2639,6 +2644,7 @@ pub const Value = struct {
         }
 
         pub fn has_data(self: @This()) bool {
+            if (self.which() != .data) return false;
             return self._r.has_pointer(0);
         }
 
@@ -2647,6 +2653,7 @@ pub const Value = struct {
         }
 
         pub fn has_list(self: @This()) bool {
+            if (self.which() != .list) return false;
             return self._r.has_pointer(0);
         }
 
@@ -2659,6 +2666,7 @@ pub const Value = struct {
         }
 
         pub fn has_struct(self: @This()) bool {
+            if (self.which() != .@"struct") return false;
             return self._r.has_pointer(0);
         }
 
@@ -2669,6 +2677,7 @@ pub const Value = struct {
         pub fn get_interface(_: @This()) void {}
 
         pub fn has_any_pointer(self: @This()) bool {
+            if (self.which() != .any_pointer) return false;
             return self._r.has_pointer(0);
         }
 
@@ -2788,6 +2797,7 @@ pub const Value = struct {
         }
 
         pub fn has_text(self: @This()) bool {
+            if (self.which() != .text) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -2801,6 +2811,7 @@ pub const Value = struct {
         }
 
         pub fn has_data(self: @This()) bool {
+            if (self.which() != .data) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -2819,6 +2830,7 @@ pub const Value = struct {
         }
 
         pub fn has_list(self: @This()) bool {
+            if (self.which() != .list) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -2837,6 +2849,7 @@ pub const Value = struct {
         }
 
         pub fn has_struct(self: @This()) bool {
+            if (self.which() != .@"struct") return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -2850,6 +2863,7 @@ pub const Value = struct {
         }
 
         pub fn has_any_pointer(self: @This()) bool {
+            if (self.which() != .any_pointer) return false;
             return !self._b.get_pointer(0).is_null();
         }
 

@@ -678,11 +678,11 @@ fn emit_field(
                 try g.close("}}", .{});
             }
         },
-        .text, .data => try g.emit_bytes_field(side, slot, t, v, cap, set_disc),
+        .text, .data => try g.emit_bytes_field(side, slot, t, v, cap, disc),
         .@"struct" => {
             const path = try g.type_path(t.get_struct().get_type_id());
             const d = try g.pointer_default(f, slot, v.get_struct(), self_path);
-            try g.emit_has(side, cap, off);
+            try g.emit_has(side, cap, off, disc);
             try g.open(
                 "pub fn get_{s}(self: @This()) capnp.Error!{s}.{s} {{",
                 .{ cap, path, Self },
@@ -724,7 +724,7 @@ fn emit_field(
         .list => {
             const elem = try g.elem_type(try t.get_list().get_element_type());
             const d = try g.pointer_default(f, slot, v.get_list(), self_path);
-            try g.emit_has(side, cap, off);
+            try g.emit_has(side, cap, off, disc);
             if (side == .reader) {
                 try g.open(
                     "pub fn get_{s}(self: @This()) capnp.Error!capnp.List({s}).Reader {{",
@@ -769,7 +769,7 @@ fn emit_field(
         },
         .interface => {
             const path = try g.type_path(t.get_interface().get_type_id());
-            try g.emit_has(side, cap, off);
+            try g.emit_has(side, cap, off, disc);
             try g.open("pub fn get_{s}(self: @This()) capnp.Error!{s}.Client {{", .{ cap, path });
             const get = "return .{{ .raw = try self.{s}.get_pointer({d}).get_capability() }};";
             try g.line(get, .{ sf, off });
@@ -788,7 +788,7 @@ fn emit_field(
         else => {
             // AnyPointer and generic parameters.
             const pointer_type = if (side == .reader) "PointerReader" else "PointerBuilder";
-            try g.emit_has(side, cap, off);
+            try g.emit_has(side, cap, off, disc);
             try g.open("pub fn get_{s}(self: @This()) capnp.{s} {{", .{ cap, pointer_type });
             try g.emit_set_discriminant(set_disc);
             try g.line("return self.{s}.get_pointer({d});", .{ sf, off });
@@ -804,8 +804,10 @@ fn emit_bytes_field(
     t: Type.Reader,
     v: Value.Reader,
     cap: []const u8,
-    set_disc: ?Discriminant,
+    disc: ?Discriminant,
 ) Error!void {
+    // Only builders write, so only builders set the discriminant.
+    const set_disc = if (side == .builder) disc else null;
     const is_text = t.which() == .text;
     assert(is_text or t.which() == .data);
     const off = slot.get_offset();
@@ -816,7 +818,7 @@ fn emit_bytes_field(
     else
         try std.fmt.allocPrint(g.arena, "&{s}", .{try g.bytes_literal(try v.get_data())});
     const kind = if (is_text) "text" else "data";
-    try g.emit_has(side, cap, off);
+    try g.emit_has(side, cap, off, disc);
     try g.open("pub fn get_{s}(self: @This()) capnp.Error![]const u8 {{", .{cap});
     try g.line("return self.{s}.get_pointer({d}).get_{s}({s});", .{ side.field(), off, kind, lit });
     try g.close("}}", .{});
@@ -834,8 +836,10 @@ fn emit_bytes_field(
     try g.close("}}", .{});
 }
 
-fn emit_has(g: *Generator, side: Side, cap: []const u8, off: u32) Error!void {
+fn emit_has(g: *Generator, side: Side, cap: []const u8, off: u32, disc: ?Discriminant) Error!void {
     try g.open("pub fn has_{s}(self: @This()) bool {{", .{cap});
+    // As in C++, an inactive union member has nothing, whatever shares its slot.
+    if (disc != null) try g.line("if (self.which() != .{f}) return false;", .{std.zig.fmtIdP(cap)});
     if (side == .reader)
         try g.line("return self._r.has_pointer({d});", .{off})
     else

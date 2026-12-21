@@ -404,3 +404,21 @@ test "a list field set from an empty list reads back" {
     try testing.expectEqual(0, (try r.get_data_list()).len());
     try testing.expectEqual(0, (try r.get_struct_list()).len());
 }
+
+// capnpc-c++ starts each union member's hasX() with
+// `if (which() != X) return false;`: the member that shares its pointer
+// slot does not make it present.
+test "has_ is false for an inactive union member" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const root = try mb.init_root(t.TestUnion);
+    try root.get_union0().set_u0f1sp("hi");
+    const b = root.get_union0();
+    try testing.expect(!b.has_u0f0sp());
+    try testing.expect(b.has_u0f1sp());
+    const segments = [_][]const u8{mb.segment(0)};
+    var mr = try capnp.MessageReader.init(&segments, .{});
+    const r = (try mr.get_root(t.TestUnion)).get_union0();
+    try testing.expect(!r.has_u0f0sp());
+    try testing.expect(r.has_u0f1sp());
+}

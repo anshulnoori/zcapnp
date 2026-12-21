@@ -34,6 +34,7 @@ pub const Message = struct {
         }
 
         pub fn has_unimplemented(self: @This()) bool {
+            if (self.which() != .unimplemented) return false;
             return self._r.has_pointer(0);
         }
 
@@ -42,6 +43,7 @@ pub const Message = struct {
         }
 
         pub fn has_abort(self: @This()) bool {
+            if (self.which() != .abort) return false;
             return self._r.has_pointer(0);
         }
 
@@ -50,6 +52,7 @@ pub const Message = struct {
         }
 
         pub fn has_call(self: @This()) bool {
+            if (self.which() != .call) return false;
             return self._r.has_pointer(0);
         }
 
@@ -58,6 +61,7 @@ pub const Message = struct {
         }
 
         pub fn has_return(self: @This()) bool {
+            if (self.which() != .@"return") return false;
             return self._r.has_pointer(0);
         }
 
@@ -66,6 +70,7 @@ pub const Message = struct {
         }
 
         pub fn has_finish(self: @This()) bool {
+            if (self.which() != .finish) return false;
             return self._r.has_pointer(0);
         }
 
@@ -74,6 +79,7 @@ pub const Message = struct {
         }
 
         pub fn has_resolve(self: @This()) bool {
+            if (self.which() != .resolve) return false;
             return self._r.has_pointer(0);
         }
 
@@ -82,6 +88,7 @@ pub const Message = struct {
         }
 
         pub fn has_release(self: @This()) bool {
+            if (self.which() != .release) return false;
             return self._r.has_pointer(0);
         }
 
@@ -90,6 +97,7 @@ pub const Message = struct {
         }
 
         pub fn has_obsolete_save(self: @This()) bool {
+            if (self.which() != .obsolete_save) return false;
             return self._r.has_pointer(0);
         }
 
@@ -98,6 +106,7 @@ pub const Message = struct {
         }
 
         pub fn has_bootstrap(self: @This()) bool {
+            if (self.which() != .bootstrap) return false;
             return self._r.has_pointer(0);
         }
 
@@ -106,6 +115,7 @@ pub const Message = struct {
         }
 
         pub fn has_obsolete_delete(self: @This()) bool {
+            if (self.which() != .obsolete_delete) return false;
             return self._r.has_pointer(0);
         }
 
@@ -114,6 +124,7 @@ pub const Message = struct {
         }
 
         pub fn has_provide(self: @This()) bool {
+            if (self.which() != .provide) return false;
             return self._r.has_pointer(0);
         }
 
@@ -122,6 +133,7 @@ pub const Message = struct {
         }
 
         pub fn has_accept(self: @This()) bool {
+            if (self.which() != .accept) return false;
             return self._r.has_pointer(0);
         }
 
@@ -130,6 +142,7 @@ pub const Message = struct {
         }
 
         pub fn has_join(self: @This()) bool {
+            if (self.which() != .join) return false;
             return self._r.has_pointer(0);
         }
 
@@ -138,6 +151,7 @@ pub const Message = struct {
         }
 
         pub fn has_disembargo(self: @This()) bool {
+            if (self.which() != .disembargo) return false;
             return self._r.has_pointer(0);
         }
 
@@ -154,6 +168,7 @@ pub const Message = struct {
         }
 
         pub fn has_unimplemented(self: @This()) bool {
+            if (self.which() != .unimplemented) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -173,6 +188,7 @@ pub const Message = struct {
         }
 
         pub fn has_abort(self: @This()) bool {
+            if (self.which() != .abort) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -192,6 +208,7 @@ pub const Message = struct {
         }
 
         pub fn has_call(self: @This()) bool {
+            if (self.which() != .call) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -211,6 +228,7 @@ pub const Message = struct {
         }
 
         pub fn has_return(self: @This()) bool {
+            if (self.which() != .@"return") return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -230,6 +248,7 @@ pub const Message = struct {
         }
 
         pub fn has_finish(self: @This()) bool {
+            if (self.which() != .finish) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -249,6 +268,7 @@ pub const Message = struct {
         }
 
         pub fn has_resolve(self: @This()) bool {
+            if (self.which() != .resolve) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -268,6 +288,7 @@ pub const Message = struct {
         }
 
         pub fn has_release(self: @This()) bool {
+            if (self.which() != .release) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -287,6 +308,7 @@ pub const Message = struct {
         }
 
         pub fn has_obsolete_save(self: @This()) bool {
+            if (self.which() != .obsolete_save) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -296,6 +318,7 @@ pub const Message = struct {
         }
 
         pub fn has_bootstrap(self: @This()) bool {
+            if (self.which() != .bootstrap) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -315,6 +338,7 @@ pub const Message = struct {
         }
 
         pub fn has_obsolete_delete(self: @This()) bool {
+            if (self.which() != .obsolete_delete) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -324,6 +348,7 @@ pub const Message = struct {
         }
 
         pub fn has_provide(self: @This()) bool {
+            if (self.which() != .provide) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -343,6 +368,7 @@ pub const Message = struct {
         }
 
         pub fn has_accept(self: @This()) bool {
+            if (self.which() != .accept) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -362,6 +388,7 @@ pub const Message = struct {
         }
 
         pub fn has_join(self: @This()) bool {
+            if (self.which() != .join) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -381,6 +408,7 @@ pub const Message = struct {
         }
 
         pub fn has_disembargo(self: @This()) bool {
+            if (self.which() != .disembargo) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -527,6 +555,7 @@ pub const Call = struct {
             pub fn get_yourself(_: @This()) void {}
 
             pub fn has_third_party(self: @This()) bool {
+                if (self.which() != .third_party) return false;
                 return self._r.has_pointer(2);
             }
 
@@ -551,6 +580,7 @@ pub const Call = struct {
             }
 
             pub fn has_third_party(self: @This()) bool {
+                if (self.which() != .third_party) return false;
                 return !self._b.get_pointer(2).is_null();
             }
 
@@ -756,6 +786,7 @@ pub const Return = struct {
         }
 
         pub fn has_results(self: @This()) bool {
+            if (self.which() != .results) return false;
             return self._r.has_pointer(0);
         }
 
@@ -764,6 +795,7 @@ pub const Return = struct {
         }
 
         pub fn has_exception(self: @This()) bool {
+            if (self.which() != .exception) return false;
             return self._r.has_pointer(0);
         }
 
@@ -780,6 +812,7 @@ pub const Return = struct {
         }
 
         pub fn has_accept_from_third_party(self: @This()) bool {
+            if (self.which() != .accept_from_third_party) return false;
             return self._r.has_pointer(0);
         }
 
@@ -816,6 +849,7 @@ pub const Return = struct {
         }
 
         pub fn has_results(self: @This()) bool {
+            if (self.which() != .results) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -835,6 +869,7 @@ pub const Return = struct {
         }
 
         pub fn has_exception(self: @This()) bool {
+            if (self.which() != .exception) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -871,6 +906,7 @@ pub const Return = struct {
         }
 
         pub fn has_accept_from_third_party(self: @This()) bool {
+            if (self.which() != .accept_from_third_party) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -977,6 +1013,7 @@ pub const Resolve = struct {
         }
 
         pub fn has_cap(self: @This()) bool {
+            if (self.which() != .cap) return false;
             return self._r.has_pointer(0);
         }
 
@@ -985,6 +1022,7 @@ pub const Resolve = struct {
         }
 
         pub fn has_exception(self: @This()) bool {
+            if (self.which() != .exception) return false;
             return self._r.has_pointer(0);
         }
 
@@ -1009,6 +1047,7 @@ pub const Resolve = struct {
         }
 
         pub fn has_cap(self: @This()) bool {
+            if (self.which() != .cap) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -1028,6 +1067,7 @@ pub const Resolve = struct {
         }
 
         pub fn has_exception(self: @This()) bool {
+            if (self.which() != .exception) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -1477,6 +1517,7 @@ pub const MessageTarget = struct {
         }
 
         pub fn has_promised_answer(self: @This()) bool {
+            if (self.which() != .promised_answer) return false;
             return self._r.has_pointer(0);
         }
 
@@ -1502,6 +1543,7 @@ pub const MessageTarget = struct {
         }
 
         pub fn has_promised_answer(self: @This()) bool {
+            if (self.which() != .promised_answer) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -1625,6 +1667,7 @@ pub const CapDescriptor = struct {
         }
 
         pub fn has_receiver_answer(self: @This()) bool {
+            if (self.which() != .receiver_answer) return false;
             return self._r.has_pointer(0);
         }
 
@@ -1633,6 +1676,7 @@ pub const CapDescriptor = struct {
         }
 
         pub fn has_third_party_hosted(self: @This()) bool {
+            if (self.which() != .third_party_hosted) return false;
             return self._r.has_pointer(0);
         }
 
@@ -1684,6 +1728,7 @@ pub const CapDescriptor = struct {
         }
 
         pub fn has_receiver_answer(self: @This()) bool {
+            if (self.which() != .receiver_answer) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
@@ -1703,6 +1748,7 @@ pub const CapDescriptor = struct {
         }
 
         pub fn has_third_party_hosted(self: @This()) bool {
+            if (self.which() != .third_party_hosted) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
