@@ -4673,10 +4673,15 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     assert(s.reflections == 0);
     var imports = s.imports.valueIterator();
     while (imports.next()) |c| vat.clients[c.*].kind = .{ .broken = failure };
-    // Probes waiting for a promise now see it broken. Each import is broken
-    // first, so a node freed here never removes one from the map.
+    // Probes waiting for a promise now see it broken, and peers it was
+    // passed on to hear so, as `rpc.c++` rejects each import's promise.
+    // Each import is broken first, so a node freed here never removes one
+    // from the map.
     imports = s.imports.valueIterator();
-    while (imports.next()) |c| vat.redeliver(&vat.clients[c.*].queued);
+    while (imports.next()) |c| {
+        vat.redeliver(&vat.clients[c.*].queued);
+        vat.export_resolved(c.*);
+    }
     s.imports.clearRetainingCapacity();
     // Lifting an embargo or dropping an export can free other nodes, but
     // never adds one to this session. Nodes its messages made may outlive

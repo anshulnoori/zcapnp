@@ -5816,3 +5816,62 @@ test "a Return for a question only a waiting call holds" {
 test "an unimplemented echo of a question only a waiting call holds" {
     for (drivers) |driver| try test_return_frees_held_question(driver, true);
 }
+
+/// Peer A gives the vat a promise, which peer B gets from it. When A goes
+/// away, B hears that the promise broke, as when A resolves it to an
+/// exception, and as `rpc.c++` rejects each import's promise.
+fn test_reexported_promise_on_disconnect(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 7 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+    const bootstrap_b = try b.bootstrap_export(io);
+    try b.send_call(io, &a.minter, .{
+        .question = 1,
+        .target = bootstrap_b,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_held.id,
+    });
+    var reply = try b.next_return(1);
+    const promise_id = blk: {
+        defer reply.deinit();
+        const r = try (try reply.get_root(rpc.wire.Message)).get_return();
+        const caps = try (try r.get_results()).get_cap_table();
+        break :blk caps.get(0).get_sender_promise();
+    };
+    a.raw.stream.shutdown(io, .both) catch {};
+    const vat = &a.raw.node.vat;
+    while ((try vat.sync(io)).sessions > 1) try io.sleep(.fromMilliseconds(1), .awake);
+    // The `Resolve` goes out before the answer to a later bootstrap.
+    try b.send_bootstrap(io, 2);
+    var broken = false;
+    while (true) {
+        var m = (try b.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .resolve) {
+            const r = try root.get_resolve();
+            try testing.expectEqual(promise_id, r.get_promise_id());
+            broken = r.which() == .exception;
+        }
+        if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == 2) break;
+    }
+    try testing.expect(broken);
+}
+
+test "a promise passed on breaks for its holder when its exporter goes away" {
+    for (drivers) |driver| try test_reexported_promise_on_disconnect(driver);
+}
