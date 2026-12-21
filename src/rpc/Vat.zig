@@ -576,8 +576,15 @@ const Session = struct {
     /// Nodes its messages made: see `nodes_per_session`.
     nodes: u32 = 0,
     /// What the driver writes, in order.
-    outbox: Io.Queue(Entry),
-    outbox_buffer: []Entry,
+    /// What the driver writes, in order, as handles: a slot's index, or
+    /// `slots.len` plus a record's place in `records`. A handle is four
+    /// bytes, where an `Entry` is up to 160, and the queue copies each
+    /// under the lock the driver's writer contends for.
+    outbox: Io.Queue(u32),
+    outbox_buffer: []u32,
+    /// Records the outbox names, reused in turn: see `records_count`.
+    records: []Record,
+    records_next: u32 = 0,
     /// Why the session aborts once the actor finishes what it is doing:
     /// a record found no room, or the peer broke the protocol where the
     /// actor could not stop.
@@ -757,6 +764,17 @@ fn queue_count(vat: *const Vat) u32 {
     return index_count(2 * @as(u64, vat.slots.len) + records_per_session(vat.options) + 1);
 }
 
+/// Most handles a driver takes from an outbox before it is done with them.
+pub const write_batch_max = 64;
+
+/// Records each session keeps for its outbox's handles. A record is
+/// reused once this many more went in after it: by then its driver is done
+/// with it, since it holds at most `write_batch_max` handles it took, and
+/// the rest after it are still in the outbox, which holds `queue_count`.
+fn records_count(vat: *const Vat) u32 {
+    return index_count(@as(u64, vat.queue_count()) + write_batch_max);
+}
+
 /// Bytes of segment table room before a built message's first segment.
 const header_room = std.mem.alignForward(u32, 4 + 4 * segments_per_frame_max, 8);
 
@@ -858,7 +876,8 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
     s.* = .{
         .waiting = .{ .items = try a.alloc(Entry, vat.queue_count() - 1) },
         .outbox = undefined,
-        .outbox_buffer = try a.alloc(Entry, vat.queue_count()),
+        .outbox_buffer = try a.alloc(u32, vat.queue_count()),
+        .records = try a.alloc(Record, vat.records_count()),
     };
     try s.answers.ensureTotalCapacity(a, o.calls_max);
     try s.imports.ensureTotalCapacity(a, o.caps_max);
@@ -877,6 +896,7 @@ fn reset_session(s: *Session) void {
     s.waiting = .{ .items = s.waiting.items };
     s.questions = 0;
     s.outbox = .init(s.outbox_buffer);
+    s.records_next = 0;
     s.abort = null;
     s.state = .free;
 }
@@ -1178,19 +1198,34 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
 fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
     // The bound `queue_count` computes: a full outbox would block the actor.
     assert(vat.queue_len(&s.outbox) < s.outbox_buffer.len);
-    s.outbox.putOneUncancelable(vat.io, entry) catch return false;
+    const out: u32 = switch (entry) {
+        .slot => |index| index,
+        .record => |record| blk: {
+            const at = s.records_next;
+            s.records[at] = record;
+            s.records_next = (at + 1) % @as(u32, @intCast(s.records.len));
+            break :blk @intCast(vat.slots.len + at);
+        },
+    };
+    s.outbox.putOneUncancelable(vat.io, out) catch return false;
     vat.frames_sent += 1;
     return true;
 }
 
 /// Entries in an outbox, which its driver takes from: read under its lock.
-fn queue_len(vat: *Vat, q: *Io.Queue(Entry)) usize {
+fn queue_len(vat: *Vat, q: *Io.Queue(u32)) usize {
     const erased = &q.type_erased;
     erased.mutex.lockUncancelable(vat.io);
     defer erased.mutex.unlock(vat.io);
     // The queue counts bytes.
-    assert(erased.len % @sizeOf(Entry) == 0);
-    return erased.len / @sizeOf(Entry);
+    assert(erased.len % @sizeOf(u32) == 0);
+    return erased.len / @sizeOf(u32);
+}
+
+/// The slot an outbox handle names, for the driver to return once written,
+/// or null for a record.
+pub fn handle_slot(vat: *const Vat, out: u32) ?u32 {
+    return if (out < vat.slots.len) out else null;
 }
 
 /// Queues a record for `session`. When the peer has left too many unread,
@@ -1241,19 +1276,16 @@ fn run_aborts(vat: *Vat) void {
 /// The frame of an outbox entry, in pieces to write in order: a slot's
 /// segment table with its first segment, then its other segments, or a
 /// record built into `buffer`. Drivers call it for each entry they take.
-pub fn entry_parts(
+pub fn handle_parts(
     vat: *Vat,
-    entry: *const Entry,
+    session: u16,
+    out: u32,
     buffer: *RecordBuffer,
     parts: [][]const u8,
 ) [][]const u8 {
-    switch (entry.*) {
-        .slot => |index| return vat.frame_parts(index, parts),
-        .record => |*record| {
-            parts[0] = encode_record(record, buffer);
-            return parts[0..1];
-        },
-    }
+    if (out < vat.slots.len) return vat.frame_parts(out, parts);
+    parts[0] = encode_record(&vat.sessions[session].records[out - vat.slots.len], buffer);
+    return parts[0..1];
 }
 
 /// Builds a record's frame: one segment, behind its segment table.

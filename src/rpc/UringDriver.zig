@@ -31,7 +31,7 @@ const UringDriver = @This();
 /// write in flight, and the eventfd one read.
 const ring_entries = 256;
 /// Frames gathered into one write.
-const write_batch_count = 64;
+const write_batch_count = Vat.write_batch_max;
 /// Iovecs of one write: a frame is one per segment.
 const write_iovecs_max = 256;
 const none: u32 = std.math.maxInt(u32);
@@ -78,13 +78,13 @@ const Connection = struct {
     read_ended: bool = false,
     /// Entries of the write in flight, the frames of its records, and an
     /// entry taken from the outbox that did not fit the batch.
-    write_entries: [write_batch_count]Vat.Entry = undefined,
+    write_entries: [write_batch_count]u32 = undefined,
     write_count: u32 = 0,
     records: [write_batch_count]Vat.RecordBuffer = undefined,
     /// Whether the batch has a record, whose frame is outside the
     /// registered buffer.
     write_records: bool = false,
-    carry: ?Vat.Entry = null,
+    carry: ?u32 = null,
     iovecs: [write_iovecs_max]posix.iovec_const = undefined,
     iovec_count: u32 = 0,
     /// The first iovec not yet fully written.
@@ -341,7 +341,7 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
             break :blk e;
         } else blk: {
             if (c.outbox_closed) break;
-            var buffer: [1]Vat.Entry = undefined;
+            var buffer: [1]u32 = undefined;
             const n = outbox.getUncancelable(vat.io, &buffer, 0) catch {
                 c.outbox_closed = true;
                 break;
@@ -352,7 +352,7 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
         const at = c.write_count;
         c.write_entries[at] = entry;
         var parts_buffer: [write_iovecs_max][]const u8 = undefined;
-        const parts = vat.entry_parts(&c.write_entries[at], &c.records[at], &parts_buffer);
+        const parts = vat.handle_parts(session, entry, &c.records[at], &parts_buffer);
         if (c.iovec_count + parts.len > write_iovecs_max) {
             assert(c.write_count > 0);
             c.carry = entry;
@@ -362,7 +362,7 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
             c.iovecs[c.iovec_count] = .{ .base = part.ptr, .len = part.len };
             c.iovec_count += 1;
         }
-        if (entry == .record) c.write_records = true;
+        if (vat.handle_slot(entry) == null) c.write_records = true;
         c.write_count += 1;
     }
     if (c.write_count == 0) return false;
@@ -428,10 +428,9 @@ fn written(driver: *UringDriver, c: *Connection, res: i32) void {
 
 fn write_done(driver: *UringDriver, c: *Connection) void {
     const vat = driver.vat;
-    for (c.write_entries[0..c.write_count]) |entry| switch (entry) {
-        .slot => |slot| vat.apply(.{ .written = slot }),
-        .record => {},
-    };
+    for (c.write_entries[0..c.write_count]) |handle| {
+        if (vat.handle_slot(handle)) |slot| vat.apply(.{ .written = slot });
+    }
     c.write_count = 0;
     c.iovec_count = 0;
     c.iovec_at = 0;
