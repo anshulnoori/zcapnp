@@ -171,6 +171,19 @@ waiting to be reflected (`calls_max`). The vat sizes its tables, message
 slots, and queues from these and `sessions_max`. A message that breaks the
 protocol gets `Abort`, as in C++.
 
+A peer that sends more than `calls_max` calls at once is held back, not
+refused: the call over the limit waits until one of the peer's answers
+ends, and the vat reads nothing more from that peer meanwhile, as C++'s
+`RpcSystem::setFlowLimit` stops reading. An answer ends at the peer's
+`Finish`, or at its `Return` when that needs no `Finish`. C++ counts a call
+only until its `Return`. As there, a peer can stall when every answer waits
+on it: answers waiting on callbacks whose `Return`s it sent after the held
+call, or results it finishes only after sending more calls. Shutting the
+vat down ends a stall, and so does the peer going: the io_uring driver
+polls a held connection for it, and the std.Io driver reads ahead to see it
+while what the peer sent after the held call fits its 16 KiB read buffer.
+A larger `calls_max` makes a stall unlikely.
+
 ## Testing
 
 `test/run.sh` needs `zig` and `capnp` on `PATH`. It regenerates the

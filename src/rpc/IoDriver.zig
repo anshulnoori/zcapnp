@@ -13,6 +13,12 @@ const framing = @import("../serialize.zig");
 /// Frames the writer sends before one flush.
 const write_batch_count = Vat.write_batch_max;
 
+/// Bytes a reader buffers. While a call of the peer waits for an answer to
+/// end, the reader watches for the peer going only until what the peer sent
+/// after that call fills them: past that, only a failed write or `shutdown`
+/// ends a stall.
+pub const read_buffer_bytes = 16 * 1024;
+
 /// The actor: applies commands until the inbox closes or the task is
 /// canceled. Run it in its own task, on the vat's `io`.
 pub fn run(vat: *Vat) Io.Cancelable!void {
@@ -71,19 +77,61 @@ fn connection(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancela
 }
 
 fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
-    var buffer: [16 * 1024]u8 = undefined;
+    var buffer: [read_buffer_bytes]u8 = undefined;
     var reader = stream.reader(io, &buffer);
     while (true) {
-        const slot = vat.slots_free.take(io) catch return;
+        // Held back while a call of the peer waits for an answer to end,
+        // and while far ahead of the actor.
+        const go = vat.read_wait(io, session, false) catch return;
+        if (!go and !read_held(vat, io, session, &reader)) return;
+        const slot = vat.slots_free.take(io) catch {
+            vat.read_unpost(session);
+            return;
+        };
         read_frame(vat, &reader.interface, slot) catch {
+            vat.read_unpost(session);
             vat.slots_free.put(io, slot);
             return;
         };
         vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch {
+            vat.read_unpost(session);
             vat.slots_free.put(io, slot);
             return;
         };
     }
+}
+
+/// Waits while a call of the peer waits for an answer to end, and watches
+/// the connection meanwhile: a peer that hangs up then ends the session,
+/// which may be all that ends the wait. Returns whether to read on, with
+/// the frame counted as by `Vat.read_wait`.
+fn read_held(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) bool {
+    var watch = io.concurrent(watch_end, .{ vat, io, session, reader }) catch {
+        // No task to watch with: the session ends only with this side.
+        return vat.read_wait(io, session, true) catch false;
+    };
+    const go = vat.read_wait(io, session, true) catch false;
+    const ended = watch.cancel(io);
+    if (go and ended) vat.read_unpost(session);
+    return go and !ended;
+}
+
+/// Reads ahead into the reader's buffer until it is full, the read is
+/// canceled, or the connection ends, which it reports to the vat. Frames
+/// sent after the held call are dropped with the session, as the
+/// disconnect would cancel their calls. Returns whether the connection
+/// ended.
+fn watch_end(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) bool {
+    const r = &reader.interface;
+    while (r.bufferedLen() < r.buffer.len) {
+        r.fillMore() catch |err| {
+            if (err == error.ReadFailed and reader.err.? == error.Canceled) return false;
+            vat.post_uncancelable(io, .{ .disconnected = session });
+            return true;
+        };
+    }
+    // Full: see `read_buffer_bytes`.
+    return false;
 }
 
 /// Reads one framed message into a slot's buffer.
@@ -114,6 +162,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
     // one buffer serves every record.
     var record: Vat.RecordBuffer = .{};
     var failed = false;
+    var ended = false;
     while (true) {
         const n = outbox.getUncancelable(io, &batch, 1) catch break;
         for (batch[0..n]) |handle| {
@@ -128,8 +177,13 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
             failed = true;
         };
         for (batch[0..n]) |handle| written(vat, io, handle);
-        // A failed write ends the connection: the reader sees it next.
-        if (failed) stream.shutdown(io, .both) catch {};
+        // A failed write ends the connection, and the session with it: a
+        // reader held back would not see the end.
+        if (failed and !ended) {
+            ended = true;
+            stream.shutdown(io, .both) catch {};
+            vat.post_uncancelable(io, .{ .disconnected = session });
+        }
     }
     // The actor closed the outbox: nothing more will be written.
     stream.shutdown(io, .both) catch {};

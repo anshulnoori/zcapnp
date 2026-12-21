@@ -46,7 +46,7 @@ comptime {
 
 /// What a completion is for, in the low byte of its user data. The session
 /// is in the bytes above it.
-const Op = enum(u8) { wake, read, write };
+const Op = enum(u8) { wake, read, write, poll };
 
 vat: *Vat,
 gpa: std.mem.Allocator,
@@ -79,6 +79,8 @@ const Connection = struct {
     reading: bool = false,
     /// The peer closed, or a read failed.
     read_ended: bool = false,
+    /// Watching for the peer to hang up while reading is held back.
+    polling: bool = false,
     /// Entries of the write in flight, the frames of its records, and an
     /// entry taken from the outbox that did not fit the batch.
     write_entries: [write_batch_count]u32 = undefined,
@@ -284,8 +286,25 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     if (c.tail_slot != none) {
         if (c.state == .open) driver.move_tail(c, session) else driver.release_tail(c);
     }
-    if (c.state == .open and !c.reading and !c.read_ended and c.tail_slot == none) {
+    // While a call of the peer waits for an answer to end, nothing more
+    // is read: the frames left in the buffer go once it has one.
+    const allowed = driver.vat.read_allowed(session);
+    if (c.state == .open and allowed and !c.reading and c.tail_slot == none) {
+        driver.deliver_frames(c, session);
+    }
+    if (c.state == .open and driver.vat.read_allowed(session) and !c.reading and
+        !c.read_ended and c.tail_slot == none)
+    {
         try driver.queue_read(ring, c, session);
+    }
+    // Held back, the loop reads nothing that would show the peer hung up,
+    // and that may be all that ends the wait.
+    if (c.state == .open and !driver.vat.read_allowed(session) and !c.polling and
+        !c.read_ended)
+    {
+        const hangup = linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
+        _ = try ring.poll_add(user_data(.poll, session), c.fd, hangup);
+        c.polling = true;
     }
     if (!c.writing) {
         if (c.write_count > 0) {
@@ -299,7 +318,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     if (c.state == .open and c.outbox_closed and c.write_count == 0) {
         driver.disconnect(c, session);
     }
-    if (c.state == .closing and !c.reading and !c.writing and c.outbox_closed) {
+    if (c.state == .closing and !c.reading and !c.writing and !c.polling and c.outbox_closed) {
         driver.close(c, session);
     }
 }
@@ -406,6 +425,7 @@ fn complete(driver: *UringDriver, cqe: linux.io_uring_cqe) void {
             c.writing = false;
             driver.written(c, cqe.res);
         },
+        .poll => driver.polled(&driver.connections[session], session, cqe.res),
     }
 }
 
@@ -460,10 +480,21 @@ fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void 
     driver.deliver_frames(c, session);
 }
 
+/// The peer hung up, or this side shut the socket. Frames sent after the
+/// held call are dropped with the session, as the disconnect would cancel
+/// their calls. Once reading goes on, a read sees the end instead.
+fn polled(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
+    assert(c.polling);
+    c.polling = false;
+    if (res < 0 or c.state != .open or driver.vat.read_allowed(session)) return;
+    c.read_ended = true;
+    driver.disconnect(c, session);
+}
+
 /// Hands the vat every whole frame in the read slot.
 fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
     const vat = driver.vat;
-    while (c.state == .open and c.read_slot != none) {
+    while (c.state == .open and c.read_slot != none and vat.read_allowed(session)) {
         const bytes = vat.slot_bytes(c.read_slot);
         const size = (vat.frame_bytes(bytes[0..c.read_bytes]) catch {
             return driver.refuse(c, session);

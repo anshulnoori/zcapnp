@@ -37,8 +37,16 @@ pub const Options = struct {
     /// Connections open at once.
     sessions_max: u16 = 4,
     /// Calls in flight on one connection, in each direction. More calls
-    /// this vat makes wait their turn; more from the peer fail as
-    /// overloaded. Also the promise resolutions waiting for a loopback.
+    /// this vat makes wait their turn. A peer's call counts until its
+    /// `Finish`, or its `Return` when that needs none. A call over the
+    /// limit waits, and the vat reads nothing more from that peer until an
+    /// answer ends, as C++'s `RpcSystem::setFlowLimit` stops reading. As
+    /// there, the peer can stall when every answer waits on it: on
+    /// callbacks whose `Return`s it sent after the held call, or on a
+    /// `Finish` it sends only after more calls. The peer going ends a
+    /// stall (on `IoDriver`, see `read_buffer_bytes`), and so does
+    /// `shutdown`; a larger limit makes one unlikely. Also the promise
+    /// resolutions waiting for a loopback.
     calls_max: u16 = 16,
     /// Capabilities on one connection, in each direction: given by the
     /// peer, and given to it.
@@ -715,6 +723,90 @@ const Session = struct {
     /// a record found no room, or the peer broke the protocol where the
     /// actor could not stop.
     abort: ?Failure = null,
+    /// A call that came while the peer had `calls_max` calls in flight,
+    /// then the frames read after it, oldest first, linked through
+    /// `Slot.next`. They wait until an answer ends, and the driver reads
+    /// nothing more meanwhile, as C++'s `RpcSystem::setFlowLimit` stops
+    /// reading. Actor only.
+    parked: List = .{},
+    /// Holds the std.Io reader back: see `ReadGate`.
+    gate: ReadGate = .{},
+};
+
+/// Holds a std.Io reader back while its session has a call parked, and
+/// while it has read `read_ahead_max` frames the actor has not taken yet,
+/// so a parked session holds at most that many slots. A reader that waited
+/// for the actor goes on once the actor took half of those, so it waits
+/// once per half, not once per frame.
+const ReadGate = struct {
+    /// Frames the reader posted, and the actor took: each side writes one.
+    posted: std.atomic.Value(u32) = .init(0),
+    taken: std.atomic.Value(u32) = .init(0),
+    paused: std.atomic.Value(bool) = .init(false),
+    waiting: std.atomic.Value(bool) = .init(false),
+    mutex: Io.Mutex = .init,
+    moved: Io.Condition = .init,
+
+    /// Reader: waits until it may read another frame, and returns true. A
+    /// reader that is not `watched` returns false instead once paused, to
+    /// watch its connection while it waits.
+    fn wait(gate: *ReadGate, io: Io, max: u32, watched: bool) Io.Cancelable!bool {
+        if (!gate.paused.load(.acquire) and gate.ahead() < max) return true;
+        try gate.mutex.lock(io);
+        defer gate.mutex.unlock(io);
+        // Set before the look below, so an actor that moves the gate after
+        // that look sees it and signals.
+        gate.waiting.store(true, .seq_cst);
+        defer gate.waiting.store(false, .monotonic);
+        while (gate.blocked(max / 2)) {
+            if (!watched and gate.paused.load(.seq_cst)) return false;
+            try gate.moved.wait(io, &gate.mutex);
+        }
+        return true;
+    }
+
+    /// Reader: about to post a frame, or it failed to (`count` -1).
+    fn post(gate: *ReadGate, count: i2) void {
+        const posted = gate.posted.load(.monotonic);
+        gate.posted.store(if (count > 0) posted +% 1 else posted -% 1, .seq_cst);
+    }
+
+    /// Actor: took a frame.
+    fn take(gate: *ReadGate, io: Io, max: u32) void {
+        gate.taken.store(gate.taken.load(.monotonic) +% 1, .seq_cst);
+        gate.wake(io, max);
+    }
+
+    /// Actor. A reader waiting for the actor wakes, to watch its connection.
+    fn pause(gate: *ReadGate, io: Io) void {
+        gate.paused.store(true, .seq_cst);
+        if (!gate.waiting.load(.seq_cst)) return;
+        gate.mutex.lockUncancelable(io);
+        defer gate.mutex.unlock(io);
+        gate.moved.signal(io);
+    }
+
+    /// Actor.
+    fn @"resume"(gate: *ReadGate, io: Io, max: u32) void {
+        gate.paused.store(false, .seq_cst);
+        gate.wake(io, max);
+    }
+
+    fn wake(gate: *ReadGate, io: Io, max: u32) void {
+        if (!gate.waiting.load(.seq_cst) or gate.blocked(max / 2)) return;
+        gate.mutex.lockUncancelable(io);
+        defer gate.mutex.unlock(io);
+        gate.moved.signal(io);
+    }
+
+    fn blocked(gate: *ReadGate, ahead_max: u32) bool {
+        if (gate.paused.load(.seq_cst)) return true;
+        return gate.posted.load(.seq_cst) -% gate.taken.load(.seq_cst) > ahead_max;
+    }
+
+    fn ahead(gate: *ReadGate) u32 {
+        return gate.posted.load(.monotonic) -% gate.taken.load(.seq_cst);
+    }
 };
 
 pub const Command = union(enum) {
@@ -770,6 +862,9 @@ pub const Usage = struct {
     /// Calls whose methods deferred their return and have not finished:
     /// tasks that will post to the vat later, which no barrier can order.
     deferred: u32 = 0,
+    /// Frames held behind calls that wait for an answer to end, counted in
+    /// `frames_received`: see `Session.parked`.
+    parked: u32 = 0,
 };
 
 const Sync = struct {
@@ -836,6 +931,10 @@ frames_sent: u64 = 0,
 frames_received: u64 = 0,
 /// Deferred calls not finished yet: see `Usage.deferred`.
 deferred: u32 = 0,
+/// An answer ended on a session with parked frames: see `unpark`.
+unparks_pending: bool = false,
+/// The vat got `shutdown`: parking no longer stops a reader.
+stopping: bool = false,
 /// Nodes peers' messages made, in open sessions or orphaned by closed
 /// ones: at most `sessions_max` shares, so orphans kept alive by local
 /// code never take the local share.
@@ -846,11 +945,16 @@ arena: std.heap.ArenaAllocator,
 
 /// Slots for whole messages: for each session, two per call out (the call,
 /// and the results), three per call in (the params, a pipeline the server
-/// sets, and the results) and two spares, plus one per call for local
-/// calls.
+/// sets, and the results), the frames a parked session holds (see
+/// `read_ahead_max`), and two spares, plus one per call for local calls.
 pub fn slots_count(o: Options) u32 {
     const n: u64 = o.sessions_max;
-    return index_count(n * (5 * @as(u64, o.calls_max) + 2) + o.calls_max);
+    return index_count(n * (5 * @as(u64, o.calls_max) + read_ahead_max(o) + 2) + o.calls_max);
+}
+
+/// Frames a std.Io reader reads ahead of the actor: see `ReadGate`.
+pub fn read_ahead_max(o: Options) u32 {
+    return o.calls_max;
 }
 
 /// Nodes a session's messages may make: imports, and pipelines and broken
@@ -1040,6 +1144,11 @@ fn reset_session(s: *Session) void {
     s.outbox = .init(s.outbox_buffer);
     s.records_next = 0;
     s.abort = null;
+    assert(s.parked.is_empty());
+    assert(!s.gate.paused.load(.monotonic));
+    // Its reader is done: the actor took every frame it posted.
+    s.gate.posted.store(0, .monotonic);
+    s.gate.taken.store(0, .monotonic);
     s.state = .free;
 }
 
@@ -1061,6 +1170,29 @@ pub fn post_uncancelable(vat: *Vat, io: Io, command: Command) void {
     if (vat.wake) |w| w.function(w.ctx);
 }
 
+/// Waits until the std.Io reader of `session` may read another frame, see
+/// `ReadGate`, and returns true; the reader then posts it, or calls
+/// `read_unpost`. A reader not `watched` gets false once a call of its peer
+/// waits for an answer to end, and should watch its connection for the end
+/// while it waits again: nothing else would see the peer hang up.
+pub fn read_wait(vat: *Vat, io: Io, session: u16, watched: bool) Io.Cancelable!bool {
+    const gate = &vat.sessions[session].gate;
+    if (!try gate.wait(io, read_ahead_max(vat.options), watched)) return false;
+    gate.post(1);
+    return true;
+}
+
+/// The frame `read_wait` let the reader read was not posted.
+pub fn read_unpost(vat: *Vat, session: u16) void {
+    vat.sessions[session].gate.post(-1);
+}
+
+/// Whether a driver that reads on the actor may read `session` now: no
+/// call of its peer waits for an answer to end. Actor only.
+pub fn read_allowed(vat: *Vat, session: u16) bool {
+    return vat.sessions[session].parked.is_empty();
+}
+
 /// Whether commands wait in the inbox, for a driver about to sleep. Taking
 /// the inbox's lock orders this look against every post. Only the actor
 /// closes the inbox, so a close needs no wake.
@@ -1074,7 +1206,7 @@ pub fn inbox_pending(vat: *Vat) bool {
 /// Applies one command. Actor only.
 pub fn apply(vat: *Vat, command: Command) void {
     defer vat.run_aborts();
-    defer vat.run_tails();
+    defer vat.run_tails_and_unparks();
     switch (command) {
         .call => |slot| vat.start_call(slot),
         .bootstrap => |b| {
@@ -1110,7 +1242,12 @@ pub fn apply(vat: *Vat, command: Command) void {
         },
         .closed => |session| vat.free_session(session),
         .shutdown => {
-            for (vat.sessions) |*s| s.outbox.close(vat.io);
+            // A paused reader reads on, to the end its writer makes.
+            vat.stopping = true;
+            for (vat.sessions) |*s| {
+                s.outbox.close(vat.io);
+                s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
+            }
             vat.inbox.close(vat.io);
         },
         .sync => |barrier| vat.count_usage(barrier),
@@ -1161,6 +1298,8 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     vat.drain_dropped();
     for (vat.sessions) |*s| {
         if (s.state != .free) u.sessions += 1;
+        var at = s.parked.head;
+        while (at != none) : (at = vat.slots[at].next) u.parked += 1;
     }
     for (vat.clients) |*e| {
         if (e.kind != .free) u.clients += 1;
@@ -1430,6 +1569,76 @@ fn abort_later(vat: *Vat, session: u16, failure: Failure) void {
     if (s.state != .open or s.abort != null) return;
     s.abort = failure;
     vat.aborts_pending = true;
+}
+
+/// Whether the peer on `session` has `calls_max` calls in flight, so its
+/// next call waits: see `Session.parked`.
+fn answers_full(vat: *Vat, session: u16) bool {
+    return vat.sessions[session].answers.count() >= vat.options.calls_max;
+}
+
+/// Holds frame `index` of `session`, a call that found no free answer or a
+/// frame read after one, until an answer ends, and stops the driver
+/// reading the session.
+fn park(vat: *Vat, session: u16, index: u32) void {
+    const s = &vat.sessions[session];
+    assert(s.state == .open);
+    vat.slots[index].refs += 1;
+    assert(vat.slots[index].next == none);
+    if (s.parked.tail == none) s.parked.head = index else vat.slots[s.parked.tail].next = index;
+    s.parked.tail = index;
+    // After shutdown, the reader must read on to the end its writer makes.
+    if (!vat.stopping) s.gate.pause(vat.io);
+}
+
+/// Delivers frames that waited for answers to end, in order, until the
+/// first call that still finds none free. Tail calls those frames start may
+/// end answers in turn.
+fn run_tails_and_unparks(vat: *Vat) void {
+    vat.run_tails();
+    while (vat.unparks_pending) {
+        vat.unparks_pending = false;
+        for (0..vat.sessions.len) |i| vat.unpark(@intCast(i));
+        vat.run_tails();
+    }
+}
+
+fn unpark(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open or s.parked.is_empty() or vat.answers_full(session)) return;
+    var list = s.parked;
+    s.parked = .{};
+    while (list.head != none) {
+        const index = list.head;
+        list.head = vat.slots[index].next;
+        vat.slots[index].next = none;
+        // A call parked again, and the frames after it, wait again; after
+        // an abort, they go.
+        if (s.state == .open and !s.parked.is_empty()) {
+            vat.park(session, index);
+        } else if (s.state == .open) {
+            vat.receive_frame(session, index);
+        }
+        vat.slot_unref(index);
+    }
+    if (s.state == .open and s.parked.is_empty()) {
+        s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
+    }
+}
+
+/// The session ended: its parked frames go, and its reader reads on to the
+/// end of the connection.
+fn parked_drop(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    var at = s.parked.head;
+    s.parked = .{};
+    while (at != none) {
+        const next = vat.slots[at].next;
+        vat.slots[at].next = none;
+        vat.slot_unref(at);
+        at = next;
+    }
+    s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
 }
 
 fn run_aborts(vat: *Vat) void {
@@ -3091,6 +3300,7 @@ fn answer_end(vat: *Vat, index: u32) void {
     const a = p.answer.?;
     assert(p.state == .done);
     const removed = vat.sessions[a.session].answers.remove(a.id);
+    if (!vat.sessions[a.session].parked.is_empty()) vat.unparks_pending = true;
     assert(removed);
     p.answer = null;
     vat.promise_unref(index);
@@ -3287,6 +3497,7 @@ const Violation = error{Violation};
 /// Handles one frame a driver read into a slot. Actor only.
 pub fn receive(vat: *Vat, session: u16, index: u32) void {
     const s = &vat.sessions[session];
+    s.gate.take(vat.io, read_ahead_max(vat.options));
     const slot = &vat.slots[index];
     assert(slot.state == .free);
     slot.state = .frame;
@@ -3300,6 +3511,14 @@ pub fn receive(vat: *Vat, session: u16, index: u32) void {
     vat.frames_received += 1;
     defer vat.slot_unref(index);
     if (s.state != .open) return;
+    // Behind a parked call, frames wait their turn.
+    if (!s.parked.is_empty()) return vat.park(session, index);
+    vat.receive_frame(session, index);
+}
+
+/// Handles the frame in slot `index`, which holds a reference.
+fn receive_frame(vat: *Vat, session: u16, index: u32) void {
+    const slot = &vat.slots[index];
     const frame = framing.parse_frame(slot.bytes, slot.segments, vat.options.reader) catch {
         return vat.abort_session(session, .init(.failed, "malformed message frame"));
     };
@@ -3327,7 +3546,7 @@ fn handle(vat: *Vat, session: u16, index: u32) (Error || Violation)!void {
         .resolve => try vat.handle_resolve(session, try m.get_resolve()),
         .release => try vat.handle_release(session, try m.get_release()),
         .disembargo => try vat.handle_disembargo(session, try m.get_disembargo()),
-        .bootstrap => try vat.handle_bootstrap(session, try m.get_bootstrap()),
+        .bootstrap => try vat.handle_bootstrap(session, index, try m.get_bootstrap()),
         .abort => {
             const f = failure_of(try m.get_abort());
             vat.teardown(session, .init(.disconnected, f.reason()));
@@ -3393,6 +3612,7 @@ fn handle_call(
     {
         return vat.violate("call targets its own answer");
     }
+    if (vat.answers_full(session)) return vat.park(session, index);
     const p = (try vat.answer_start(session, id, elsewhere)) orelse
         return vat.reject_overloaded(session, id);
     const slot = &vat.slots[index];
@@ -3572,7 +3792,13 @@ fn export_unref(vat: *Vat, session: u16, id: u32, count: u32) void {
     vat.client_unref_index(id);
 }
 
-fn handle_bootstrap(vat: *Vat, session: u16, b: wire.Bootstrap.Reader) (Error || Violation)!void {
+fn handle_bootstrap(
+    vat: *Vat,
+    session: u16,
+    frame: u32,
+    b: wire.Bootstrap.Reader,
+) (Error || Violation)!void {
+    if (vat.answers_full(session)) return vat.park(session, frame);
     const id = b.get_question_id();
     const p = (try vat.answer_start(session, id, false)) orelse
         return vat.reject_overloaded(session, id);
@@ -4264,6 +4490,7 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     if (s.state != .open) return;
     s.state = .closed;
     s.outbox.close(vat.io);
+    vat.parked_drop(session);
     for (vat.promises, 0..) |*p, i| {
         if (p.state == .free or p.route != .question) continue;
         const q = p.route.question;

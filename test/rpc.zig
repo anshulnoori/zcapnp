@@ -61,6 +61,16 @@ const Node = struct {
     }
 };
 
+/// Holds back writes on `stream` until uncorked, so they reach the peer
+/// together. Only on Linux.
+fn cork(stream: Io.net.Stream, on: bool) void {
+    if (builtin.os.tag != .linux) return;
+    const value: c_int = @intFromBool(on);
+    const option = std.os.linux.TCP.CORK;
+    const level = std.posix.IPPROTO.TCP;
+    std.posix.setsockopt(stream.socket.handle, level, option, std.mem.asBytes(&value)) catch {};
+}
+
 /// A TCP loopback connection: the listening end and the connecting end.
 fn loopback(io: Io) !struct { Io.net.Stream, Io.net.Stream } {
     var address = try Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -2080,8 +2090,9 @@ const Raw = struct {
     session: u16,
     read_buffer: [4096]u8 = undefined,
     write_buffer: [4096]u8 = undefined,
-    /// Messages sent with `send_message`, for `sync`.
+    /// Messages sent with `send_message`, for `sync`, and their bytes.
     frames_sent: u64 = 0,
+    bytes_sent: u64 = 0,
 
     fn init(raw: *Raw, io: Io, driver: Driver, bootstrap: ?rpc.Server) !void {
         try raw.init_options(io, driver, bootstrap, Pair.options);
@@ -2097,6 +2108,7 @@ const Raw = struct {
         raw.actors = .init;
         raw.connections = .init;
         raw.frames_sent = 0;
+        raw.bytes_sent = 0;
         var o = options;
         o.bootstrap = bootstrap;
         try raw.node.start(io, driver, o, &raw.actors);
@@ -2106,6 +2118,9 @@ const Raw = struct {
     /// Opens a connection to the vat, as the hand-driven peer.
     fn connect(raw: *Raw, io: Io) !void {
         const a, const b = try loopback(io);
+        // Each message goes at once, as from a vat: `Fuzzer.settle` waits for
+        // them without reading, so no reply would carry the ACK Nagle waits for.
+        rpc.no_delay(a);
         raw.stream = a;
         raw.reader = a.reader(io, &raw.read_buffer);
         raw.session = try raw.node.attach(io, &raw.connections, b);
@@ -2132,6 +2147,9 @@ const Raw = struct {
         try capnp.write_message(&w.interface, msg);
         try w.interface.flush();
         raw.frames_sent += 1;
+        const n = msg.segment_count();
+        raw.bytes_sent += std.mem.alignForward(u64, 4 + 4 * @as(u64, n), 8);
+        for (0..n) |i| raw.bytes_sent += msg.segment(i).len;
     }
 
     /// A barrier: the vat has applied every command posted before,
@@ -3324,7 +3342,7 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         // Tight tables, different for each run, so that some messages
         // overflow them. The bootstrap keeps one answer.
         var options = Pair.options;
-        options.calls_max = 2 + random.uintLessThan(u16, 3);
+        options.calls_max = 5 + random.uintLessThan(u16, 3);
         options.caps_max = 1 + random.uintLessThan(u16, 4);
         // Up to 64, so one message can carry many more new imports than
         // the vat's table holds, each of which it releases.
@@ -3366,6 +3384,8 @@ const Fuzzer = struct {
     next_probe: u32 = 10_000,
     /// Steps left without reading the vat's messages.
     deaf: u32 = 0,
+    /// `Raw.bytes_sent` when the vat last handled all this peer sent.
+    settled_bytes: u64 = 0,
     closed: bool = false,
 
     const id_max = 8;
@@ -3433,27 +3453,30 @@ const Fuzzer = struct {
             },
             61 => try f.disembargo(),
             52...55 => {
+                try f.make_room(1);
                 try raw.send_bootstrap(f.io, f.next_question);
                 f.asked.add(f.next_question);
                 f.next_question += 1;
             },
-            56 => {
-                // A flood of bootstraps, which the vat answers or rejects.
-                for (0..random.uintAtMost(u32, 64)) |_| {
-                    try raw.send_bootstrap(f.io, f.next_question);
-                    f.next_question += 1;
-                }
-            },
+            56 => try f.flood(),
             57...59 => f.deaf = 1 + random.uintLessThan(u32, 16),
             62 => if (random.boolean()) try f.answer_random() else try f.call_random(),
             63 => try f.cross(),
             else => unreachable,
         }
-        if (f.deaf > 0) {
+        if (f.deaf > 0 and !f.over_budget()) {
             f.deaf -= 1;
         } else {
+            f.deaf = 0;
             try f.sync();
         }
+    }
+
+    /// Whether this peer sent so much since the vat last handled all it
+    /// sent that a stall could hide its going from `IoDriver`: see
+    /// `IoDriver.read_buffer_bytes`. A sync comes first then.
+    fn over_budget(f: *const Fuzzer) bool {
+        return f.r.raw.bytes_sent - f.settled_bytes > rpc.IoDriver.read_buffer_bytes / 2;
     }
 
     /// The shape behind the pipeline-cycle bugs, with random choices: the
@@ -3461,6 +3484,8 @@ const Fuzzer = struct {
     /// back to this peer, which answers each with a pipeline on one of the
     /// two (crosswise or on itself), may finish one, and calls the other.
     fn cross(f: *Fuzzer) !void {
+        // Its echo and the two calls on it, before its `sync`.
+        try f.make_room(3);
         const random = f.random;
         const raw = &f.r.raw;
         const echo = f.next_question;
@@ -3513,6 +3538,20 @@ const Fuzzer = struct {
         f.asked.add(q);
     }
 
+    /// Finishes questions until `count` new ones leave the vat room, so
+    /// that calls over `calls_max` mostly come from `flood`: with every
+    /// answer waiting on this peer, the vat would hold back all it sends,
+    /// and the run would end there.
+    fn make_room(f: *Fuzzer, count: u32) !void {
+        // The vat holds the first bootstrap's answer, and the probe of the
+        // next `sync` needs one.
+        while (f.asked.len > 0 and f.asked.len + count + 2 > f.options.calls_max) {
+            const q = f.asked.take(f.random).?;
+            f.forget(q);
+            try f.r.raw.send_finish(f.io, q, f.random.boolean());
+        }
+    }
+
     /// Question `q` is finished: nothing names it any more.
     fn forget(f: *Fuzzer, q: u32) void {
         f.echoes.remove(q);
@@ -3532,6 +3571,7 @@ const Fuzzer = struct {
     }
 
     fn call(f: *Fuzzer) !void {
+        try f.make_room(1);
         const random = f.random;
         const methods = [_]u16{
             MoreStuff.Methods.echo.id,
@@ -3664,14 +3704,68 @@ const Fuzzer = struct {
         try f.r.raw.send_message(f.io, &msg);
     }
 
+    /// A peer that sends calls without reading, up to many times
+    /// `calls_max`: bootstraps, finished at once unless the vat has room
+    /// for them, calls whose answers end at their `Return`, and `echo`s
+    /// finished at once, which end when the method returns. The vat holds
+    /// back the calls over the limit until answers end. One flood in eight
+    /// leaves every bootstrap unfinished, and then all the vat holds may
+    /// wait on this peer: only its going ends that.
+    fn flood(f: *Fuzzer) !void {
+        const random = f.random;
+        const raw = &f.r.raw;
+        const stall = random.uintLessThan(u8, 8) == 0;
+        // One burst: the vat starts the calls in a row, before the methods
+        // they start return, so they fill its table.
+        cork(raw.stream, true);
+        defer cork(raw.stream, false);
+        for (0..random.uintAtMost(u32, 16 * @as(u32, f.options.calls_max))) |_| {
+            if (f.over_budget()) break;
+            const q = f.next_question;
+            f.next_question += 1;
+            switch (random.uintLessThan(u2, 3)) {
+                0 => {
+                    try raw.send_bootstrap(f.io, q);
+                    if (stall or f.asked.len + 3 <= f.options.calls_max) {
+                        f.asked.add(q);
+                    } else {
+                        try raw.send_finish(f.io, q, true);
+                    }
+                },
+                1 => try f.r.call(f.io, .{
+                    .question = q,
+                    .target = 0,
+                    .interface_id = t.TestCallOrder.type_id,
+                    .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
+                }),
+                else => {
+                    try f.r.call(f.io, .{
+                        .question = q,
+                        .target = 0,
+                        .interface_id = MoreStuff.type_id,
+                        .method_id = MoreStuff.Methods.echo.id,
+                        .caps = &.{.{ .sender_hosted = random.uintLessThan(u32, id_max) }},
+                    });
+                    try raw.send_finish(f.io, q, random.boolean());
+                },
+            }
+        }
+    }
+
     /// A round trip: reads every message up to the answer to a probe,
     /// noting the questions the vat asked. Sets `closed` once the vat
-    /// aborted or closed the connection.
+    /// aborted or closed the connection, or once it holds back this
+    /// peer's calls and nothing moves: only this peer going ends that.
     fn sync(f: *Fuzzer) !void {
         const raw = &f.r.raw;
         const probe = f.next_probe;
         f.next_probe += 1;
         try raw.send_bootstrap(f.io, probe);
+        // Reading would wait forever on a stalled vat.
+        if (!try f.settle()) {
+            f.closed = true;
+            return;
+        }
         while (true) {
             var m = (try raw.next()) orelse {
                 f.closed = true;
@@ -3704,6 +3798,33 @@ const Fuzzer = struct {
             }
         }
     }
+
+    /// Waits until the vat handled every frame this peer sent, or ended
+    /// the session. Returns false if it holds frames back and nothing
+    /// changes for a while instead. Taking a slow vat for a stalled one
+    /// only ends the run early.
+    fn settle(f: *Fuzzer) !bool {
+        const vat = &f.r.raw.node.vat;
+        var last: rpc.Vat.Usage = .{};
+        var still: u32 = 0;
+        for (0..settle_rounds_max) |_| {
+            const u = try vat.sync(f.io);
+            if (u.sessions == 0) return true;
+            if (u.parked == 0 and u.frames_received == f.r.raw.frames_sent) {
+                f.settled_bytes = f.r.raw.bytes_sent;
+                return true;
+            }
+            still = if (u.parked > 0 and std.meta.eql(u, last)) still + 1 else 0;
+            if (still == stall_rounds) return false;
+            last = u;
+            try settle_pause(f.io);
+        }
+        return error.NotSettled;
+    }
+
+    /// Rounds of `settle` with frames held and nothing moving that count as
+    /// a stall: 20 ms at least.
+    const stall_rounds = 200;
 };
 
 /// P10: two answers the peer returned as pipelines on each other must not
@@ -4215,10 +4336,13 @@ fn test_peer_that_stops_reading_is_aborted(driver: Driver) !void {
     try raw.init(io, driver, null);
     defer raw.deinit(io);
     // Each `Return` is several times the `Bootstrap` it answers, so the
-    // replies fill both socket buffers long before the requests do.
+    // replies fill both socket buffers long before the requests do. Each
+    // question is finished at once, so the peer never has `calls_max` in
+    // flight, which would stop the vat reading instead.
     var sent: u32 = 0;
     while (sent < 200_000) : (sent += 1) {
         raw.send_bootstrap(io, sent) catch break;
+        raw.send_finish(io, sent, false) catch break;
     }
     var returns: u32 = 0;
     while (try raw.next()) |m| {
@@ -4243,6 +4367,152 @@ fn test_peer_that_stops_reading_is_aborted(driver: Driver) !void {
     while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
     const u = try vat.sync(io);
     const freed: rpc.Vat.Usage = .{
+        .frames_sent = u.frames_sent,
+        .frames_received = u.frames_received,
+    };
+    try testing.expectEqual(freed, u);
+}
+
+/// A peer that sends ten times `calls_max` calls at once is held back, not
+/// refused: each call waits until an answer ends, and all are answered in
+/// order. Before read-side backpressure the vat answered the calls over the
+/// limit with `overloaded`. Stream calls run one at a time and end their
+/// answers at `Return`, so nothing waits on the peer.
+fn test_calls_over_the_limit_wait(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(Streaming, &impl));
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const cap = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    const count = 10 * Pair.options.calls_max;
+    for (1..count + 1) |question| {
+        try raw.send_call(io, &minter, .{
+            .question = @intCast(question),
+            .target = cap,
+            .interface_id = Streaming.type_id,
+            .method_id = StreamI.id,
+        });
+    }
+    for (1..count + 1) |question| {
+        try wait_running(io, &raw.node.vat, &impl);
+        impl.fulfill(io);
+        var reply = (try raw.next()) orelse return error.ConnectionClosed;
+        defer reply.deinit();
+        const root = try reply.get_root(rpc.wire.Message);
+        try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+        const ret = try root.get_return();
+        try testing.expectEqual(question, ret.get_answer_id());
+        try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+    }
+}
+
+/// The one shape that stalls a held-back peer, as with C++'s flow limit:
+/// `calls_max` calls whose answers wait on callbacks to the peer, and the
+/// callbacks' `Return`s sent after a call that waits for one of those
+/// answers to end: the vat reads nothing behind that call.
+fn stall_on_callbacks(io: Io, r: *RawMoreStuff) !void {
+    const calls_max = Pair.options.calls_max;
+    try r.raw.send_finish(io, 0, false);
+    for (1..calls_max + 2) |question| {
+        try r.call(io, .{
+            .question = @intCast(question),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.call_foo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+    }
+    var callbacks: [calls_max]u32 = undefined;
+    for (&callbacks) |*q| q.* = try r.raw.next_call();
+    for (callbacks) |q| try r.raw.send_return_caps(io, &r.minter, q, &.{});
+    // The vat never reads the `Return`s, so its answers stay deferred.
+    const vat = &r.raw.node.vat;
+    for (0..100) |_| {
+        try testing.expectEqual(calls_max, (try vat.sync(io)).deferred);
+        try settle_pause(io);
+    }
+}
+
+/// The stall ends when the peer hangs up: the driver watches a held-back
+/// connection for its end, and the vat frees all it held.
+fn test_callback_stall_ends_with_the_peer(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try stall_on_callbacks(io, &r);
+    try expect_freed_on_disconnect(io, &r);
+}
+
+/// Shutting the vat down ends a held-back connection, whose tasks then
+/// finish without being canceled.
+fn test_callback_stall_ends_with_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    try stall_on_callbacks(io, &r);
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&r.raw.node.vat, io),
+        .uring => r.raw.node.stop(io),
+    }
+    try r.raw.actors.await(io);
+    try r.raw.connections.await(io);
+}
+
+/// A violation among the calls held back aborts the session when its turn
+/// comes: the calls behind it are dropped, and the vat frees all it held.
+fn test_violation_among_held_calls_aborts(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(Streaming, &impl));
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const cap = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    // Behind the first call held back, which the vat checked as it came.
+    const violation = Pair.options.calls_max + 2;
+    for (1..violation + 4) |question| {
+        try raw.send_call(io, &minter, .{
+            .question = @intCast(question),
+            .target = cap,
+            .interface_id = Streaming.type_id,
+            .method_id = StreamI.id,
+            // Targets its own answer.
+            .promised = if (question == violation) violation else null,
+        });
+    }
+    // The first answer to end lets the held calls go: the violation
+    // aborts the session then, and the calls behind it never run.
+    try wait_running(io, &raw.node.vat, &impl);
+    impl.fulfill(io);
+    var first = (try raw.next()) orelse return error.ConnectionClosed;
+    defer first.deinit();
+    const ret = try (try first.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(1, ret.get_answer_id());
+    try expect_abort(&raw);
+    const vat = &raw.node.vat;
+    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    // The calls the vat took before the abort still run, canceled, one at
+    // a time behind the stream call running.
+    var ran: u32 = 0;
+    while (impl.running()) : (ran += 1) {
+        impl.fulfill(io);
+        _ = try vat.sync(io);
+    }
+    // Calls 2 to `calls_max`, and the held call let in before the violation.
+    try testing.expectEqual(Pair.options.calls_max, ran);
+    const u = try vat.sync(io);
+    const freed: rpc.Vat.Usage = .{
+        .clients = 1,
         .frames_sent = u.frames_sent,
         .frames_received = u.frames_received,
     };
@@ -5058,6 +5328,22 @@ test "shutdown with a full outbox" {
 
 test "peer that stops reading is aborted" {
     for (drivers) |driver| try test_peer_that_stops_reading_is_aborted(driver);
+}
+
+test "calls over the limit wait" {
+    for (drivers) |driver| try test_calls_over_the_limit_wait(driver);
+}
+
+test "callback stall ends with the peer" {
+    for (drivers) |driver| try test_callback_stall_ends_with_the_peer(driver);
+}
+
+test "callback stall ends with shutdown" {
+    for (drivers) |driver| try test_callback_stall_ends_with_shutdown(driver);
+}
+
+test "violation among held calls aborts" {
+    for (drivers) |driver| try test_violation_among_held_calls_aborts(driver);
 }
 
 test "shutdown ends writers" {
