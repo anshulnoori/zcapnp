@@ -1490,6 +1490,57 @@ fn test_peer_cannot_take_the_node_pool(driver: Driver) !void {
     _ = try b.bootstrap_export(io);
 }
 
+/// Nodes a closed session's messages made, kept alive by local code,
+/// still count against what peers may hold in all: a peer that reconnects
+/// cannot get past its share that way.
+fn test_orphaned_nodes_count_against_peers(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    const share = options.caps_max + 2 * @as(u32, options.calls_max);
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    const vat = &r.raw.node.vat;
+    // The first connection's deferred call holds most of its share.
+    const held_count = 40;
+    var held: [held_count]@typeInfo(@FieldType(CallSpec, "caps")).pointer.child = undefined;
+    @memset(&held, .{ .receiver_answer = 0 });
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.never_return.id,
+        .caps = &held,
+    });
+    _ = try r.raw.sync(io, 1);
+    try testing.expect(r.impl.never != null);
+    r.raw.stream.close(io);
+    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+
+    // The next connection has only what the orphans left.
+    try r.raw.connect(io);
+    r.bootstrap = try r.raw.bootstrap_export(io);
+    for ([_]u32{ share - held_count + 1, share - held_count }, [_]bool{ false, true }, 1..) |n, ok, q| {
+        var caps: [64]@typeInfo(@FieldType(CallSpec, "caps")).pointer.child = undefined;
+        @memset(&caps, .{ .receiver_answer = 0 });
+        try r.call(io, .{
+            .question = @intCast(q),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.hold.id,
+            .caps = caps[0..n],
+        });
+        var reply = try r.raw.next_return(@intCast(q));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(ok, ret.which() == .results);
+        try r.raw.send_finish(io, @intCast(q), false);
+    }
+    r.impl.never.?.fail(io, .init(.failed, "done"));
+    r.impl.never = null;
+}
+
 /// Review blocker 1: a `Resolve` must not resolve a promise to itself, nor
 /// resolve an import that is not a promise (`rpc.c++` aborts on both).
 fn test_resolve_to_itself_or_of_a_non_promise(driver: Driver) !void {
@@ -2794,6 +2845,10 @@ test "release races a revive" {
 
 test "peer cannot take the node pool" {
     for (drivers) |driver| try test_peer_cannot_take_the_node_pool(driver);
+}
+
+test "orphaned nodes count against peers" {
+    for (drivers) |driver| try test_orphaned_nodes_count_against_peers(driver);
 }
 
 test "Finish releases result caps" {

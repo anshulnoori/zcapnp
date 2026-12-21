@@ -67,6 +67,8 @@ const first_segment_words = 1024;
 const word_bytes = 8;
 const none: u32 = std.math.maxInt(u32);
 const no_owner: u16 = std.math.maxInt(u16);
+/// The owner of a node a closed session's messages made.
+const orphan_owner: u16 = no_owner - 1;
 const refs_queued: u32 = 1 << 31;
 const refs_count_mask: u32 = refs_queued - 1;
 const refs_free: u32 = std.math.maxInt(u32);
@@ -365,7 +367,7 @@ const ClientEntry = struct {
     refs: std.atomic.Value(u32) = .init(refs_free),
     kind: Kind = .free,
     /// The session whose message made it, which it counts against: see
-    /// `nodes_per_session`.
+    /// `nodes_per_session`. `orphan_owner` once that session closed.
     owner: u16 = no_owner,
     /// Whether a call went out through this client while it was a promise,
     /// which makes its resolution wait for an embargo.
@@ -596,6 +598,10 @@ frames_sent: u64 = 0,
 frames_received: u64 = 0,
 /// Deferred calls not finished yet: see `Usage.deferred`.
 deferred: u32 = 0,
+/// Nodes peers' messages made, in open sessions or orphaned by closed
+/// ones: at most `sessions_max` shares, so orphans kept alive by local
+/// code never take the local share.
+peer_nodes: u32 = 0,
 /// Why the peer being handled broke the protocol.
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
@@ -656,7 +662,7 @@ const header_room = std.mem.alignForward(u32, 4 + 4 * segments_per_frame_max, 8)
 pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
     assert(options.message_bytes_max >= 2 * first_segment_words * word_bytes);
     assert(options.message_bytes_max % word_bytes == 0);
-    assert(options.sessions_max > 0);
+    assert(options.sessions_max > 0 and options.sessions_max < orphan_owner);
     assert(options.calls_max > 0 and options.caps_max > 0);
     vat.* = .{
         .allocator = gpa,
@@ -1274,10 +1280,13 @@ fn client_new(vat: *Vat, kind: ClientEntry.Kind) ?u32 {
 /// not used its share. Actor only.
 fn client_new_for(vat: *Vat, session: u16, kind: ClientEntry.Kind) ?u32 {
     const s = &vat.sessions[session];
-    if (s.nodes == nodes_per_session(vat.options)) return null;
+    const share = nodes_per_session(vat.options);
+    if (s.nodes == share) return null;
+    if (vat.peer_nodes == @as(u32, vat.options.sessions_max) * share) return null;
     const index = vat.client_new(kind) orelse return null;
     vat.clients[index].owner = session;
     s.nodes += 1;
+    vat.peer_nodes += 1;
     return index;
 }
 
@@ -1345,7 +1354,8 @@ fn client_unref_zero(vat: *Vat, index: u32) void {
     assert(e.embargo == null);
     // Every export holds a reference.
     for (0..vat.sessions.len) |s| assert(vat.export_refs(@intCast(s), index) == 0);
-    if (e.owner != no_owner) vat.sessions[e.owner].nodes -= 1;
+    if (e.owner != no_owner) vat.peer_nodes -= 1;
+    if (e.owner < orphan_owner) vat.sessions[e.owner].nodes -= 1;
     switch (e.kind) {
         .free => unreachable,
         .broken => {},
@@ -2744,7 +2754,12 @@ fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
         s.exports.putAssumeCapacityNoClobber(index, .{ .promise = promise });
         break :blk s.exports.getPtr(index).?;
     };
-    x.refs += 1;
+    // Only a peer that never releases what it is sent gets here, after
+    // billions of messages: end its session rather than wrap the count.
+    x.refs = std.math.add(u32, x.refs, 1) catch {
+        vat.abort_later(session, .init(.failed, "export reference count overflow"));
+        return error.Overloaded;
+    };
     return index;
 }
 
@@ -3034,11 +3049,11 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     while (imports.next()) |c| vat.clients[c.*].kind = .{ .broken = failure };
     s.imports.clearRetainingCapacity();
     // Lifting an embargo or dropping an export can free other nodes, but
-    // never adds one to this session. Nodes its messages made outlive it,
-    // charged to nobody.
+    // never adds one to this session. Nodes its messages made may outlive
+    // it, still charged to peers as a whole.
     for (vat.clients, 0..) |*e, i| {
         if (e.embargo) |emb| if (emb.session == session) vat.lift_embargo(@intCast(i));
-        if (e.owner == session) e.owner = no_owner;
+        if (e.owner == session) e.owner = orphan_owner;
     }
     s.nodes = 0;
     // A node freed here must find no export of it.
