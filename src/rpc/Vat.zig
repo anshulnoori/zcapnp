@@ -4209,6 +4209,9 @@ fn descriptor(vat: *Vat, session: u16, c: Client) Error!Descriptor {
     if (c.is_null()) return .none;
     const at = vat.walk(c.index);
     const e = &vat.clients[at];
+    // As `rpc.c++`'s `writeDescriptor` marks a promise: calls the receiver
+    // makes on it must not be overtaken once it resolves.
+    e.received_call = true;
     if (e.embargo != null) return vat.export_descriptor(session, at, true);
     switch (e.kind) {
         .import => |imp| {
