@@ -664,6 +664,25 @@ test "limits: text in a struct at the nesting limit reads, as in C++" {
     try testing.expectEqualStrings("deep", try inner.get_label());
 }
 
+test "limits: a struct in a list takes a nesting level, as in C++" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const list = try (try mb.init_root(all.AllTypes)).init_struct_list(1);
+    try list.get(0).set_label("element");
+    const bytes = try frame(&mb);
+    defer gpa.free(bytes);
+    // The root, the list, and its element each take a level.
+    var r: std.Io.Reader = .fixed(bytes);
+    var m = try capnp.read_message(gpa, &r, .{ .nesting_limit = 2 });
+    defer m.deinit();
+    try testing.expectError(error.NestingLimitExceeded, (try m.get_root(all.AllTypes)).get_struct_list());
+    r = .fixed(bytes);
+    var m3 = try capnp.read_message(gpa, &r, .{ .nesting_limit = 3 });
+    defer m3.deinit();
+    const elements = try (try m3.get_root(all.AllTypes)).get_struct_list();
+    try testing.expectEqualStrings("element", try elements.get(0).get_label());
+}
+
 /// A frame of `count` segments of one zero word each.
 fn frame_of_segments(count: u32) ![]u8 {
     const table = std.mem.alignForward(usize, 4 + 4 * @as(usize, count), 8);

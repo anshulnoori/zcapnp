@@ -418,6 +418,9 @@ pub const PointerReader = struct {
         if (p.nesting == 0) return error.NestingLimitExceeded;
         if (kind_of(t.tag) != .list) return error.UnexpectedPointerType;
         const lp: ListPointer = @bitCast(t.tag);
+        // As in C++, a struct element takes a level below its list.
+        const structs = lp.element_size == .inline_composite or expected == .inline_composite;
+        if (structs and p.nesting < 2) return error.NestingLimitExceeded;
         var start_words = t.start_words;
         var shape: ListShape = undefined;
         if (lp.element_size == .inline_composite) {
@@ -636,7 +639,7 @@ pub const ListReader = struct {
             .data = self.seg[@intCast(byte)..][0..data_bytes],
             .ptr_word = @intCast((byte + data_bytes) / word_bytes),
             .ptr_count = self.ptr_count,
-            .nesting = self.nesting,
+            .nesting = self.nesting -| 1,
         };
     }
 
