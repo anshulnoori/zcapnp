@@ -7365,3 +7365,59 @@ fn test_teardown_answers_swap_remove(driver: Driver) !void {
 test "a teardown releases each answer once" {
     for (drivers) |driver| try test_teardown_answers_swap_remove(driver);
 }
+
+// a Return with takeFromOtherQuestion marks the named answer
+// taken, then settles its own question, which sends the calls waiting for
+// one. When the named answer is such a call and fails to go out, it ends
+// and is freed there, and the Return then links its question to the freed
+// promise.
+fn test_take_from_a_freed_answer(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 3;
+    options.caps_max = 1;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    r.impl.echo_mode = .tail;
+    const p = &r.raw;
+    // Echo 1 tail-calls this peer as R1, which it answers resultsSentElsewhere.
+    try r.call(io, .{ .question = 1, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.echo.id, .caps = &.{.{ .sender_hosted = 5 }} });
+    const r1 = try p.next_call();
+    try send_results_sent_elsewhere(p, io, r1);
+    // callFoo makes the vat call this peer's capability: question F.
+    try r.call(io, .{ .question = 2, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.call_foo.id, .caps = &.{.{ .sender_hosted = 5 }} });
+    _ = try p.next_call();
+    // Echo 3 tail-calls this peer as R2: the vat's last question.
+    try r.call(io, .{ .question = 3, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.echo.id, .caps = &.{.{ .sender_hosted = 5 }} });
+    const r2 = try p.next_call();
+    // O, results to `yourself`, pipelined on echo 1 so it goes to this
+    // peer, waits for a question. It carries a pipeline on callFoo, which
+    // needs an export this peer's full table cannot take.
+    try r.call(io, .{ .question = 4, .target = 0, .promised = 1, .yourself = true, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.echo.id, .caps = &.{.{ .receiver_answer = 2 }} });
+    try p.send_finish(io, 4, false);
+    // R2 takes O's results, and needs no Finish.
+    {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(r2);
+        ret.set_no_finish_needed(true);
+        ret.set_take_from_other_question(4);
+        try p.send_message(io, &msg);
+    }
+    _ = try p.sync(io, 1);
+    p.stream.shutdown(io, .both) catch {};
+    const vat = &p.node.vat;
+    for (0..3000) |_| {
+        if ((try vat.sync(io)).sessions == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else {
+        return error.SessionStays;
+    }
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "takeFromOtherQuestion of an answer freed meanwhile fails" {
+    for (drivers) |driver| try test_take_from_a_freed_answer(driver);
+}
