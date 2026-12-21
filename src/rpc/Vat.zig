@@ -1795,7 +1795,7 @@ fn check_client(vat: *Vat, c: Client) void {
 pub fn client_dup(vat: *Vat, c: Client) void {
     vat.check_client(c);
     const before = vat.clients[c.index].refs.fetchAdd(1, .monotonic);
-    assert(before & refs_count_mask > 0);
+    assert(before & refs_count_mask > 0 and before != refs_free);
 }
 
 /// Drops a reference. Any task, the actor included.
@@ -1809,7 +1809,7 @@ pub fn client_release(vat: *Vat, io: Io, c: Client) void {
 pub fn client_release_ref(vat: *Vat, c: Client) bool {
     vat.check_client(c);
     const before = vat.clients[c.index].refs.fetchSub(1, .acq_rel);
-    assert(before & refs_count_mask > 0);
+    assert(before & refs_count_mask > 0 and before != refs_free);
     return before == 1;
 }
 
@@ -1851,7 +1851,7 @@ fn client_unref(vat: *Vat, c: Client) void {
 
 fn client_unref_index(vat: *Vat, index: u32) void {
     const before = vat.clients[index].refs.fetchSub(1, .acq_rel);
-    assert(before & refs_count_mask > 0);
+    assert(before & refs_count_mask > 0 and before != refs_free);
     if (before == 1) vat.client_maybe_free(index);
 }
 
@@ -1878,7 +1878,7 @@ fn client_maybe_free(vat: *Vat, index: u32) void {
         if (e.refs.cmpxchgStrong(0, refs_free, .acq_rel, .monotonic) != null) return;
         const next = vat.client_unref_zero(at) orelse return;
         const before = vat.clients[next].refs.fetchSub(1, .acq_rel);
-        assert(before & refs_count_mask > 0);
+        assert(before & refs_count_mask > 0 and before != refs_free);
         if (before != 1) return;
         at = next;
     }
