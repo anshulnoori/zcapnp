@@ -4843,14 +4843,16 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
             .record => {},
         }
     }
-    for (s.answers.values()) |index| {
+    // Each answer leaves the map before it is released: releasing one can
+    // end another of this session's answers, which `answer_end` removes.
+    while (s.answers.count() > 0) {
+        if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
+        const index = s.answers.pop().?.value;
         const p = &vat.promises[index];
         p.answer = null;
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
         vat.promise_unref(index);
     }
-    vat.answers_shared -= vat.answers_beyond_own(s);
-    s.answers.clearRetainingCapacity();
     s.answers_pending = 0;
     vat.teardown_tables(session, failure);
 }

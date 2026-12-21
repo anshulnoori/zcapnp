@@ -7270,3 +7270,98 @@ fn test_waiting_call_frees_a_question(driver: Driver) !void {
 test "a waiting call that frees a question goes first" {
     for (drivers) |driver| try test_waiting_call_frees_a_question(driver);
 }
+
+// tearing down a session iterates its answers map while
+// releasing each answer. Releasing one can settle a question on another
+// session, which sends a call that waited there; that call fails, and it
+// is a finished answer of the same session, so `answer_end` swap-removes
+// it from the map being iterated: the map's last answer is released twice.
+fn send_return_exception(raw: *Raw, io: Io, question: u32) !void {
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    try (try ret.init_exception()).set_reason("no");
+    try raw.send_message(io, &msg);
+}
+
+fn return_export(raw: *Raw, question: u32) !u32 {
+    var reply = try raw.next_return(question);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    const caps = try (try ret.get_results()).get_cap_table();
+    try testing.expectEqual(1, caps.len());
+    return caps.get(0).get_sender_hosted();
+}
+
+fn test_teardown_answers_swap_remove(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 2;
+    options.caps_max = 2;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    const a = &r.raw;
+    const b = try r.second(io);
+    defer r.second_end(io, b);
+    const boot_b = try b.bootstrap_export(io);
+    // B: the vat holds B's capability 7, and B's exports fill with a handle.
+    try b.send_call(io, &r.minter, .{ .question = 1, .target = boot_b, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.hold.id, .caps = &.{.{ .sender_hosted = 7 }} });
+    var m = try b.next_return(1);
+    m.deinit();
+    try b.send_finish(io, 1, false);
+    try b.send_call(io, &r.minter, .{ .question = 2, .target = boot_b, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.get_handle.id });
+    m = try b.next_return(2);
+    m.deinit();
+    try b.send_finish(io, 2, false);
+    // A gets B's capability 7 as export `held`.
+    try r.call(io, .{ .question = 1, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.get_held.id });
+    const held = try return_export(a, 1);
+    try a.send_finish(io, 1, false);
+    // A1 goes to B as question QB1, which B returns; A keeps the answer.
+    try a.send_call(io, &r.minter, .{ .question = 10, .target = held, .interface_id = TestInterface.type_id, .method_id = TestInterface.Methods.foo.id });
+    const qb1 = try b.next_call();
+    try send_return_exception(b, io, qb1);
+    m = try a.next_return(10);
+    m.deinit();
+    // B's own `call_held` makes the vat call B's capability 7: the second
+    // and last question on B, which B leaves open.
+    try b.send_call(io, &r.minter, .{ .question = 3, .target = boot_b, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.call_held.id });
+    _ = try b.next_call();
+    // W waits for a question on B, carrying a capability B's full exports
+    // cannot take; A finishes it.
+    try a.send_call(io, &r.minter, .{ .question = 12, .target = held, .interface_id = TestInterface.type_id, .method_id = TestInterface.Methods.foo.id, .caps = &.{.{ .sender_hosted = 9 }} });
+    try a.send_finish(io, 12, false);
+    // L: the last answer in A's map.
+    try a.send_bootstrap(io, 13);
+    m = try a.next_return(13);
+    m.deinit();
+    _ = try settle_raw(io, &r.raw.node.vat, a.frames_sent + b.frames_sent, 1);
+    // A goes away.
+    a.stream.shutdown(io, .both) catch {};
+    const vat = &r.raw.node.vat;
+    for (0..5000) |_| {
+        const u = try vat.sync(io);
+        if (u.sessions == 1) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.SessionStays;
+    // B goes too; the server's task fails its call to B.
+    b.stream.shutdown(io, .both) catch {};
+    for (0..5000) |_| {
+        const u = try vat.sync(io);
+        if (u.sessions == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.SessionStays;
+    try r.impl.tasks.await(io);
+    r.impl.held.release(io);
+    r.impl.held = .{};
+    const u = try vat.sync(io);
+    try testing.expectEqual(1, u.clients);
+    try testing.expectEqual(0, u.promises);
+    try testing.expectEqual(0, u.slots);
+}
+
+test "a teardown releases each answer once" {
+    for (drivers) |driver| try test_teardown_answers_swap_remove(driver);
+}
