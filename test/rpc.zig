@@ -7145,3 +7145,28 @@ test "a session's teardown fails no call another task is starting" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     for (drivers) |driver| try test_teardown_races_new_requests(driver);
 }
+
+/// Asks whether a local client's server is local after its vat shut down:
+/// nothing would answer the probe.
+fn test_local_server_after_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var pair: Pair = undefined;
+    try pair.init(io, driver, null);
+    defer pair.deinit(io);
+    const local = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    defer local.release(io);
+    pair.client.stop(io);
+    if (driver == .io) rpc.IoDriver.shutdown(&pair.client.vat, io);
+    // Until the actor applied it.
+    while (true) {
+        _ = pair.client.vat.sync(io) catch break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectError(error.Closed, pair.client.vat.local_server(io, local));
+}
+
+test "local_server after shutdown fails" {
+    for (drivers) |driver| try test_local_server_after_shutdown(driver);
+}

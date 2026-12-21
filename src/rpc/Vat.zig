@@ -2066,8 +2066,10 @@ pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
     probe.target = c.dup();
     probe.then = .{ .wake = &waiter };
     // The probe points at `waiter` until the actor finishes it, so a
-    // canceled wait asks the actor to and waits for that.
-    vat.post_uncancelable(io, .{ .probe = index });
+    // canceled wait asks the actor to and waits for that. After
+    // `shutdown`, nothing would finish it: it goes with the vat.
+    vat.inbox.putOneUncancelable(io, .{ .probe = index }) catch return error.Closed;
+    if (vat.wake) |w| w.function(w.ctx);
     waiter.event.wait(io) catch |err| switch (err) {
         error.Canceled => {
             vat.post_uncancelable(io, .{ .probe_cancel = probe_handle });
