@@ -676,16 +676,16 @@ const Session = struct {
     /// The peer's questions this vat answers, by id, until their `Finish`:
     /// `calls_max` of its own, and more from the vat's shared ones: see
     /// `answers_shared_max`.
-    answers: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    answers: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty,
     /// Answers not returned yet: at most `calls_max`, as `rpc.c++` counts
     /// a call against its flow limit until it returns.
     answers_pending: u32 = 0,
     /// The node of each capability the peer exported to this vat, by the
     /// peer's export id.
-    imports: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    imports: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty,
     /// What the peer holds of each node exported to it, by node index,
     /// which is the export id.
-    exports: std.AutoHashMapUnmanaged(u32, Export) = .empty,
+    exports: std.AutoArrayHashMapUnmanaged(u32, Export) = .empty,
     /// Nodes waiting for an embargo on the peer.
     embargoes: u16 = 0,
     /// Of those, the ones on answers another peer had this vat forward:
@@ -3424,7 +3424,7 @@ fn answer_end(vat: *Vat, index: u32) void {
     assert(p.state == .done);
     const s = &vat.sessions[a.session];
     if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
-    const removed = s.answers.remove(a.id);
+    const removed = s.answers.swapRemove(a.id);
     assert(removed);
     p.answer = null;
     vat.promise_unref(index);
@@ -3714,7 +3714,7 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
 
 /// Answers `s` keeps from the shared pool.
 fn answers_beyond_own(vat: *const Vat, s: *const Session) u32 {
-    return s.answers.count() -| vat.options.calls_max;
+    return @intCast(s.answers.count() -| vat.options.calls_max);
 }
 
 fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
@@ -3929,7 +3929,7 @@ fn export_unref(vat: *Vat, session: u16, id: u32, count: u32) void {
     assert(x.refs >= count);
     x.refs -= count;
     if (x.refs > 0) return;
-    const removed = exports.remove(id);
+    const removed = exports.swapRemove(id);
     assert(removed);
     vat.client_unref_index(id);
 }
@@ -4137,7 +4137,7 @@ fn import_drop(vat: *Vat, imp: Import) void {
     // A teardown drops answers before it breaks imports, which can free an
     // import's node: `queue_record` sends nothing on the closed session.
     vat.queue_record(imp.session, .{ .release = .{ .id = imp.id, .count = imp.remote_refs } });
-    const removed = vat.sessions[imp.session].imports.remove(imp.id);
+    const removed = vat.sessions[imp.session].imports.swapRemove(imp.id);
     assert(removed);
 }
 
@@ -4710,12 +4710,11 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
             .record => {},
         }
     }
-    var answers = s.answers.iterator();
-    while (answers.next()) |kv| {
-        const p = &vat.promises[kv.value_ptr.*];
+    for (s.answers.values()) |index| {
+        const p = &vat.promises[index];
         p.answer = null;
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
-        vat.promise_unref(kv.value_ptr.*);
+        vat.promise_unref(index);
     }
     vat.answers_shared -= vat.answers_beyond_own(s);
     s.answers.clearRetainingCapacity();
@@ -4731,16 +4730,14 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
         else => {},
     };
     assert(s.reflections == 0);
-    var imports = s.imports.valueIterator();
-    while (imports.next()) |c| vat.clients[c.*].kind = .{ .broken = failure };
+    for (s.imports.values()) |c| vat.clients[c].kind = .{ .broken = failure };
     // Probes waiting for a promise now see it broken, and peers it was
     // passed on to hear so, as `rpc.c++` rejects each import's promise.
     // Each import is broken first, so a node freed here never removes one
     // from the map.
-    imports = s.imports.valueIterator();
-    while (imports.next()) |c| {
-        vat.redeliver(&vat.clients[c.*].queued);
-        vat.export_resolved(c.*);
+    for (s.imports.values()) |c| {
+        vat.redeliver(&vat.clients[c].queued);
+        vat.export_resolved(c);
     }
     s.imports.clearRetainingCapacity();
     // Lifting an embargo or dropping an export can free other nodes, but
@@ -4752,10 +4749,8 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     }
     s.nodes = 0;
     // A node freed here must find no export of it.
-    var exports = s.exports.iterator();
-    while (exports.next()) |kv| kv.value_ptr.refs = 0;
-    exports = s.exports.iterator();
-    while (exports.next()) |kv| vat.client_unref_index(kv.key_ptr.*);
+    for (s.exports.values()) |*x| x.refs = 0;
+    for (s.exports.keys()) |index| vat.client_unref_index(index);
     s.exports.clearRetainingCapacity();
     assert(s.embargoes == 0);
 }
