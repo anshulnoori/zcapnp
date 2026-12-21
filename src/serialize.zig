@@ -166,7 +166,8 @@ fn split_segments(header: []const u8, body: []const u8, segments: [][]const u8) 
 
 /// Reads a framed message in `bytes` in place, without copying segments.
 /// Fills `segments`, which must have room for every segment (at most
-/// `max_segments`), and returns the reader and the frame's length.
+/// `max_segments`), and returns the reader and the frame's length. Readers
+/// from the reader point at it: keep it in place while they are in use.
 pub fn parse_frame(
     bytes: []const u8,
     segments: [][]const u8,

@@ -537,8 +537,8 @@ fn test_pipelining(driver: Driver) !void {
     try testing.expectEqual(1, chained.load(.monotonic));
 }
 
-/// Messages several times the first segment's 8 KiB, in both directions:
-/// frames of many segments, and reads that end inside a frame.
+/// Messages of 40 KiB in both directions: frames that take several reads,
+/// and reads that end inside a frame.
 const LargeImpl = struct {
     pub const partial = true;
 

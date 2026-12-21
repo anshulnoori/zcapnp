@@ -30,9 +30,9 @@ const Vat = @This();
 pub const Options = struct {
     /// Limits for reading every message a peer sends.
     reader: layout.ReaderOptions = .{},
-    /// The largest message, framing included, sent or received. A peer that
-    /// sends a larger one is aborted; a larger outgoing message fails with
-    /// `error.MessageTooLarge`.
+    /// The largest message, framing included, sent or received: at least
+    /// 16 KiB, a multiple of 8. A peer that sends a larger one is aborted;
+    /// a larger outgoing message fails with `error.MessageTooLarge`.
     message_bytes_max: u32 = 256 * 1024,
     /// Connections open at once.
     sessions_max: u16 = 4,
@@ -965,7 +965,8 @@ aborts_pending: bool = false,
 /// through their slots, so a chain of tail calls to local servers runs
 /// one at a time instead of each inside the last: see `tail_start`.
 tails: List = .{},
-/// Calls to deliver once the redeliveries running return: see `redeliver`.
+/// Calls to deliver once the redeliveries running return: see
+/// `redeliver_list`.
 ready: List = .{},
 /// Redeliveries running, one inside another.
 redelivering: u32 = 0,

@@ -780,8 +780,8 @@ pub const MessageBuilder = struct {
         const at = s.used_words;
         s.used_words += size_words;
         // Zeroes only what is handed out, as the C++ builder does with a
-        // segment it allocates: a message slot's 8 KiB first segment would
-        // otherwise be zeroed whole for every small message.
+        // segment it allocates: a message slot's segment, the whole slot,
+        // would otherwise be zeroed whole for every small message.
         @memset(word_slice(@as([]u8, s.bytes), at, size_words), 0);
         return .{ .seg = seg, .word = at };
     }
