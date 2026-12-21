@@ -1911,10 +1911,10 @@ fn dispatch(vat: *Vat, server: Server, index: u32) void {
     }).get_call() catch |err| return vat.fail_call(index, .from_error(err));
     ctx.interface_id = call.get_interface_id();
     ctx.method_id = call.get_method_id();
-    vat.client_unref(slot.target);
-    slot.target = .{};
     p.route = .local;
-    // The call's slot reference becomes the params reference.
+    // The call's slot reference becomes the params reference. It keeps the
+    // target too, so the server lives until the call returns, even once
+    // the caller dropped the capability, as in C++.
     p.params = index;
     server.vtable.dispatch(server.ptr, &ctx) catch |err| {
         if (ctx.deferred) {

@@ -992,6 +992,79 @@ fn test_embargo_null(driver: Driver) !void {
     _ = try sequence_of(io, &sequence);
 }
 
+/// A `TestInterface` that counts its live instances, and whose `foo`
+/// waits until the test finishes it.
+const HeldFoo = struct {
+    live: *Counter,
+    pending: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *HeldFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        assert(self.pending == null);
+        self.pending = call.defer_return();
+    }
+
+    pub fn release(self: *HeldFoo) void {
+        _ = self.live.fetchSub(1, .monotonic);
+    }
+};
+
+/// A bootstrap whose `getHeld` makes a new `HeldFoo` each time.
+const HeldFooMaker = struct {
+    vat: *rpc.Vat,
+    io: Io,
+    live: Counter = .init(0),
+    held: HeldFoo = undefined,
+
+    pub const partial = true;
+
+    pub fn get_held(self: *HeldFooMaker, call: rpc.Call(t.TestMoreStuff.Methods.get_held)) rpc.Error!void {
+        self.held = .{ .live = &self.live };
+        _ = self.live.fetchAdd(1, .monotonic);
+        const client = try self.vat.local_client(self.io, rpc.Server.of(TestInterface, &self.held));
+        defer client.release(self.io);
+        try (try call.results()).set_cap(.{ .raw = client });
+    }
+};
+
+/// "Dropping capability during call doesn't destroy server": a call holds
+/// its target until it returns, even once the caller dropped both.
+fn test_dropping_capability_during_call(driver: Driver) !void {
+    const io = testing.io;
+    var maker: HeldFooMaker = .{ .vat = undefined, .io = io };
+    var pair: Pair = undefined;
+    maker.vat = &pair.server.vat;
+    try pair.init(io, driver, rpc.Server.of(t.TestMoreStuff, &maker));
+    defer pair.deinit(io);
+    const client = try pair.bootstrap(io, t.TestMoreStuff);
+    defer client.raw.release(io);
+
+    var held = try (try client.get_held(io)).send(io);
+    const cap = try held.pipeline().get_cap(io);
+    held.deinit(io);
+    var request = try cap.foo(io);
+    (try request.params()).set_i(123);
+    var promise = try request.send(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, maker.live.load(.monotonic));
+    try testing.expect(maker.held.pending != null);
+
+    cap.raw.release(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, maker.live.load(.monotonic));
+    // The method does not check for cancelation, so it keeps running.
+    promise.deinit(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, maker.live.load(.monotonic));
+
+    var pending = maker.held.pending.?;
+    maker.held.pending = null;
+    pending.finish(io);
+    try settle(io, &pair, 0);
+    try testing.expectEqual(0, maker.live.load(.monotonic));
+}
+
 fn test_cancel(driver: Driver) !void {
     const io = testing.io;
     var count: Counter = .init(0);
@@ -3007,6 +3080,10 @@ test "EmbargoError" {
 
 test "EmbargoNull" {
     for (drivers) |driver| try test_embargo_null(driver);
+}
+
+test "Dropping capability during call doesn't destroy server" {
+    for (drivers) |driver| try test_dropping_capability_during_call(driver);
 }
 
 test "Cancel" {
