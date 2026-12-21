@@ -4471,8 +4471,9 @@ fn test_calls_returning_caps_past_the_limit(driver: Driver) !void {
     try expect_freed_on_disconnect(io, &r);
 }
 
-/// The vat keeps `calls_max` returned answers for their `Finish` beyond the
-/// calls in flight. A call past them gets `overloaded`, and the connection
+/// The vat keeps `answers_max` answers, in flight or returned and waiting
+/// for their `Finish`, over all its connections, and one connection may
+/// take them all. A call past them gets `overloaded`, and the connection
 /// stays up: holding the call back would wait for those `Finish`es, which
 /// come after it.
 fn test_answers_past_the_table_are_overloaded(driver: Driver) !void {
@@ -4515,6 +4516,37 @@ fn test_answers_past_the_table_are_overloaded(driver: Driver) !void {
     var again = try r.raw.next_return(kept + 1);
     defer again.deinit();
     const ret = try (try again.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+    try expect_freed_on_disconnect(io, &r);
+}
+
+/// Review K2: a client that starts 40 calls returning capabilities, holds
+/// every response, and then calls again gets an answer with the default
+/// options, as from C++, which never refuses it. The vat kept only
+/// `2 * calls_max` answers per connection, so the call was `overloaded`.
+fn test_fan_out_holding_responses(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, .{});
+    defer r.deinit(io);
+    const held = 40;
+    for (1..held + 2) |question| {
+        try r.call(io, .{
+            .question = @intCast(question),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        var reply = try r.raw.next_return(@intCast(question));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+    }
+    try r.raw.send_bootstrap(io, 100);
+    var probe = try r.raw.next_return(100);
+    defer probe.deinit();
+    const ret = try (try probe.get_root(rpc.wire.Message)).get_return();
     try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
     try expect_freed_on_disconnect(io, &r);
 }
@@ -5446,6 +5478,10 @@ test "calls over the limit wait" {
 
 test "calls returning caps past the limit" {
     for (drivers) |driver| try test_calls_returning_caps_past_the_limit(driver);
+}
+
+test "fan-out holding responses" {
+    for (drivers) |driver| try test_fan_out_holding_responses(driver);
 }
 
 test "answers past the table are overloaded" {

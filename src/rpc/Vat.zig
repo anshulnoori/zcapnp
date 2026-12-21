@@ -44,10 +44,11 @@ pub const Options = struct {
     /// stall when every call in flight waits on it, on callbacks whose
     /// `Return`s it sent after the held call. The peer going ends a stall
     /// (on `IoDriver`, see `read_buffer_bytes`), and so does `shutdown`; a
-    /// larger limit makes one unlikely. The vat also keeps up to
-    /// `calls_max` returned answers until their `Finish`; a call past
-    /// those is answered `overloaded`. Also the promise resolutions
-    /// waiting for a loopback.
+    /// larger limit makes one unlikely. Returned answers stay until their
+    /// `Finish`, from a budget all connections share: `2 * sessions_max *
+    /// calls_max` answers, in flight or returned. A call past it is
+    /// answered `overloaded`. Also the promise resolutions waiting for a
+    /// loopback.
     calls_max: u16 = 16,
     /// Capabilities on one connection, in each direction: given by the
     /// peer, and given to it.
@@ -695,7 +696,7 @@ const Session = struct {
     /// that must not overtake them.
     waiting: Ring,
     /// The peer's questions this vat answers, by id, until their `Finish`:
-    /// at most `answers_max`.
+    /// with every other session's, at most `answers_max`.
     answers: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Answers not returned yet: at most `calls_max`, as `rpc.c++` counts
     /// a call against its flow limit until it returns.
@@ -937,6 +938,8 @@ frames_sent: u64 = 0,
 frames_received: u64 = 0,
 /// Deferred calls not finished yet: see `Usage.deferred`.
 deferred: u32 = 0,
+/// Answers of every session: see `answers_max`.
+answers_count: u32 = 0,
 /// An answer ended on a session with parked frames: see `unpark`.
 unparks_pending: bool = false,
 /// The vat got `shutdown`: parking no longer stops a reader.
@@ -950,11 +953,12 @@ violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
 
 /// Slots for whole messages: for each session, two per call out (the call,
-/// and the results), three per answer in flight (the params, a pipeline the
-/// server sets, and the results) and one per returned answer kept for its
-/// `Finish` (the results): 4C for the answers of `answers_max`. Then the
-/// frames a parked session holds (see `read_ahead_max`), and two spares,
-/// plus one per call for local calls.
+/// and the results), the frames a parked session holds (see
+/// `read_ahead_max`), and two spares; for the answers of the whole vat,
+/// three per answer in flight (the params, a pipeline the server sets, and
+/// the results) and one per returned answer kept for its `Finish` (the
+/// results), which `answers_max` bounds to 4C per session; and one per
+/// call for local calls.
 pub fn slots_count(o: Options) u32 {
     const n: u64 = o.sessions_max;
     return index_count(n * (6 * @as(u64, o.calls_max) + read_ahead_max(o) + 2) + o.calls_max);
@@ -965,12 +969,13 @@ pub fn read_ahead_max(o: Options) u32 {
     return o.calls_max;
 }
 
-/// Answers a session keeps: `calls_max` in flight, and as many returned
-/// ones whose `Finish` has not come. A call past them is answered
-/// `overloaded`: holding it back would wait for those `Finish`es, which
-/// come after it.
+/// Answers the vat keeps over all sessions: those in flight, at most
+/// `calls_max` per session, and returned ones whose `Finish` has not come,
+/// which any session may take, as a client that holds many responses at
+/// once does. A call past them is answered `overloaded`: holding it back
+/// would wait for `Finish`es that come after it.
 pub fn answers_max(o: Options) u32 {
-    return 2 * @as(u32, o.calls_max);
+    return index_count(2 * @as(u64, o.sessions_max) * o.calls_max);
 }
 
 /// Nodes a session's messages may make: imports, and pipelines and broken
@@ -985,11 +990,11 @@ fn clients_count(o: Options) u32 {
     return index_count((@as(u64, o.sessions_max) + 1) * nodes_per_session(o));
 }
 
-/// Promises of the whole vat: on each session one per question and one per
-/// answer it keeps, and two per call for local calls.
+/// Promises of the whole vat: one per question on each session, one per
+/// answer of `answers_max`, and two per call for local calls.
 fn promises_count(o: Options) u32 {
     const c: u64 = o.calls_max;
-    return index_count(@as(u64, o.sessions_max) * (c + answers_max(o)) + 2 * c);
+    return index_count(@as(u64, o.sessions_max) * c + answers_max(o) + 2 * c);
 }
 
 /// Probes `local_server` may hold at once. More are overloaded.
@@ -1010,14 +1015,14 @@ fn index_count(count: u64) u32 {
 }
 
 /// Records a session may have unwritten, beyond its slots, from a peer
-/// that reads: a return per answer it keeps (`answers_max`), a finish per
-/// call out, a release per import and a resolve per export, a disembargo
-/// per embargo of either share, a reflection of each disembargo of a peer
-/// with as many embargoes as this vat, and a few more: 7C + 2K + 4.
+/// that reads: a return per answer (`answers_max`), a finish per call out,
+/// a release per import and a resolve per export, a disembargo per embargo
+/// of either share, a reflection of each disembargo of a peer with as many
+/// embargoes as this vat, and a few more: 5C + 2K + 4 + `answers_max`.
 /// Records past these come from a peer that sends faster than it reads,
 /// which aborts.
 fn records_per_session(o: Options) u32 {
-    return 7 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4;
+    return 5 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4 + answers_max(o);
 }
 
 /// Entries a session's outbox and waiting list can hold: records are
@@ -1315,6 +1320,9 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     u.deferred = vat.deferred;
     // Clients released by tasks count as free.
     vat.drain_dropped();
+    var answers: u32 = 0;
+    for (vat.sessions) |*s| answers += s.answers.count();
+    assert(answers == vat.answers_count);
     for (vat.sessions) |*s| {
         if (s.state != .free) u.sessions += 1;
         var at = s.parked.head;
@@ -3346,6 +3354,7 @@ fn answer_end(vat: *Vat, index: u32) void {
     assert(p.state == .done);
     const removed = vat.sessions[a.session].answers.remove(a.id);
     assert(removed);
+    vat.answers_count -= 1;
     p.answer = null;
     vat.promise_unref(index);
 }
@@ -3620,12 +3629,13 @@ fn send_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) void {
 fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
     const s = &vat.sessions[session];
     if (s.answers.contains(id)) return vat.violate("question id already in use");
-    if (s.answers.count() >= answers_max(vat.options)) return null;
+    if (vat.answers_count >= answers_max(vat.options)) return null;
     const p = vat.promise_new() orelse return null;
     vat.promises[p].answer = .{ .session = session, .id = id, .sent_elsewhere = elsewhere };
     s.answers.putAssumeCapacity(id, p);
     s.answers_pending += 1;
     assert(s.answers_pending <= vat.options.calls_max);
+    vat.answers_count += 1;
     return p;
 }
 
@@ -4569,6 +4579,7 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
         vat.promise_unref(kv.value_ptr.*);
     }
+    vat.answers_count -= s.answers.count();
     s.answers.clearRetainingCapacity();
     s.answers_pending = 0;
     vat.teardown_tables(session, failure);
