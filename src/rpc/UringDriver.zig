@@ -27,8 +27,8 @@ const rpc = @import("../rpc.zig");
 
 const UringDriver = @This();
 
-/// Submission queue entries. Each connection has at most one read and one
-/// write in flight, and the eventfd one read.
+/// Submission queue entries. The loop submits whenever the queue could
+/// not take another connection's entries.
 const ring_entries = 256;
 /// Frames gathered into one write.
 const write_batch_count = Vat.write_batch_max;
@@ -184,7 +184,12 @@ pub fn run(driver: *UringDriver) !void {
     // with it.
     while (true) {
         driver.apply_commands();
-        for (driver.connections, 0..) |*c, i| try driver.step(&ring, c, @intCast(i));
+        for (driver.connections, 0..) |*c, i| {
+            // A step queues at most a read or a poll, and a write; the wake
+            // read takes one more. Many connections fill the queue.
+            if (ring.sq_ready() + 3 > ring_entries) _ = try ring.submit();
+            try driver.step(&ring, c, @intCast(i));
+        }
         // Slots this turn freed reach tasks waiting for one before the loop
         // sleeps.
         vat.slots_spill();

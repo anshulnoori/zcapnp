@@ -5917,3 +5917,34 @@ test "a local pipeline path past the limit fails" {
     pipeline = pipeline.get_struct_field();
     try testing.expectError(error.Overloaded, pipeline.raw.client(testing.io));
 }
+
+test "the io_uring driver opens more connections at once than its ring holds" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const n = 300;
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, .{
+        .sessions_max = n,
+        .calls_max = 1,
+        .message_bytes_max = 16 * 1024,
+        .caps_max = 4,
+        .caps_per_message_max = 4,
+    });
+    defer vat.deinit();
+    var driver: rpc.UringDriver = undefined;
+    try driver.init(&vat, testing.allocator);
+    defer driver.deinit();
+    var peers: [n]Io.net.Stream = undefined;
+    for (&peers) |*peer| {
+        const a, const b = try loopback(io);
+        peer.* = a;
+        _ = try driver.attach(io, b);
+    }
+    defer for (peers) |peer| peer.close(io);
+    // Every `.open` waits in the inbox: the loop's first turn queues a read
+    // on each connection.
+    var loop = try io.concurrent(rpc.UringDriver.run, .{&driver});
+    _ = try vat.sync(io);
+    driver.shutdown(io);
+    try loop.await(io);
+}
