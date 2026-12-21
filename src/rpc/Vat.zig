@@ -1553,14 +1553,6 @@ fn slot_seal(vat: *Vat, index: u32) void {
     std.mem.writeInt(u32, slot.bytes[4..8], @intCast(segment.len / word_bytes), .little);
 }
 
-/// A sealed slot's frame: the segment table, then the segment.
-pub fn frame_parts(vat: *Vat, index: u32, parts: [][]const u8) [][]const u8 {
-    const slot = &vat.slots[index];
-    assert(slot.writing);
-    parts[0] = slot.bytes[0 .. header_room + slot.builder.segment(0).len];
-    return parts[0..1];
-}
-
 /// The size of the frame at the start of `prefix`, or null while `prefix`
 /// lacks its segment table. Fails for a frame this vat refuses to read: one
 /// with too many segments, or larger than a slot.
@@ -1750,19 +1742,16 @@ fn run_aborts(vat: *Vat) void {
     }
 }
 
-/// The frame of an outbox entry, in pieces to write in order: a slot's
-/// segment table with its first segment, then its other segments, or a
-/// record built into `buffer`. Drivers call it for each entry they take.
-pub fn handle_parts(
-    vat: *Vat,
-    session: u16,
-    out: u32,
-    buffer: *RecordBuffer,
-    parts: [][]const u8,
-) [][]const u8 {
-    if (out < vat.slots.len) return vat.frame_parts(out, parts);
-    parts[0] = encode_record(&vat.sessions[session].records[out - vat.slots.len], buffer);
-    return parts[0..1];
+/// The frame of an outbox entry: a sealed slot's segment table and one
+/// segment, or a record built into `buffer`. Drivers call it for each entry
+/// they take.
+pub fn handle_frame(vat: *Vat, session: u16, out: u32, buffer: *RecordBuffer) []const u8 {
+    if (out < vat.slots.len) {
+        const slot = &vat.slots[out];
+        assert(slot.writing);
+        return slot.bytes[0 .. header_room + slot.builder.segment(0).len];
+    }
+    return encode_record(&vat.sessions[session].records[out - vat.slots.len], buffer);
 }
 
 /// Builds a record's frame: one segment, behind its segment table.

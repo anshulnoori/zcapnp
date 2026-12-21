@@ -7,8 +7,8 @@
 //! handles what completed. Reads land in the vat's message slots, which are
 //! one registered buffer: a frame is parsed where the kernel put it, and only
 //! the start of the next frame, read along with it, is copied to a fresh
-//! slot. Writes gather a batch of frames into one `writev`; a lone
-//! one-segment frame goes out with `write_fixed` from the registered buffer.
+//! slot. Writes gather a batch of frames, one iovec each, into one `writev`;
+//! a lone message frame goes out with `write_fixed` from the registered buffer.
 //!
 //! Tasks on other threads post to the vat as with any driver. A post writes
 //! the eventfd, which the ring keeps a read queued on, only while the loop
@@ -29,13 +29,10 @@ const UringDriver = @This();
 /// Submission queue entries. The loop submits whenever the queue could
 /// not take another connection's entries.
 const ring_entries = 256;
-/// Iovecs of one write: a frame is one per segment.
-const write_iovecs_max = 256;
 const none: u32 = std.math.maxInt(u32);
 
 comptime {
     assert(std.math.isPowerOfTwo(ring_entries));
-    assert(write_iovecs_max >= Vat.write_batch_max);
 }
 
 /// What a completion is for, in the low byte of its user data. The session
@@ -76,17 +73,11 @@ const Connection = struct {
     /// Watching for the peer to hang up while reading is held back.
     polling: bool = false,
     /// Entries of the write in flight, the frames of its records, and an
-    /// entry taken from the outbox that did not fit the batch: see
-    /// `Vat.records_count`.
+    /// iovec for each entry's frame: see `Vat.records_count`.
     write_entries: [Vat.write_batch_max]u32 = undefined,
     write_count: u32 = 0,
     records: [Vat.write_batch_max]Vat.RecordBuffer = undefined,
-    /// Whether the batch has a record, whose frame is outside the
-    /// registered buffer.
-    write_records: bool = false,
-    carry: ?u32 = null,
-    iovecs: [write_iovecs_max]posix.iovec_const = undefined,
-    iovec_count: u32 = 0,
+    iovecs: [Vat.write_batch_max]posix.iovec_const = undefined,
     /// The first iovec not yet fully written.
     iovec_at: u32 = 0,
     writing: bool = false,
@@ -361,39 +352,21 @@ fn queue_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
 fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !bool {
     const vat = driver.vat;
     assert(c.write_count == 0);
-    c.iovec_count = 0;
     c.iovec_at = 0;
     const outbox = &vat.sessions[session].outbox;
-    c.write_records = false;
     while (c.write_count < Vat.write_batch_max) {
-        const entry = if (c.carry) |e| blk: {
-            c.carry = null;
-            break :blk e;
-        } else blk: {
-            if (c.outbox_closed) break;
-            var buffer: [1]u32 = undefined;
-            const n = outbox.getUncancelable(vat.io, &buffer, 0) catch {
-                c.outbox_closed = true;
-                break;
-            };
-            if (n == 0) break;
-            break :blk buffer[0];
+        if (c.outbox_closed) break;
+        var buffer: [1]u32 = undefined;
+        const n = outbox.getUncancelable(vat.io, &buffer, 0) catch {
+            c.outbox_closed = true;
+            break;
         };
+        if (n == 0) break;
+        const entry = buffer[0];
         const at = c.write_count;
         c.write_entries[at] = entry;
-        var parts_buffer: [write_iovecs_max][]const u8 = undefined;
-        const parts = vat.handle_parts(session, entry, &c.records[at], &parts_buffer);
-        if (c.iovec_count + parts.len > write_iovecs_max) {
-            // It takes the place of an entry this batch leaves unused.
-            assert(c.write_count > 0 and c.write_count < c.write_entries.len);
-            c.carry = entry;
-            break;
-        }
-        for (parts) |part| {
-            c.iovecs[c.iovec_count] = .{ .base = part.ptr, .len = part.len };
-            c.iovec_count += 1;
-        }
-        if (vat.handle_slot(entry) == null) c.write_records = true;
+        const frame = vat.handle_frame(session, entry, &c.records[at]);
+        c.iovecs[at] = .{ .base = frame.ptr, .len = frame.len };
         c.write_count += 1;
     }
     if (c.write_count == 0) return false;
@@ -406,10 +379,12 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
 }
 
 fn submit_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
-    assert(c.iovec_at < c.iovec_count);
-    const rest = c.iovecs[c.iovec_at..c.iovec_count];
+    assert(c.iovec_at < c.write_count);
+    const rest = c.iovecs[c.iovec_at..c.write_count];
     const data = user_data(.write, session);
-    if (rest.len == 1 and driver.registered and !c.write_records) {
+    // A record's frame is outside the registered buffer.
+    const slot = driver.vat.handle_slot(c.write_entries[c.iovec_at]) != null;
+    if (rest.len == 1 and driver.registered and slot) {
         var iovec: posix.iovec = .{ .base = @constCast(rest[0].base), .len = rest[0].len };
         _ = try ring.write_fixed(data, c.fd, &iovec, 0, 0);
     } else {
@@ -443,7 +418,7 @@ fn written(driver: *UringDriver, c: *Connection, res: i32) void {
     }
     var left: usize = @intCast(res);
     while (left > 0) {
-        assert(c.iovec_at < c.iovec_count);
+        assert(c.iovec_at < c.write_count);
         const v = &c.iovecs[c.iovec_at];
         if (left < v.len) {
             v.base += left;
@@ -455,7 +430,7 @@ fn written(driver: *UringDriver, c: *Connection, res: i32) void {
         }
     }
     // A short write leaves the batch in place: `step` submits the rest.
-    if (c.iovec_at == c.iovec_count) driver.write_done(c);
+    if (c.iovec_at == c.write_count) driver.write_done(c);
 }
 
 fn write_done(driver: *UringDriver, c: *Connection) void {
@@ -464,7 +439,6 @@ fn write_done(driver: *UringDriver, c: *Connection) void {
         if (vat.handle_slot(handle)) |slot| vat.apply(.{ .written = slot });
     }
     c.write_count = 0;
-    c.iovec_count = 0;
     c.iovec_at = 0;
     if (c.write_failed) {
         // The reader sees the connection end next.
@@ -574,7 +548,7 @@ fn release_read_slot(driver: *UringDriver, c: *Connection) void {
 /// session.
 fn close(driver: *UringDriver, c: *Connection, session: u16) void {
     assert(c.state == .closing);
-    assert(c.write_count == 0 and c.carry == null);
+    assert(c.write_count == 0);
     driver.release_read_slot(c);
     driver.release_tail(c);
     _ = linux.close(c.fd);

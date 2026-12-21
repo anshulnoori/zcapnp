@@ -173,9 +173,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
         const n = outbox.getUncancelable(io, &batch, 1) catch break;
         for (batch[0..n]) |handle| {
             if (failed) continue;
-            var parts_buffer: [64][]const u8 = undefined;
-            const parts = vat.handle_parts(session, handle, &record, &parts_buffer);
-            writer.interface.writeVecAll(parts) catch {
+            writer.interface.writeAll(vat.handle_frame(session, handle, &record)) catch {
                 failed = true;
             };
         }
