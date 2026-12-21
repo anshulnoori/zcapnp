@@ -992,6 +992,70 @@ fn test_embargo_null(driver: Driver) !void {
     _ = try sequence_of(io, &sequence);
 }
 
+/// Vats joined by TCP loopback connections in a chain, for the
+/// `rpc-twoparty-test.c++` cases that need more than one connection or
+/// both sides serving.
+const Chain = struct {
+    nodes: [3]Node = undefined,
+    count: usize = 0,
+    actors: Io.Group = .init,
+    connections: Io.Group = .init,
+
+    fn add(chain: *Chain, io: Io, driver: Driver, bootstrap: ?rpc.Server) !*rpc.Vat {
+        var options = Pair.options;
+        options.bootstrap = bootstrap;
+        const node = &chain.nodes[chain.count];
+        try node.start(io, driver, options, &chain.actors);
+        chain.count += 1;
+        return &node.vat;
+    }
+
+    /// Connects vat `a` to vat `b`: the sessions on each.
+    fn connect(chain: *Chain, io: Io, a: usize, b: usize) !struct { u16, u16 } {
+        const x, const y = try loopback(io);
+        const sa = try chain.nodes[a].attach(io, &chain.connections, x);
+        const sb = try chain.nodes[b].attach(io, &chain.connections, y);
+        return .{ sa, sb };
+    }
+
+    fn deinit(chain: *Chain, io: Io) void {
+        for (chain.nodes[0..chain.count]) |*node| node.stop(io);
+        chain.connections.cancel(io);
+        chain.actors.cancel(io);
+        for (chain.nodes[0..chain.count]) |*node| node.deinit();
+    }
+};
+
+/// "promise cap resolves between starting request and sending it": calls
+/// arrive in the order they were sent, not started.
+fn test_promise_resolves_before_send(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    var order: TestCallOrderImpl = .{};
+    const client = try chain.add(io, driver, rpc.Server.of(t.TestCallOrder, &order));
+    const server = try chain.add(io, driver, null);
+    // The server's bootstrap is a promise, which will loop back to the
+    // client's own bootstrap.
+    const promise = try server.promise_client();
+    server.set_bootstrap(promise);
+    const client_session, const server_session = try chain.connect(io, 0, 1);
+
+    const cap: t.TestCallOrder.Client = .{ .raw = try client.bootstrap(io, client_session) };
+    defer cap.raw.release(io);
+    var request = try cap.get_call_sequence(io);
+    server.promise_resolve(io, promise, try server.bootstrap(io, server_session));
+    // `whenResolved`: the client unwraps to its own server once the
+    // resolution comes back.
+    const local = (try cap.raw.local_server(io)) orelse return error.NotLocal;
+    try testing.expectEqual(@as(*anyopaque, &order), local.ptr);
+
+    var first = try request.send(io);
+    var second = try call_sequence(io, cap, 0);
+    try testing.expectEqual(0, try sequence_of(io, &first));
+    try testing.expectEqual(1, try sequence_of(io, &second));
+}
+
 /// A `TestInterface` that counts its live instances, and whose `foo`
 /// waits until the test finishes it.
 const HeldFoo = struct {
@@ -1063,6 +1127,50 @@ fn test_dropping_capability_during_call(driver: Driver) !void {
     pending.finish(io);
     try settle(io, &pair, 0);
     try testing.expectEqual(0, maker.live.load(.monotonic));
+}
+
+/// "Two-hop embargo": `Embargo` through a proxy vat in the middle, whose
+/// bootstrap is the server's, so disembargoes run on both hops at once.
+fn test_two_hop_embargo(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    defer impl.deinit();
+    const client_vat = try chain.add(io, driver, null);
+    const proxy = try chain.add(io, driver, null);
+    const server = try chain.add(io, driver, rpc.Server.of(t.TestMoreStuff, &impl));
+    impl.vat = server;
+    const front = try proxy.promise_client();
+    proxy.set_bootstrap(front);
+    const proxy_back, _ = try chain.connect(io, 1, 2);
+    proxy.promise_resolve(io, front, try proxy.bootstrap(io, proxy_back));
+    const client_session, _ = try chain.connect(io, 0, 1);
+
+    const client: t.TestMoreStuff.Client = .{ .raw = try client_vat.bootstrap(io, client_session) };
+    defer client.raw.release(io);
+    var order: TestCallOrderImpl = .{};
+    const cap = try client_vat.local_client(io, rpc.Server.of(t.TestCallOrder, &order));
+    var early = try call_sequence(io, .{ .raw = client.raw }, 0);
+    var echo_request = try client.echo(io);
+    try (try echo_request.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    var echo = try echo_request.send(io);
+    defer echo.deinit(io);
+    const pipeline = try echo.pipeline().get_cap(io);
+    defer pipeline.raw.release(io);
+
+    var calls: [6]CallSequence = undefined;
+    calls[0] = try call_sequence(io, pipeline, 0);
+    calls[1] = try call_sequence(io, pipeline, 1);
+    _ = try sequence_of(io, &early);
+    calls[2] = try call_sequence(io, pipeline, 2);
+    _ = try echo.wait(io);
+    calls[3] = try call_sequence(io, pipeline, 3);
+    calls[4] = try call_sequence(io, pipeline, 4);
+    calls[5] = try call_sequence(io, pipeline, 5);
+    for (&calls, 0..) |*call, i| try testing.expectEqual(i, try sequence_of(io, call));
 }
 
 fn test_cancel(driver: Driver) !void {
@@ -3082,8 +3190,16 @@ test "EmbargoNull" {
     for (drivers) |driver| try test_embargo_null(driver);
 }
 
+test "promise cap resolves between starting request and sending it" {
+    for (drivers) |driver| try test_promise_resolves_before_send(driver);
+}
+
 test "Dropping capability during call doesn't destroy server" {
     for (drivers) |driver| try test_dropping_capability_during_call(driver);
+}
+
+test "Two-hop embargo" {
+    for (drivers) |driver| try test_two_hop_embargo(driver);
 }
 
 test "Cancel" {

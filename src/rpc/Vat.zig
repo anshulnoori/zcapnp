@@ -1461,6 +1461,17 @@ pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
     return probe.server;
 }
 
+/// Serves `c` as the capability a peer's `Bootstrap` gets, instead of
+/// `Options.bootstrap`: a capability from another connection, for a proxy,
+/// or a promise. Takes the reference, which the vat keeps. Call it before
+/// the vat serves any connection.
+pub fn set_bootstrap(vat: *Vat, c: Client) void {
+    vat.check_client(c);
+    assert(vat.bootstrap_client == none);
+    assert(vat.options.bootstrap == null);
+    vat.bootstrap_client = c.index;
+}
+
 /// A client for the bootstrap capability of the peer on `session`. Any task.
 pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
     const p = try vat.promise_new_user(io);
@@ -2515,24 +2526,25 @@ fn handle_bootstrap(vat: *Vat, session: u16, b: wire.Bootstrap.Reader) (Error ||
     const p = (try vat.answer_start(session, id, false)) orelse
         return vat.reject_overloaded(session, id);
     vat.promises[p].route = .local;
-    const server = vat.options.bootstrap orelse
-        return vat.complete(p, none, .init(.failed, "this vat has no bootstrap capability"));
+    // One client for the vat's life, as in C++, so every peer's bootstrap
+    // shares one export.
+    if (vat.bootstrap_client == none) {
+        const server = vat.options.bootstrap orelse
+            return vat.complete(p, none, .init(.failed, "this vat has no bootstrap capability"));
+        vat.bootstrap_client = vat.client_new(.{ .local = server }) orelse
+            return vat.complete(p, none, .init(.overloaded, "no client for bootstrap"));
+    }
     const index = vat.try_take_big() orelse
         return vat.complete(p, none, .init(.overloaded, "no slot for bootstrap"));
     vat.slot_build(index);
-    vat.write_bootstrap(index, server) catch |err| {
+    vat.write_bootstrap(index) catch |err| {
         vat.slot_unref(index);
         return vat.complete(p, none, .from_error(err));
     };
     vat.complete(p, index, null);
 }
 
-fn write_bootstrap(vat: *Vat, index: u32, server: Server) Error!void {
-    // One client for the vat's life, as in C++, so every peer's bootstrap
-    // shares one export.
-    if (vat.bootstrap_client == none) {
-        vat.bootstrap_client = vat.client_new(.{ .local = server }) orelse return error.Overloaded;
-    }
+fn write_bootstrap(vat: *Vat, index: u32) Error!void {
     const c = vat.bootstrap_client;
     const ret = try (try vat.slots[index].builder.init_root(wire.Message)).init_return();
     const results = try ret.init_results();
