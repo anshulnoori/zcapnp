@@ -284,6 +284,22 @@ const TestMoreStuffImpl = struct {
         try self.spawn_foo(call.defer_return(), cap);
     }
 
+    /// Calls to a promise wait for it to resolve, so this is `call_foo`.
+    pub fn call_foo_when_resolved(
+        self: *Self,
+        call: rpc.Call(MS.call_foo_when_resolved),
+    ) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        const cap = (try (try call.params()).get_cap()).raw.dup();
+        try self.spawn_foo(call.defer_return(), cap);
+    }
+
+    /// Returns a null capability.
+    pub fn get_null(self: *Self, call: rpc.Call(MS.get_null)) rpc.Error!void {
+        _ = self.call_count.fetchAdd(1, .monotonic);
+        _ = try call.results();
+    }
+
     pub fn hold(self: *Self, call: rpc.Call(MS.hold)) rpc.Error!void {
         _ = self.call_count.fetchAdd(1, .monotonic);
         const cap = (try (try call.params()).get_cap()).raw.dup();
@@ -660,6 +676,139 @@ fn test_embargo(driver: Driver) !void {
     calls[4] = try call_sequence(io, pipeline, 4);
     calls[5] = try call_sequence(io, pipeline, 5);
     for (&calls, 0..) |*call, i| try testing.expectEqual(i, try sequence_of(io, call));
+}
+
+fn test_promise_resolve(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    const promise = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
+    var request = try client.call_foo(io);
+    try (try request.params()).set_cap(promise.client);
+    var request2 = try client.call_foo_when_resolved(io);
+    try (try request2.params()).set_cap(promise.client);
+    promise.client.raw.release(io);
+    var call = try request.send(io);
+    defer call.deinit(io);
+    var call2 = try request2.send(io);
+    defer call2.deinit(io);
+
+    // Both methods ran and wait on the promise.
+    var sequence = try call_sequence(io, .{ .raw = client.raw }, 2);
+    try testing.expectEqual(2, try sequence_of(io, &sequence));
+    try testing.expectEqual(3, count.load(.monotonic));
+
+    var chained: Counter = .init(0);
+    var target: TestInterfaceImpl = .{ .call_count = &chained };
+    const local = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &target));
+    promise.resolver.resolve(io, local);
+    local.release(io);
+
+    var response = try call.wait(io);
+    try testing.expectEqualStrings("bar", try (try response.results()).get_s());
+    var response2 = try call2.wait(io);
+    try testing.expectEqualStrings("bar", try (try response2.results()).get_s());
+    try testing.expectEqual(3, count.load(.monotonic));
+    try testing.expectEqual(2, chained.load(.monotonic));
+}
+
+fn test_call_broken_promise(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    const promise = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
+    {
+        var request = try client.hold(io);
+        try (try request.params()).set_cap(promise.client);
+        promise.client.raw.release(io);
+        var held = try request.send(io);
+        defer held.deinit(io);
+        _ = try held.wait(io);
+    }
+    var call = try (try client.call_held(io)).send(io);
+    defer call.deinit(io);
+    // The held call waits on the promise: its method has not returned.
+    try settle(io, &pair, 1);
+    try testing.expect(call.failure() == null);
+
+    promise.resolver.reject(io, .init(.failed, "foo"));
+    try testing.expectError(error.Failed, call.wait(io));
+    // No protocol error: the connection still serves.
+    var sequence = try call_sequence(io, .{ .raw = client.raw }, 3);
+    _ = try sequence_of(io, &sequence);
+}
+
+fn test_embargo_error(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    const promise = try rpc.new_promise(t.TestCallOrder.Client, &pair.client.vat);
+    var early = try call_sequence(io, .{ .raw = client.raw }, 0);
+    var echo_request = try client.echo(io);
+    try (try echo_request.params()).set_cap(promise.client);
+    promise.client.raw.release(io);
+    var echo = try echo_request.send(io);
+    defer echo.deinit(io);
+    const pipeline = try echo.pipeline().get_cap(io);
+    defer pipeline.raw.release(io);
+
+    var calls: [6]CallSequence = undefined;
+    calls[0] = try call_sequence(io, pipeline, 0);
+    calls[1] = try call_sequence(io, pipeline, 1);
+    _ = try sequence_of(io, &early);
+    calls[2] = try call_sequence(io, pipeline, 2);
+    _ = try echo.wait(io);
+    calls[3] = try call_sequence(io, pipeline, 3);
+    calls[4] = try call_sequence(io, pipeline, 4);
+    calls[5] = try call_sequence(io, pipeline, 5);
+
+    promise.resolver.reject(io, .init(.failed, "foo"));
+    for (&calls) |*c| try testing.expectError(error.Failed, sequence_of(io, c));
+    // No protocol error: the connection still serves.
+    var sequence = try call_sequence(io, .{ .raw = client.raw }, 1);
+    _ = try sequence_of(io, &sequence);
+}
+
+fn test_embargo_null(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+
+    var promise = try (try client.get_null(io)).send(io);
+    defer promise.deinit(io);
+    const cap = try promise.pipeline().get_null_cap(io);
+    defer cap.raw.release(io);
+    var call0 = try call_sequence(io, .{ .raw = cap.raw }, 0);
+    _ = try promise.wait(io);
+    var call1 = try call_sequence(io, .{ .raw = cap.raw }, 1);
+    try testing.expect(std.meta.isError(sequence_of(io, &call0)));
+    try testing.expect(std.meta.isError(sequence_of(io, &call1)));
+    // No `Disembargo` went to the null capability: the connection serves.
+    var sequence = try call_sequence(io, .{ .raw = client.raw }, 0);
+    _ = try sequence_of(io, &sequence);
 }
 
 fn test_cancel(driver: Driver) !void {
@@ -2585,6 +2734,22 @@ test "RetainAndRelease" {
 
 test "Embargo" {
     for (drivers) |driver| try test_embargo(driver);
+}
+
+test "PromiseResolve" {
+    for (drivers) |driver| try test_promise_resolve(driver);
+}
+
+test "CallBrokenPromise" {
+    for (drivers) |driver| try test_call_broken_promise(driver);
+}
+
+test "EmbargoError" {
+    for (drivers) |driver| try test_embargo_error(driver);
+}
+
+test "EmbargoNull" {
+    for (drivers) |driver| try test_embargo_null(driver);
 }
 
 test "Cancel" {

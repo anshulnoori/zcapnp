@@ -394,6 +394,9 @@ const ClientEntry = struct {
         pipeline: struct { promise: u32, ops: Ops },
         /// A resolved promise. Holds a reference to its resolution.
         forward: u32,
+        /// A promise this vat's own code resolves: see `promise_client`. Calls
+        /// to it wait on `queued`.
+        promise,
     };
 };
 
@@ -522,6 +525,9 @@ pub const Command = union(enum) {
     shutdown,
     /// Fill in the usage and wake its task: see `sync`.
     sync: *Sync,
+    /// A promise made by `promise_client` resolves to `to`. Carries a
+    /// reference to each.
+    resolve: struct { node: Client, to: Client },
 };
 
 /// What a vat's tables hold at one moment, for tests and monitoring.
@@ -810,6 +816,7 @@ pub fn apply(vat: *Vat, command: Command) void {
             vat.inbox.close(vat.io);
         },
         .sync => |barrier| vat.count_usage(barrier),
+        .resolve => |r| vat.resolve_local(r.node, r.to),
     }
 }
 
@@ -1349,6 +1356,8 @@ fn client_unref_zero(vat: *Vat, index: u32) void {
             vat.promise_unref(pl.promise);
         },
         .forward => |next| vat.client_unref_index(next),
+        // Its resolver holds a reference until it resolves it.
+        .promise => unreachable,
     }
     e.kind = .free;
     e.generation +%= 1;
@@ -1368,6 +1377,51 @@ pub fn local_client(vat: *Vat, io: Io, server: Server) Error!Client {
     const index = vat.client_take() orelse return error.Overloaded;
     vat.client_init(index, .{ .local = server });
     return vat.client_handle(index);
+}
+
+/// A promise capability that this vat's code resolves later, and a second
+/// reference to it for the resolver: pass that one to `promise_resolve`
+/// exactly once. Calls to the promise wait until it resolves, then go to
+/// its resolution in the order they were made. Any task.
+pub fn promise_client(vat: *Vat) Error!Client {
+    const index = vat.client_take() orelse return error.Overloaded;
+    vat.client_init(index, .promise);
+    vat.clients[index].refs.store(2, .monotonic);
+    return vat.client_handle(index);
+}
+
+/// Resolves a promise from `promise_client` to `to`, taking the resolver's
+/// reference and one to `to`. A null `to` breaks the promise. Any task.
+pub fn promise_resolve(vat: *Vat, io: Io, node: Client, to: Client) void {
+    vat.check_client(node);
+    vat.post_uncancelable(io, .{ .resolve = .{ .node = node, .to = to } });
+}
+
+/// A capability every call to which fails with `failure`, as a promise
+/// that is rejected resolves to. Any task.
+pub fn broken_client(vat: *Vat, failure: Failure) Error!Client {
+    const index = vat.client_take() orelse return error.Overloaded;
+    vat.client_init(index, .{ .broken = failure });
+    return vat.client_handle(index);
+}
+
+fn resolve_local(vat: *Vat, node: Client, to: Client) void {
+    vat.check_client(node);
+    const index = node.index;
+    const e = &vat.clients[index];
+    assert(e.kind == .promise);
+    assert(e.embargo == null);
+    if (to.is_null()) {
+        e.kind = .{ .broken = .init(.failed, "promise resolved to null") };
+    } else {
+        vat.check_client(to);
+        // A promise resolved to itself breaks instead.
+        _ = vat.link(index, to.index);
+    }
+    // Calls queued here were never sent, so none needs an embargo.
+    vat.redeliver(&e.queued);
+    vat.export_resolved(index);
+    vat.client_unref(node);
 }
 
 /// A client for the bootstrap capability of the peer on `session`. Any task.
@@ -1739,6 +1793,7 @@ fn deliver(vat: *Vat, index: u32) void {
     if (e.embargo != null) return vat.list_push(&e.queued, index);
     switch (e.kind) {
         .free, .forward => unreachable,
+        .promise => return vat.list_push(&e.queued, index),
         .broken => |f| return vat.fail_call(index, f),
         .local => |server| return vat.dispatch(server, index),
         .import => |imp| {
@@ -2662,6 +2717,7 @@ fn descriptor(vat: *Vat, session: u16, c: Client) Error!Descriptor {
             return vat.export_descriptor(session, at, true);
         },
         .local, .broken => return vat.export_descriptor(session, at, false),
+        .promise => return vat.export_descriptor(session, at, true),
         .free, .forward => unreachable,
     }
 }

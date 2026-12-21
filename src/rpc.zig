@@ -84,6 +84,34 @@ pub const Client = struct {
     }
 };
 
+/// Resolves a promise capability made by `new_promise`. Call `resolve` or
+/// `reject` exactly once.
+pub const Resolver = struct {
+    node: Client,
+
+    /// Calls to the promise go to `to` from now on. The caller keeps its
+    /// own reference to `to`.
+    pub fn resolve(self: Resolver, io: Io, to: Client) void {
+        self.node.vat.?.promise_resolve(io, self.node, to.dup());
+    }
+
+    /// Calls to the promise fail with `failure` from now on.
+    /// When no capability is free to carry `failure`, the promise breaks
+    /// with a generic one instead.
+    pub fn reject(self: Resolver, io: Io, failure: Failure) void {
+        const vat = self.node.vat.?;
+        vat.promise_resolve(io, self.node, vat.broken_client(failure) catch .{});
+    }
+};
+
+/// A promise capability of type `C`, a generated client type, that this
+/// program resolves later, and its resolver. Calls made to it before it
+/// resolves wait, and then go to its resolution in order.
+pub fn new_promise(comptime C: type, vat: *Vat) Error!struct { client: C, resolver: Resolver } {
+    const node = try vat.promise_client();
+    return .{ .client = .{ .raw = node }, .resolver = .{ .node = node } };
+}
+
 /// What generated server code implements: one function that dispatches a
 /// call, and an optional hook run when the last reference goes away.
 pub const Server = struct {

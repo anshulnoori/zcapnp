@@ -120,6 +120,9 @@ no locks; any task can hold clients, send requests, and wait on promises.
 Server methods run on the actor and must not wait: one that needs another
 call's result calls `defer_return()` and finishes from a task.
 Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
+`rpc.new_promise(C, vat)` makes a promise capability and its resolver.
+Calls to the promise, local or from a peer it was passed to, wait until
+`resolve` or `reject` runs, then go to the resolution in order.
 
 Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
 `concurrent`. On Linux, `rpc.UringDriver` runs the actor and every
