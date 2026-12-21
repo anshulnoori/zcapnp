@@ -7194,3 +7194,79 @@ fn test_local_promise_call_at_shutdown(driver: Driver) !void {
 test "a call on a local promise fails at shutdown" {
     for (drivers) |driver| try test_local_promise_call_at_shutdown(driver);
 }
+
+// a call waiting for a free question carries the last reference
+// to a pipeline on a redirected question. Writing its cap table frees that
+// question, whose Finish settles it, and the calls behind it take the
+// freed question and more before the call itself starts its question.
+fn send_results_sent_elsewhere(raw: *Raw, io: Io, question: u32) !void {
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    ret.set_results_sent_elsewhere();
+    try raw.send_message(io, &msg);
+}
+
+fn test_waiting_call_frees_a_question(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 4;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    r.impl.echo_mode = .tail;
+    // Four echoes, each a tail call back to this peer with
+    // `sendResultsTo.yourself`: questions R1 to R4, which this peer
+    // answers `resultsSentElsewhere`. They fill the vat's questions.
+    for (1..5) |q| {
+        try r.call(io, .{
+            .question = @intCast(q),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 5 }},
+        });
+        const tail = try r.raw.next_call();
+        try send_results_sent_elsewhere(&r.raw, io, tail);
+    }
+    _ = try r.raw.sync(io, 0);
+    // X, pipelined on echo 1 so forwarded to R1, carries a pipeline on
+    // echo 2, which is R2. It waits for a question, and so do B and D.
+    try r.call(io, .{
+        .question = 10,
+        .target = 0,
+        .promised = 1,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .receiver_answer_field = .{ .question = 2, .field = 0 } }},
+    });
+    for ([_]u32{ 11, 12 }) |q| try r.call(io, .{
+        .question = q,
+        .target = 0,
+        .promised = 1,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+    });
+    // Echo 2 goes, so X's capability is all that holds R2.
+    try r.raw.send_finish(io, 2, false);
+    _ = try r.raw.sync(io, 0);
+    // Echo 3 goes, which frees R3 and settles it: X takes its question.
+    try r.raw.send_finish(io, 3, false);
+    _ = try r.raw.sync(io, 0);
+    // X was waiting first, so it goes first.
+    while (true) {
+        var m = (try r.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() != .call) continue;
+        const caps = try (try (try root.get_call()).get_params()).get_cap_table();
+        try testing.expectEqual(1, caps.len());
+        break;
+    }
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "a waiting call that frees a question goes first" {
+    for (drivers) |driver| try test_waiting_call_frees_a_question(driver);
+}

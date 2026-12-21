@@ -3336,14 +3336,23 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
     const redirect = vat.redirects(session, p_index);
     const caps = slot.caps.count > 0;
     vat.write_call(session, index, p_index, redirect) catch |err| {
+        if (index != call_index) vat.slot_unref(call_index);
         return vat.fail_call(index, .from_error(err));
     };
     vat.question_start(session, p_index);
     vat.send_slot(session, index);
     if (redirect) vat.redirect_answer(session, p_index);
-    vat.client_unref(slot.target);
+    const target = slot.target;
     slot.target = .{};
     vat.promise_routed(p_index);
+    // Only now that the call and those pipelined on it are out: dropping
+    // its target, the frame it came in, and its capabilities can free
+    // another question, whose `Finish` settles it and sends the calls
+    // waiting behind this one.
+    vat.client_unref(target);
+    if (index != call_index) vat.slot_unref(call_index);
+    for (slot.caps.items()) |c| vat.client_unref(c);
+    slot.caps.count = 0;
     // The question keeps params that exported capabilities, which its
     // `Return` may release.
     if (caps) vat.promises[p_index].params = index else vat.slot_unref(index);
@@ -3415,7 +3424,7 @@ fn write_call(vat: *Vat, session: u16, index: u32, question: u32, yourself: bool
     if (yourself) call.get_send_results_to().set_yourself();
     const target = try call.init_target();
     try write_target(target, slot.wire_target);
-    try vat.write_cap_table(session, try call.get_params(), index, false);
+    try vat.write_cap_table(session, try call.get_params(), index, true);
 }
 
 fn write_target(b: wire.MessageTarget.Builder, target: WireTarget) layout.Error!void {
@@ -3425,7 +3434,8 @@ fn write_target(b: wire.MessageTarget.Builder, target: WireTarget) layout.Error!
     }
 }
 
-/// Copies a call read from one peer into a new message for another.
+/// Copies a call read from one peer into a new message for another. The
+/// caller releases the old one.
 fn reencode_call(vat: *Vat, index: u32) ?u32 {
     const fresh = vat.try_take_big() orelse {
         vat.fail_call(index, .init(.overloaded, "no message slot to forward a call"));
@@ -3443,7 +3453,6 @@ fn reencode_call(vat: *Vat, index: u32) ?u32 {
     new.promise = old.promise;
     new.wire_target = old.wire_target;
     old.target = .{};
-    vat.slot_unref(index);
     return fresh;
 }
 
