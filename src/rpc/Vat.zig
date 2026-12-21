@@ -1125,6 +1125,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     errdefer vat.arena.deinit();
     const a = vat.arena.allocator();
     try vat.init_slots(a);
+    errdefer vat.allocator.rawFree(vat.bytes_buffer, .@"8", @returnAddress());
     const clients_max = clients_count(options);
     const promises_max = promises_count(options);
     vat.clients = try a.alloc(ClientEntry, clients_max);
@@ -1149,6 +1150,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
 }
 
 pub fn deinit(vat: *Vat) void {
+    vat.allocator.rawFree(vat.bytes_buffer, .@"8", @returnAddress());
     vat.arena.deinit();
     vat.* = undefined;
 }
@@ -1164,7 +1166,13 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     const o = vat.options;
     const count = slots_count(o);
     const bytes = @as(usize, count) * o.message_bytes_max;
-    vat.bytes_buffer = try a.alignedAlloc(u8, .@"8", bytes);
+    // From `gpa` itself, raw: the arena would reserve half as much again
+    // past it, and a safe build would fill every byte with `undefined`,
+    // making the whole of it resident at init.
+    const raw = vat.allocator.rawAlloc(bytes, .@"8", @returnAddress()) orelse
+        return error.OutOfMemory;
+    vat.bytes_buffer = @alignCast(raw[0..bytes]);
+    errdefer vat.allocator.rawFree(vat.bytes_buffer, .@"8", @returnAddress());
     vat.slots = try a.alloc(Slot, count);
     vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * segments_per_frame_max);
     vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);

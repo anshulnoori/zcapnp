@@ -7532,3 +7532,23 @@ test "canceling connections ends a writer blocked on its peer" {
 test "shutdown ends a writer blocked on its peer" {
     for (drivers) |driver| try test_blocked_writer_ends(driver, .shutdown);
 }
+
+/// Resident memory, from /proc/self/statm.
+fn resident_bytes(io: Io) !usize {
+    var buffer: [128]u8 = undefined;
+    const statm = try std.Io.Dir.cwd().readFile(io, "/proc/self/statm", &buffer);
+    var fields = std.mem.tokenizeScalar(u8, statm, ' ');
+    _ = fields.next();
+    return try std.fmt.parseInt(usize, fields.next().?, 10) * std.heap.pageSize();
+}
+
+test "a vat's message slots are not resident until used" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var vat: rpc.Vat = undefined;
+    const before = try resident_bytes(io);
+    try vat.init(testing.allocator, io, .{});
+    defer vat.deinit();
+    const grown = try resident_bytes(io) -| before;
+    try testing.expect(grown < vat.bytes_buffer.len / 2);
+}
