@@ -298,16 +298,20 @@ pub const Pipeline = struct {
     vat: *Vat,
     promise: Vat.Handle,
     ops: Vat.Ops = .{},
+    /// The path went past `Vat.pipeline_ops_max` fields.
+    too_long: bool = false,
 
     /// The struct or capability in pointer field `index`.
     pub fn field(self: Pipeline, index: u16) Pipeline {
         var p = self;
-        p.ops.push(index);
+        if (p.ops.count < Vat.pipeline_ops_max) p.ops.push(index) else p.too_long = true;
         return p;
     }
 
     /// A client for the capability at the end of the path. Release it.
+    /// Fails with `error.Overloaded` for a path past the limit.
     pub fn client(self: Pipeline, io: Io) Error!Client {
+        if (self.too_long) return error.Overloaded;
         return self.vat.pipeline_client(io, self.promise, self.ops);
     }
 };

@@ -5908,3 +5908,12 @@ fn test_long_forward_chain(driver: Driver) !void {
 test "a long chain of resolved promises frees without recursion" {
     for (drivers) |driver| try test_long_forward_chain(driver);
 }
+
+test "a local pipeline path past the limit fails" {
+    // Recursive structs make pipeline paths of any length.
+    var pipeline: t.TestAllTypes.Pipeline = .{ .raw = .{ .vat = undefined, .promise = .{} } };
+    for (0..rpc.Vat.pipeline_ops_max) |_| pipeline = pipeline.get_struct_field();
+    try testing.expectEqual(rpc.Vat.pipeline_ops_max, pipeline.raw.ops.count);
+    pipeline = pipeline.get_struct_field();
+    try testing.expectError(error.Overloaded, pipeline.raw.client(testing.io));
+}

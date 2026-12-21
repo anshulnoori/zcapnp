@@ -109,7 +109,8 @@ pub const Ops = struct {
     items: [pipeline_ops_max]u16 = undefined,
 
     pub fn push(self: *Ops, index: u16) void {
-        // A path longer than the limit is a schema the generator rejects.
+        // `read_ops` refuses a peer's longer path, and `Pipeline.field` a
+        // local one.
         assert(self.count < pipeline_ops_max);
         self.items[self.count] = index;
         self.count += 1;
