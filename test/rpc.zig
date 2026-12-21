@@ -6750,3 +6750,52 @@ test "a call pipelined on one waiting to be redelivered runs" {
     for (&caps) |c| c.raw.release(io);
     for (&promises) |*p| p.deinit(io);
 }
+
+fn wait_flag(
+    io: Io,
+    promise: *rpc.Promise(t.TestMoreStuff.Methods.call_foo_when_resolved),
+    failed: *std.atomic.Value(bool),
+) Io.Cancelable!void {
+    if (promise.wait(io)) |_| {} else |err| {
+        if (err == error.Canceled) return error.Canceled;
+        failed.store(true, .release);
+    }
+}
+
+/// A call to a local server that deferred its return fails when the vat
+/// shuts down, and the server finishing it later changes nothing.
+fn test_shutdown_fails_deferred_local_call(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var pair: Pair = undefined;
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count, .vat = &pair.client.vat };
+    try pair.init(io, driver, null);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    const local = try pair.client.vat.local_client(io, rpc.Server.of(t.TestMoreStuff, &impl));
+    defer local.release(io);
+    const resolver = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
+    defer resolver.client.raw.release(io);
+    var request = try (t.TestMoreStuff.Client{ .raw = local }).call_foo_when_resolved(io);
+    try (try request.params()).set_cap(resolver.client);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    while ((try pair.client.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&pair.client.vat, io),
+        .uring => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
+    }
+    var failed: std.atomic.Value(bool) = .init(false);
+    var waiter = try io.concurrent(wait_flag, .{ io, &promise, &failed });
+    defer waiter.cancel(io) catch {};
+    for (0..5000) |_| {
+        if (failed.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.LocalCallWaits;
+    // The server's task now fails the call it holds, after the vat failed it.
+    impl.tasks.cancel(io);
+}
+
+test "a vat that shuts down fails a deferred local call" {
+    for (drivers) |driver| try test_shutdown_fails_deferred_local_call(driver);
+}

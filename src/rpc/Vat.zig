@@ -607,6 +607,12 @@ const PromiseEntry = struct {
     /// table names exports that a `Finish` may release.
     returned: bool = false,
     canceled: bool = false,
+    /// Whether a task holds the call deferred and may still end it. The
+    /// task and a shutdown each take it, under `Vat.deferred_lock`, and
+    /// only the one that took it ends the call.
+    deferred_held: std.atomic.Value(bool) = .init(false),
+    /// Set by the actor for a deferred call a shutdown took.
+    deferred_taken: bool = false,
     /// Calls on this promise's pipeline waiting for a local result.
     queued: List = .{},
     /// While its call waits in a list, unsent: that list.
@@ -903,6 +909,9 @@ promise_free: Io.Queue(u32),
 sessions: []Session,
 session_free: Io.Queue(u16),
 inbox: Io.Queue(Command),
+/// Orders a task ending a deferred call before or after a shutdown: see
+/// `PromiseEntry.deferred_held`.
+deferred_lock: Io.Mutex = .init,
 /// Clients whose last reference is gone. Each client is in it at most once,
 /// so it holds them all and putting never waits: releasing a client is safe
 /// on the actor, which could deadlock waiting for room in its own inbox.
@@ -1299,7 +1308,7 @@ pub fn apply(vat: *Vat, command: Command) void {
                 s.outbox.close(vat.io);
                 s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
             }
-            vat.inbox.close(vat.io);
+            vat.fail_deferred();
         },
         .sync => |barrier| vat.count_usage(barrier),
         .resolve => |r| vat.resolve_local(r.node, r.to),
@@ -2781,6 +2790,7 @@ pub const CallContext = struct {
         self.deferred = true;
         self.vat.deferred += 1;
         self.vat.promise_ref(self.promise.index);
+        self.vat.promises[self.promise.index].deferred_held.store(true, .release);
         // A pipeline built so far is the method's, set as it returns.
         var ctx = self.*;
         ctx.pipeline_slot = none;
@@ -2829,7 +2839,12 @@ pub const RawDeferred = struct {
         assert(!request.actor);
         assert(self.ctx.results_slot == none);
         self.drop_pipeline(io);
-        self.ctx.vat.post_uncancelable(io, .{ .tail = .{
+        const vat = self.ctx.vat;
+        vat.deferred_lock.lockUncancelable(io);
+        defer vat.deferred_lock.unlock(io);
+        // A shutdown failed the call: its slots go with the vat.
+        if (!vat.promises[self.ctx.promise.index].deferred_held.swap(false, .acq_rel)) return;
+        vat.post_uncancelable(io, .{ .tail = .{
             .promise = self.ctx.promise,
             .slot = request.slot,
         } });
@@ -2840,8 +2855,12 @@ pub const RawDeferred = struct {
     pub fn finish(self: *RawDeferred, io: Io, failure: ?Failure) void {
         const vat = self.ctx.vat;
         const p = &vat.promises[self.ctx.promise.index];
-        assert(p.state == .pending and p.route == .local);
         self.drop_pipeline(io);
+        vat.deferred_lock.lockUncancelable(io);
+        defer vat.deferred_lock.unlock(io);
+        // A shutdown failed the call: its slots go with the vat.
+        if (!p.deferred_held.swap(false, .acq_rel)) return;
+        assert(p.state == .pending and p.route == .local);
         p.result = self.ctx.results_slot;
         if (failure) |f| p.failure = f;
         vat.post_uncancelable(io, .{ .deferred_return = .{
@@ -2872,6 +2891,27 @@ fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
     }
     const root = try vat.slots[slot.*].builder.get_root(wire.Message);
     return (try (try root.get_return()).get_results()).get_content();
+}
+
+/// Closes the inbox and fails each deferred call whose task has not ended
+/// it: nothing would apply the end it posts later.
+fn fail_deferred(vat: *Vat) void {
+    // Under the lock, so a task that ended its call first posted it before
+    // the close, and the actor applies it. A local server may end a call
+    // on the actor as completing one runs it, so completion waits.
+    vat.deferred_lock.lockUncancelable(vat.io);
+    vat.inbox.close(vat.io);
+    for (vat.promises) |*p| p.deferred_taken = p.deferred_held.swap(false, .acq_rel);
+    vat.deferred_lock.unlock(vat.io);
+    for (vat.promises, 0..) |*p, i| {
+        if (!p.deferred_taken) continue;
+        p.deferred_taken = false;
+        assert(p.state == .pending and p.route == .local);
+        assert(vat.deferred > 0);
+        vat.deferred -= 1;
+        vat.complete(@intCast(i), none, .init(.disconnected, "vat shut down"));
+        vat.promise_unref(@intCast(i));
+    }
 }
 
 fn finish_deferred(vat: *Vat, index: u32, failed: bool) void {
@@ -3099,6 +3139,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
         if (ctx.pipeline_slot != none) vat.slot_unref(ctx.pipeline_slot);
         if (ctx.deferred) {
             // The method kept the call and failed anyway: it may not finish it.
+            vat.promises[p_index].deferred_held.store(false, .release);
             vat.deferred -= 1;
             vat.promise_unref(p_index);
         }
