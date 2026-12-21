@@ -1105,6 +1105,8 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     assert(options.message_bytes_max % word_bytes == 0);
     assert(options.sessions_max > 0 and options.sessions_max < orphan_owner);
     assert(options.calls_max > 0 and options.caps_max > 0);
+    // A bootstrap's results carry one.
+    assert(options.caps_per_message_max > 0);
     vat.* = .{
         .allocator = gpa,
         .io = io,
