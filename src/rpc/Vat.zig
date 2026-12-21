@@ -1486,11 +1486,10 @@ fn slot_reader(vat: *Vat, index: u32) *layout.MessageReader {
     switch (slot.state) {
         .frame => {},
         .building => {
-            const count = slot.builder.segment_count();
-            assert(count <= slot.segments.len);
-            for (0..count) |i| slot.segments[i] = slot.builder.segment(i);
-            const segments = slot.segments[0..count];
-            slot.reader = layout.MessageReader.init(segments, vat.options.reader) catch
+            // See `slot_build`: one segment.
+            assert(slot.builder.segment_count() == 1);
+            slot.segments[0] = slot.builder.segment(0);
+            slot.reader = layout.MessageReader.init(slot.segments[0..1], vat.options.reader) catch
                 unreachable; // Built segments are whole words.
         },
         .free => unreachable,
