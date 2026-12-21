@@ -359,24 +359,32 @@ const SegmentAllocator = struct {
     }
 };
 
+/// A node of the capability graph. Tasks hold references to it; only the
+/// actor changes it or frees it.
 const ClientEntry = struct {
     generation: u32 = 0,
     refs: std.atomic.Value(u32) = .init(0),
+    /// Whether the node waits in `dropped`: a task released its last
+    /// reference. The actor frees it there, if no reference came back.
+    drop_queued: std.atomic.Value(bool) = .init(false),
     kind: Kind = .free,
     /// Whether a call went out through this client while it was a promise,
     /// which makes its resolution wait for an embargo.
     received_call: bool = false,
-    /// Whether the client is in `wire_pipelines`. Actor only.
-    listed: bool = false,
     embargo: ?struct { session: u16, index: u16 } = null,
     /// Calls held until the embargo lifts.
     queued: List = .{},
+    /// For a pipeline: its neighbors among the pipelines on its promise,
+    /// which resolve together when the promise completes. Actor only.
+    pipeline_prev: u32 = none,
+    pipeline_next: u32 = none,
 
     const Kind = union(enum) {
         free,
         broken: Failure,
         local: Server,
         import: struct { session: u16, import: u16 },
+        /// A capability in a promise's results, once they come.
         pipeline: struct { promise: u32, ops: Ops },
         /// A resolved promise. Holds a reference to its resolution.
         forward: u32,
@@ -417,6 +425,9 @@ const PromiseEntry = struct {
     canceled: bool = false,
     /// Calls on this promise's pipeline waiting for a local result.
     queued: List = .{},
+    /// The first of the pipeline clients on this promise: see
+    /// `ClientEntry.pipeline_next`.
+    pipelines: u32 = none,
 };
 
 const Question = struct {
@@ -483,7 +494,10 @@ const Session = struct {
 pub const Command = union(enum) {
     /// A call built in a slot, with its target and promise set.
     call: u32,
-    bootstrap: struct { session: u16, promise: Handle },
+    /// A bootstrap, and the pipeline client on its result to link.
+    bootstrap: struct { session: u16, promise: Handle, client: Client },
+    /// A pipeline client a task made, to link: see `pipeline_link`.
+    link: Client,
     drop_promise: Handle,
     /// Clients lost their last reference: see `dropped`.
     dropped,
@@ -546,14 +560,8 @@ inbox: Io.Queue(Command),
 /// so it holds them all and putting never waits: releasing a client is safe
 /// on the actor, which could deadlock waiting for room in its own inbox.
 dropped: Io.Queue(u32),
-/// Pipeline clients a peer's messages made, which resolve as soon as their
-/// promise does. A peer can make a result hold a pipeline on that same
-/// result; resolved lazily, the two would keep each other alive. Actor only.
-wire_pipelines: std.ArrayList(u32) = .empty,
 /// Called after `post`, for drivers that must wake their loop.
 wake: ?struct { ctx: *anyopaque, function: *const fn (ctx: *anyopaque) void } = null,
-/// Exports of promises, on every session, whose resolution is not sent yet.
-promise_exports_pending: u32 = 0,
 /// The bootstrap capability's client, made on first use and held by the vat.
 bootstrap_client: u32 = none,
 /// Whether waiting tasks may spin before they sleep. A driver whose actor
@@ -648,7 +656,6 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     vat.wakes = try a.alloc(Handle, options.promises_max);
     vat.inbox = .init(try a.alloc(Command, options.inbox_count));
     vat.dropped = .init(try a.alloc(u32, options.clients_max));
-    vat.wire_pipelines = try .initCapacity(a, options.clients_max);
     vat.sessions = try a.alloc(Session, options.sessions_max);
     for (vat.sessions) |*s| try vat.init_session(a, s);
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
@@ -769,7 +776,11 @@ pub fn apply(vat: *Vat, command: Command) void {
     defer vat.run_aborts();
     switch (command) {
         .call => |slot| vat.start_call(slot),
-        .bootstrap => |b| vat.start_bootstrap(b.session, b.promise.index),
+        .bootstrap => |b| {
+            vat.start_bootstrap(b.session, b.promise.index);
+            vat.link_posted(b.client);
+        },
+        .link => |c| vat.link_posted(c),
         .drop_promise => |h| {
             vat.check_promise(h);
             vat.promise_unref(h.index);
@@ -1151,9 +1162,12 @@ pub fn client_dup(vat: *Vat, c: Client) void {
 /// Drops a reference. Any task, the actor included.
 pub fn client_release(vat: *Vat, io: Io, c: Client) void {
     vat.check_client(c);
-    const before = vat.clients[c.index].refs.fetchSub(1, .acq_rel);
+    const e = &vat.clients[c.index];
+    const before = e.refs.fetchSub(1, .acq_rel);
     assert(before > 0);
     if (before > 1) return;
+    // Queued once: the actor may give it a reference again meanwhile.
+    if (e.drop_queued.swap(true, .acq_rel)) return;
     vat.dropped.putOneUncancelable(io, c.index) catch unreachable; // Never closed.
     // A full inbox needs no nudge: the actor drains `dropped` after every
     // batch of commands.
@@ -1168,7 +1182,10 @@ pub fn drain_dropped(vat: *Vat) void {
     while (true) {
         const n = vat.dropped.getUncancelable(vat.io, &batch, 0) catch unreachable;
         if (n == 0) return;
-        for (batch[0..n]) |index| vat.client_unref_zero(index);
+        for (batch[0..n]) |index| {
+            vat.clients[index].drop_queued.store(false, .release);
+            vat.client_maybe_free(index);
+        }
         vat.run_aborts();
     }
 }
@@ -1183,19 +1200,24 @@ fn client_unref(vat: *Vat, c: Client) void {
 fn client_unref_index(vat: *Vat, index: u32) void {
     const before = vat.clients[index].refs.fetchSub(1, .acq_rel);
     assert(before > 0);
-    if (before == 1) vat.client_unref_zero(index);
+    if (before == 1) vat.client_maybe_free(index);
 }
 
-/// A new reference, unless the last one is gone and the client waits in
-/// `dropped` to be freed. Actor only.
-fn client_try_dup(vat: *Vat, index: u32) ?Client {
-    const refs = &vat.clients[index].refs;
-    var n = refs.load(.monotonic);
-    while (n > 0) {
-        n = refs.cmpxchgWeak(n, n + 1, .monotonic, .monotonic) orelse
-            return vat.client_handle(index);
-    }
-    return null;
+/// A new reference to a node the actor has not freed, even one whose last
+/// reference a task just released: the actor frees only what has none
+/// when it looks. Actor only.
+fn client_revive(vat: *Vat, index: u32) Client {
+    assert(vat.clients[index].kind != .free);
+    _ = vat.clients[index].refs.fetchAdd(1, .monotonic);
+    return vat.client_handle(index);
+}
+
+/// Frees the node if nothing refers to it and it does not wait in
+/// `dropped`, where the actor looks again. Actor only.
+fn client_maybe_free(vat: *Vat, index: u32) void {
+    const e = &vat.clients[index];
+    if (e.refs.load(.acquire) > 0 or e.drop_queued.load(.acquire)) return;
+    vat.client_unref_zero(index);
 }
 
 fn client_dup_index(vat: *Vat, index: u32) Client {
@@ -1217,40 +1239,62 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     const e = &vat.clients[index];
     assert(e.kind == .free);
     assert(e.refs.load(.monotonic) == 0);
+    assert(!e.drop_queued.load(.monotonic));
     e.kind = kind;
     e.refs.store(1, .monotonic);
     e.received_call = false;
     e.embargo = null;
     e.queued = .{};
+    e.pipeline_prev = none;
+    e.pipeline_next = none;
 }
 
-fn unlist(vat: *Vat, index: u32) void {
-    if (!vat.clients[index].listed) return;
-    vat.clients[index].listed = false;
-    const list = vat.wire_pipelines.items;
-    const at = std.mem.indexOfScalar(u32, list, index).?;
-    _ = vat.wire_pipelines.swapRemove(at);
+/// Adds pipeline `index` to its promise's list, or resolves it now when
+/// the promise is done. Actor only, once per pipeline.
+fn pipeline_link(vat: *Vat, index: u32) void {
+    const pl = vat.clients[index].kind.pipeline;
+    const p = &vat.promises[pl.promise];
+    if (p.state == .done) return vat.resolve_pipeline(index);
+    const e = &vat.clients[index];
+    assert(e.pipeline_prev == none and e.pipeline_next == none);
+    assert(p.pipelines != index);
+    e.pipeline_next = p.pipelines;
+    if (p.pipelines != none) vat.clients[p.pipelines].pipeline_prev = index;
+    p.pipelines = index;
 }
 
-/// Resolves the pipeline clients a peer made on promise `p`, which is done.
-fn resolve_wire_pipelines(vat: *Vat, p: u32) void {
-    // Resolving one can free others, which reorders the list: start over
-    // after each.
-    outer: while (true) {
-        for (vat.wire_pipelines.items) |c| {
-            if (vat.clients[c].kind.pipeline.promise != p) continue;
-            vat.resolve_pipeline(c);
-            continue :outer;
-        }
+/// Takes pipeline `index` off its promise's list, if it is on it.
+fn pipeline_unlink(vat: *Vat, index: u32) void {
+    const e = &vat.clients[index];
+    const p = &vat.promises[e.kind.pipeline.promise];
+    if (e.pipeline_prev != none) {
+        vat.clients[e.pipeline_prev].pipeline_next = e.pipeline_next;
+    } else if (p.pipelines == index) {
+        p.pipelines = e.pipeline_next;
+    } else {
+        // Never linked: a task made it and released it before the actor
+        // linked it.
+        assert(e.pipeline_next == none);
         return;
     }
+    if (e.pipeline_next != none) vat.clients[e.pipeline_next].pipeline_prev = e.pipeline_prev;
+    e.pipeline_prev = none;
+    e.pipeline_next = none;
+}
+
+/// Promise `index` is done: every pipeline on it resolves.
+fn resolve_pipelines(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    assert(p.state == .done);
+    // Each resolution unlinks the head, and frees nothing on the list: a
+    // pipeline holds the promise, which holds the list.
+    while (p.pipelines != none) vat.resolve_pipeline(p.pipelines);
 }
 
 /// The last reference is gone: frees the entry and what it held.
 fn client_unref_zero(vat: *Vat, index: u32) void {
     const e = &vat.clients[index];
     assert(e.refs.load(.acquire) == 0);
-    vat.unlist(index);
     assert(e.queued.is_empty());
     assert(e.embargo == null);
     switch (e.kind) {
@@ -1258,12 +1302,22 @@ fn client_unref_zero(vat: *Vat, index: u32) void {
         .broken => {},
         .local => |server| if (server.vtable.release) |release| release(server.ptr),
         .import => |imp| vat.import_drop(imp.session, imp.import),
-        .pipeline => |pl| vat.promise_unref(pl.promise),
+        .pipeline => |pl| {
+            vat.pipeline_unlink(index);
+            vat.promise_unref(pl.promise);
+        },
         .forward => |next| vat.client_unref_index(next),
     }
     e.kind = .free;
     e.generation +%= 1;
     vat.client_free.putOneUncancelable(vat.io, index) catch unreachable;
+}
+
+/// Links a pipeline client a task made, unless it was released first.
+fn link_posted(vat: *Vat, c: Client) void {
+    const e = &vat.clients[c.index];
+    if (e.generation != c.generation or e.kind != .pipeline) return;
+    vat.pipeline_link(c.index);
 }
 
 /// A client for a server in this vat. Any task.
@@ -1284,6 +1338,7 @@ pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
     vat.post_uncancelable(io, .{ .bootstrap = .{
         .session = session,
         .promise = vat.promise_handle(p),
+        .client = vat.client_handle(index),
     } });
     return vat.client_handle(index);
 }
@@ -1294,6 +1349,9 @@ pub fn pipeline_client(vat: *Vat, io: Io, promise: Handle, ops: Ops) Error!Clien
     const index = vat.client_free.getOne(io) catch |err| return map_queue_error(err);
     vat.promise_ref(promise.index);
     vat.client_init(index, .{ .pipeline = .{ .promise = promise.index, .ops = ops } });
+    // Every use of the client is posted after this, so the actor links it
+    // first.
+    vat.post_uncancelable(io, .{ .link = vat.client_handle(index) });
     return vat.client_handle(index);
 }
 
@@ -1373,6 +1431,7 @@ fn promise_free_now(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
     assert(p.refs.load(.acquire) == 0);
     assert(p.route != .question or p.route.question.returned);
+    assert(p.pipelines == none);
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     p.state = .free;
@@ -1631,44 +1690,35 @@ fn start_call(vat: *Vat, index: u32) void {
 /// peer, or onto a queue until a promise resolves or an embargo lifts. The
 /// call's slot holds a reference to its target and to its promise.
 fn deliver(vat: *Vat, index: u32) void {
-    const slot = &vat.slots[index];
-    var at = slot.target.index;
-    // Each client on the way takes at most two steps: one to resolve it.
-    for (0..2 * vat.clients.len) |_| {
-        const e = &vat.clients[at];
-        if (e.embargo != null) return vat.list_push(&e.queued, index);
-        switch (e.kind) {
-            .free => unreachable,
-            .forward => |next| at = next,
-            .broken => |f| return vat.fail_call(index, f),
-            .local => |server| return vat.dispatch(server, index),
-            .import => |imp| {
-                e.received_call = true;
-                const id = vat.sessions[imp.session].imports[imp.import].export_id;
-                return vat.send_call(imp.session, index, .{ .imported = id });
-            },
-            .pipeline => |pl| {
-                const p = &vat.promises[pl.promise];
-                if (p.state == .done) {
-                    vat.resolve_pipeline(at);
-                    continue;
-                }
-                switch (p.route) {
-                    .question => |q| {
-                        e.received_call = true;
-                        const target: WireTarget = .{ .promised = .{
-                            .question = pl.promise,
-                            .ops = pl.ops,
-                        } };
-                        return vat.send_call(q.session, index, target);
-                    },
-                    .none, .local => return vat.list_push(&p.queued, index),
-                }
-            },
-        }
+    const at = vat.walk(vat.slots[index].target.index);
+    const e = &vat.clients[at];
+    if (e.embargo != null) return vat.list_push(&e.queued, index);
+    switch (e.kind) {
+        .free, .forward => unreachable,
+        .broken => |f| return vat.fail_call(index, f),
+        .local => |server| return vat.dispatch(server, index),
+        .import => |imp| {
+            e.received_call = true;
+            const id = vat.sessions[imp.session].imports[imp.import].export_id;
+            return vat.send_call(imp.session, index, .{ .imported = id });
+        },
+        .pipeline => |pl| {
+            const p = &vat.promises[pl.promise];
+            // Pipelines resolve as their promise completes.
+            assert(p.state != .done);
+            switch (p.route) {
+                .question => |q| {
+                    e.received_call = true;
+                    const target: WireTarget = .{ .promised = .{
+                        .question = pl.promise,
+                        .ops = pl.ops,
+                    } };
+                    return vat.send_call(q.session, index, target);
+                },
+                .none, .local => return vat.list_push(&p.queued, index),
+            }
+        },
     }
-    vat.break_cycle(slot.target.index);
-    vat.fail_call(index, vat.clients[slot.target.index].kind.broken);
 }
 
 /// Fails a call before it ran, and frees its slot.
@@ -1723,6 +1773,9 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
     slot.wire_target = target;
     slot.session = session;
     if (s.waiting.count > 0 or s.questions == vat.options.questions_max) {
+        // A call on a question's results keeps the question until it is
+        // sent: its `Finish` must not overtake the call.
+        if (target == .promised) vat.promise_ref(target.promised.question);
         return s.waiting.push(.{ .slot = index });
     }
     vat.send_call_now(session, index);
@@ -1736,7 +1789,11 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
         const next = s.waiting.peek() orelse return;
         if (next.* == .slot and s.questions == vat.options.questions_max) return;
         switch (s.waiting.pop()) {
-            .slot => |index| vat.send_call_now(session, index),
+            .slot => |index| {
+                const target = vat.slots[index].wire_target;
+                vat.send_call_now(session, index);
+                if (target == .promised) vat.promise_unref(target.promised.question);
+            },
             // Admitted when it was queued, so it has room now too.
             .record => |record| _ = vat.outbox_put(s, .{ .record = record }),
         }
@@ -1828,18 +1885,15 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
         vat.slot_unref(p.params);
         p.params = none;
     }
+    // Resolving the pipelines drops their references to the promise, and
+    // what follows finds them resolved.
+    vat.promise_ref(index);
+    defer vat.promise_unref(index);
+    vat.resolve_pipelines(index);
     if (p.answer != null) vat.send_return(index);
     vat.wake_later(index);
     vat.redeliver(&p.queued);
-    vat.resolve_exports(index);
-    // Resolving the pipelines drops their references to the promise.
-    const pipelined = vat.wire_pipelines.items.len > 0;
-    if (pipelined) {
-        vat.promise_ref(index);
-        vat.resolve_wire_pipelines(index);
-    }
     if (p.answer) |a| if (a.finished) vat.answer_end(index);
-    if (pipelined) vat.promise_unref(index);
 }
 
 /// The peer finished an answer and has its `Return`: frees the id.
@@ -2279,7 +2333,6 @@ fn export_unref(vat: *Vat, session: u16, id: u16, count: u32) void {
     assert(e.refs >= count);
     e.refs -= count;
     if (e.refs > 0) return;
-    if (e.promise and !e.resolved) vat.promise_exports_pending -= 1;
     const removed = s.export_ids.remove(e.client);
     assert(removed);
     vat.client_unref_index(e.client);
@@ -2415,11 +2468,7 @@ fn answer_client(
         vat.promise_unref(p);
         return error.Overloaded;
     };
-    // A pipeline on a promise that is done already resolves at first use.
-    if (vat.promises[p].state != .done) {
-        vat.clients[c].listed = true;
-        vat.wire_pipelines.appendAssumeCapacity(c);
-    }
+    vat.pipeline_link(c);
     return vat.client_handle(c);
 }
 
@@ -2431,15 +2480,9 @@ fn import_client(vat: *Vat, session: u16, id: u32, promise: bool) (Error || Viol
         const imp = &s.imports[i];
         imp.remote_refs = std.math.add(u32, imp.remote_refs, 1) catch
             return vat.violate("import reference count overflow");
-        if (vat.client_try_dup(imp.client)) |c| return c;
-        // Its client lost its last reference and waits in `dropped`: the
-        // import moves to a new client, and the old one has nothing left
-        // to drop. Without one, the old client's drop releases them all.
-        const c = vat.client_new(.{ .import = .{ .session = session, .import = i } }) orelse
-            return .{};
-        vat.clients[imp.client].kind = .{ .broken = .init(.disconnected, "released") };
-        imp.client = c;
-        return vat.client_handle(c);
+        // Its client may have lost its last reference, but the actor has not
+        // freed it, so it serves again.
+        return vat.client_revive(imp.client);
     }
     const i = s.import_free.pop() orelse {
         vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
@@ -2511,85 +2554,56 @@ fn unexport_descriptors(vat: *Vat, session: u16, list: anytype, count: u32) void
     }
 }
 
-/// Whether client `from` is `to` or leads to it, through forwards,
-/// embargoes, and done pipelines: an embargo holds calls but forwards them
-/// once it lifts, and a done pipeline becomes a forward to its target.
-/// A cycle anywhere on the way counts as leading to `to`, since forwarding
-/// into it would loop. Changes nothing, so it can guard the forwards that
-/// resolving makes; with it, no forward closes a cycle.
-fn forwards_to(vat: *Vat, from: u32, to: u32) bool {
-    // Tortoise and hare: `fast` takes two steps for each of `slow`'s, and
-    // meets it only on a cycle.
-    var slow = from;
-    var fast = from;
-    while (true) {
-        inline for (0..2) |_| {
-            if (fast == to) return true;
-            fast = vat.peek_next(fast) orelse return false;
-        }
-        slow = vat.peek_next(slow).?;
-        if (slow == fast) return true;
-    }
-}
-
-/// The client that calls to `at` go to next, without resolving anything:
-/// its forward, or the target of its done pipeline. Null at the end.
-fn peek_next(vat: *Vat, at: u32) ?u32 {
-    switch (vat.clients[at].kind) {
-        .forward => |next| return next,
-        .pipeline => |pl| {
-            const p = &vat.promises[pl.promise];
-            if (p.state != .done or p.failed) return null;
-            const c = vat.follow_ops(pl.promise, pl.ops) catch return null;
-            // The result slot keeps its own reference.
-            vat.client_unref(c);
-            if (c.is_null()) return null;
-            return c.index;
-        },
-        else => return null,
-    }
-}
-
-/// Client `index` is part of a cycle of forwards, which `forwards_to`
-/// keeps from forming: breaks it, so a walk ends there. Defense in depth,
-/// so that no wire input reaches a panic.
-fn break_cycle(vat: *Vat, index: u32) void {
-    const e = &vat.clients[index];
-    const kind = e.kind;
-    e.kind = .{ .broken = .init(.failed, "capability resolves to itself") };
-    switch (kind) {
-        .forward => |next| vat.client_unref_index(next),
-        .pipeline => |pl| vat.promise_unref(pl.promise),
-        else => {},
-    }
-}
-
-/// The client `index` resolves to, following forwards but stopping at an
-/// embargo, which keeps a resolved promise a promise until it lifts.
-fn final_client(vat: *Vat, index: u32) u32 {
+/// The node calls to `index` go to: the end of its forwards, or the first
+/// embargo on the way, which keeps a resolved promise a promise until it
+/// lifts. Forwards never form a cycle: `link` refuses one.
+fn walk(vat: *Vat, index: u32) u32 {
     var at = index;
-    // Each client on the way takes at most two steps: one to resolve it.
-    for (0..2 * vat.clients.len) |_| {
+    for (0..vat.clients.len) |_| {
         const e = &vat.clients[at];
         if (e.embargo != null) return at;
         switch (e.kind) {
             .forward => |next| at = next,
-            .pipeline => |pl| {
-                if (vat.promises[pl.promise].state != .done) return at;
-                vat.resolve_pipeline(at);
-            },
+            .free => unreachable,
             else => return at,
         }
     }
-    vat.break_cycle(index);
-    return index;
+    unreachable;
+}
+
+/// Whether node `from` is `to` or forwards to it, through embargoes too:
+/// one forwards its calls once it lifts.
+fn leads_to(vat: *Vat, from: u32, to: u32) bool {
+    var at = from;
+    for (0..vat.clients.len) |_| {
+        if (at == to) return true;
+        switch (vat.clients[at].kind) {
+            .forward => |next| at = next,
+            else => return false,
+        }
+    }
+    unreachable;
+}
+
+/// Resolves node `index` to `target`, whose reference it takes, unless
+/// `target` leads back to it: the node then breaks instead. The one place
+/// a forward is made, so no forward closes a cycle. Returns whether it
+/// linked.
+fn link(vat: *Vat, index: u32, target: u32) bool {
+    if (vat.leads_to(target, index)) {
+        vat.client_unref_index(target);
+        vat.clients[index].kind = .{ .broken = .init(.failed, "capability resolves to itself") };
+        return false;
+    }
+    vat.clients[index].kind = .{ .forward = target };
+    return true;
 }
 
 /// How a message to `session` names `c`, exporting it if the peer does not
 /// host it.
 fn descriptor(vat: *Vat, session: u16, c: Client) Error!Descriptor {
     if (c.is_null()) return .none;
-    const at = vat.final_client(c.index);
+    const at = vat.walk(c.index);
     const e = &vat.clients[at];
     if (e.embargo != null) return vat.export_descriptor(session, at, true);
     switch (e.kind) {
@@ -2636,7 +2650,6 @@ fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u16 {
     _ = vat.client_dup_index(index);
     s.exports[id] = .{ .client = index, .refs = 1, .promise = promise };
     s.export_ids.putAssumeCapacity(index, id);
-    if (promise) vat.promise_exports_pending += 1;
     return id;
 }
 
@@ -2667,47 +2680,40 @@ fn follow_ops(vat: *Vat, p_index: u32, ops: Ops) Error!Client {
 fn resolve_pipeline(vat: *Vat, index: u32) void {
     const e = &vat.clients[index];
     const pl = e.kind.pipeline;
-    vat.unlist(index);
+    vat.pipeline_unlink(index);
     const p = &vat.promises[pl.promise];
     assert(p.state == .done);
+    // The promise's reference goes at the end, or with the embargo.
+    defer if (e.embargo == null) vat.promise_unref(pl.promise);
+    defer if (e.embargo == null) vat.export_resolved(index);
     if (p.failed) {
         e.kind = .{ .broken = p.failure };
-        return vat.promise_unref(pl.promise);
+        return;
     }
     const c = vat.follow_ops(pl.promise, pl.ops) catch |err| {
         e.kind = .{ .broken = .from_error(err) };
-        return vat.promise_unref(pl.promise);
+        return;
     };
     if (c.is_null()) {
         e.kind = .{ .broken = .init(.failed, "pipelined capability is null") };
-        return vat.promise_unref(pl.promise);
+        return;
     }
     // A peer can answer with a capability that leads back to this pipeline.
-    if (vat.forwards_to(c.index, index)) {
-        vat.client_unref(c);
-        e.kind = .{ .broken = .init(.failed, "pipelined capability resolves to itself") };
-        return vat.promise_unref(pl.promise);
-    }
-    // A forward never leads to a pipeline whose promise is done, which
-    // could hold the result that holds this client.
-    _ = vat.final_client(c.index);
-    e.kind = .{ .forward = c.index };
-    const route = p.route;
-    if (e.received_call) switch (route) {
+    if (!vat.link(index, c.index)) return;
+    if (e.received_call) switch (p.route) {
         .question => |q| if (!vat.reaches_session(c.index, q.session)) {
             const target: WireTarget = .{ .promised = .{ .question = pl.promise, .ops = pl.ops } };
             // The embargo keeps the promise, and so its question, open.
-            if (vat.start_embargo(q.session, index, pl.promise, target)) return;
+            _ = vat.start_embargo(q.session, index, pl.promise, target);
         },
         .none, .local => {},
     };
-    vat.promise_unref(pl.promise);
 }
 
 /// Whether calls to client `index` travel over `session`, the same path as
 /// calls made before it resolved.
 fn reaches_session(vat: *Vat, index: u32, session: u16) bool {
-    const at = vat.final_client(index);
+    const at = vat.walk(index);
     return switch (vat.clients[at].kind) {
         .import => |imp| imp.session == session,
         .pipeline => |pl| switch (vat.promises[pl.promise].route) {
@@ -2779,7 +2785,7 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
 /// Where a capability the peer resolved into one of its own lives on the
 /// peer, for reflecting a disembargo there.
 fn loopback_target(vat: *Vat, session: u16, index: u32) ?WireTarget {
-    const at = vat.final_client(index);
+    const at = vat.walk(index);
     switch (vat.clients[at].kind) {
         .import => |imp| if (imp.session == session) {
             return .{ .imported = vat.sessions[session].imports[imp.import].export_id };
@@ -2810,8 +2816,8 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     const i = s.import_ids.get(id) orelse return vat.client_unref(resolution);
     const imp = s.imports[i];
     const index = imp.client;
-    // So does one whose client was released and waits to be freed.
-    const held = vat.client_try_dup(index) orelse return vat.client_unref(resolution);
+    // Held while it changes, even if a task just released it.
+    const held = vat.client_revive(index);
     defer vat.client_unref(held);
     if (!imp.promise) {
         vat.client_unref(resolution);
@@ -2819,12 +2825,10 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     }
     // A promise cannot resolve to itself, directly or through others: the
     // forward would loop.
-    if (!resolution.is_null() and vat.forwards_to(resolution.index, index)) {
+    if (!resolution.is_null() and vat.leads_to(resolution.index, index)) {
         vat.client_unref(resolution);
         return vat.violate("promise resolved to itself");
     }
-    // As in `resolve_pipeline`.
-    if (!resolution.is_null()) _ = vat.final_client(resolution.index);
     assert(s.state == .open);
     const e = &vat.clients[index];
     if (failure) |f| {
@@ -2832,7 +2836,7 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     } else if (resolution.is_null()) {
         e.kind = .{ .broken = .init(.failed, "promise resolved to null") };
     } else {
-        e.kind = .{ .forward = resolution.index };
+        assert(vat.link(index, resolution.index));
         if (e.received_call and !vat.reaches_session(resolution.index, session)) {
             _ = vat.start_embargo(session, index, none, .{ .imported = id });
         }
@@ -2842,46 +2846,13 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     if (e.embargo == null) vat.export_resolved(index);
 }
 
-/// Promise `index` finished: pipeline clients on it that this vat exported
-/// as promises resolve.
-fn resolve_exports(vat: *Vat, p_index: u32) void {
-    // Most vats export no promises, and skip the scan.
-    if (vat.promise_exports_pending == 0) return;
-    for (vat.sessions) |*s| {
-        if (s.state != .open) continue;
-        for (s.exports) |*x| {
-            if (x.refs == 0 or !x.promise or x.resolved) continue;
-            switch (vat.clients[x.client].kind) {
-                .pipeline => |pl| if (pl.promise == p_index) vat.resolve_pipeline(x.client),
-                else => {},
-            }
-        }
-    }
-    for (vat.sessions, 0..) |*s, si| {
-        if (s.state != .open) continue;
-        for (s.exports, 0..) |*x, id| {
-            if (x.refs == 0 or !x.promise or x.resolved) continue;
-            const e = &vat.clients[x.client];
-            if (e.embargo != null) continue;
-            // Only a pipeline that resolved: an import promise exported
-            // elsewhere resolves when its own peer says so.
-            switch (e.kind) {
-                .forward, .broken => vat.send_resolve(@intCast(si), @intCast(id)),
-                else => {},
-            }
-        }
-    }
-}
-
 /// Client `index` resolved: exports of it as a promise tell their peers.
 fn export_resolved(vat: *Vat, index: u32) void {
-    if (vat.promise_exports_pending == 0) return;
     for (vat.sessions, 0..) |*s, si| {
         if (s.state != .open) continue;
-        for (s.exports, 0..) |*x, id| {
-            if (x.refs == 0 or x.client != index or !x.promise or x.resolved) continue;
-            vat.send_resolve(@intCast(si), @intCast(id));
-        }
+        const id = s.export_ids.get(index) orelse continue;
+        const x = &s.exports[id];
+        if (x.promise and !x.resolved) vat.send_resolve(@intCast(si), id);
     }
 }
 
@@ -2889,8 +2860,7 @@ fn send_resolve(vat: *Vat, session: u16, id: u16) void {
     const x = &vat.sessions[session].exports[id];
     assert(x.promise and !x.resolved);
     x.resolved = true;
-    vat.promise_exports_pending -= 1;
-    const index = vat.final_client(x.client);
+    const index = vat.walk(x.client);
     const to: @FieldType(@FieldType(Record, "resolve"), "to") = switch (vat.clients[index].kind) {
         .broken => |f| .{ .failure = f },
         else => if (vat.descriptor(session, vat.client_handle(index))) |d|
@@ -2947,7 +2917,11 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     }
     while (s.waiting.count > 0) {
         switch (s.waiting.pop()) {
-            .slot => |index| vat.fail_call(index, failure),
+            .slot => |index| {
+                const target = vat.slots[index].wire_target;
+                vat.fail_call(index, failure);
+                if (target == .promised) vat.promise_unref(target.promised.question);
+            },
             .record => {},
         }
     }
@@ -2975,7 +2949,6 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     }
     for (s.exports) |*x| {
         if (x.refs == 0) continue;
-        if (x.promise and !x.resolved) vat.promise_exports_pending -= 1;
         const client = x.client;
         x.* = .{};
         vat.client_unref_index(client);
