@@ -1629,7 +1629,8 @@ fn test_pipelines_resolved_to_each_other(driver: Driver) !void {
 /// cap tables over the limit, floods of bootstraps, and stretches where
 /// the peer reads nothing, so the vat's tight tables and control slots run
 /// out mid-message. The vat must never panic or hang: after each run it
-/// still answers a `Bootstrap`, or it aborted.
+/// still answers a `Bootstrap`, or it aborted, and once the connection
+/// ends it holds nothing for it.
 fn test_fuzz(driver: Driver) !void {
     try fuzz(driver, 0, fuzz_runs);
 }
@@ -1639,24 +1640,34 @@ const fuzz_runs = 200;
 fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
     const io = testing.io;
     const steps_per_run = 64;
-    var options = Pair.options;
-    options.questions_max = 4;
-    options.answers_max = 4;
-    options.imports_max = 4;
-    options.exports_max = 4;
-    options.embargoes_max = 2;
-    options.caps_per_message_max = 16;
     for (seed_first..seed_first + runs) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        // Tight tables, different for each run, so that some messages
+        // overflow them. The bootstrap keeps one answer.
+        var options = Pair.options;
+        options.questions_max = 1 + random.uintLessThan(u16, 4);
+        options.answers_max = 2 + random.uintLessThan(u16, 3);
+        options.imports_max = 1 + random.uintLessThan(u16, 4);
+        options.exports_max = 1 + random.uintLessThan(u16, 4);
+        options.embargoes_max = 1 + random.uintLessThan(u16, 2);
+        // Up to 64, so one message can carry more new imports than the
+        // vat has control slots to release them with.
+        options.caps_per_message_max = 4 + random.uintLessThan(u16, 61);
         var r: RawMoreStuff = undefined;
         try r.init(io, driver, options);
         defer r.deinit(io);
-        var f: Fuzzer = .{ .r = &r, .io = io, .random = prng.random(), .options = options };
+        var f: Fuzzer = .{ .r = &r, .io = io, .random = random, .options = options };
         for (0..steps_per_run) |_| {
             f.step() catch break;
             if (f.closed) break;
         }
         if (!f.closed) f.sync() catch {};
+        // Only its bootstrap may stay, once the server lets go of what
+        // `hold` gave it.
+        r.impl.held.release(io);
+        r.impl.held = .{};
+        try expect_freed_on_disconnect(io, &r.raw, 1);
     }
 }
 
@@ -1671,6 +1682,11 @@ const Fuzzer = struct {
     vat_asked: Ids = .{},
     /// Promise ids this peer sent the vat.
     promised: Ids = .{},
+    /// Calls that echo a capability of this peer back, and calls
+    /// pipelined on a question: the vat forwards calls on the first to
+    /// this peer, and answers naming the second can form cycles.
+    echoes: Ids = .{},
+    pipelined: Ids = .{},
     next_question: u32 = 1,
     next_probe: u32 = 10_000,
     /// Steps left without reading the vat's messages.
@@ -1722,6 +1738,7 @@ const Fuzzer = struct {
             0...23 => try f.call(),
             24...37 => if (f.vat_asked.take(random)) |q| try f.answer(q) else try f.call(),
             38...45 => if (f.asked.take(random)) |q| {
+                f.forget(q);
                 try raw.send_finish(f.io, q, random.boolean());
             },
             46...51 => if (f.promised.pick(random)) |id| {
@@ -1753,14 +1770,78 @@ const Fuzzer = struct {
                 }
             },
             57...59 => f.deaf = 1 + random.uintLessThan(u32, 16),
-            62 => try f.answer_random(),
-            else => try f.call_random(),
+            62 => if (random.boolean()) try f.answer_random() else try f.call_random(),
+            63 => try f.cross(),
+            else => unreachable,
         }
         if (f.deaf > 0) {
             f.deaf -= 1;
         } else {
             try f.sync();
         }
+    }
+
+    /// The shape behind the pipeline-cycle bugs, with random choices: the
+    /// vat echoes a capability of this peer, two calls pipelined on it go
+    /// back to this peer, which answers each with a pipeline on one of the
+    /// two (crosswise or on itself), may finish one, and calls the other.
+    fn cross(f: *Fuzzer) !void {
+        const random = f.random;
+        const raw = &f.r.raw;
+        const echo = f.next_question;
+        const a = echo + 1;
+        const b = echo + 2;
+        f.next_question += 3;
+        try raw.send_call(f.io, &f.r.minter, .{
+            .question = echo,
+            .target = f.r.bootstrap,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = random.uintLessThan(u32, id_max) }},
+        });
+        f.asked.add(echo);
+        for ([_]u32{ a, b }) |q| {
+            try raw.send_call(f.io, &f.r.minter, .{
+                .question = q,
+                .target = f.r.bootstrap,
+                .promised = echo,
+                .interface_id = MoreStuff.type_id,
+                .method_id = MoreStuff.Methods.echo.id,
+            });
+            f.asked.add(q);
+        }
+        const before = f.vat_asked.len;
+        try f.sync();
+        if (f.closed or f.vat_asked.len < before + 2) return;
+        const x = f.vat_asked.items[before];
+        const y = f.vat_asked.items[before + 1];
+        f.vat_asked.len = before;
+        const self = random.uintLessThan(u8, 4) == 0;
+        try raw.send_return_cap(f.io, &f.r.minter, x, .{ .receiver_answer = if (self) a else b });
+        if (random.boolean()) {
+            f.asked.remove(b);
+            try raw.send_finish(f.io, b, true);
+        }
+        // Or with a cap table of new imports, more than the vat holds.
+        if (random.uintLessThan(u8, 3) == 0) return f.answer_with_imports(y);
+        try raw.send_return_cap(f.io, &f.r.minter, y, .{ .receiver_answer = a });
+        const q = f.next_question;
+        f.next_question += 1;
+        try raw.send_call(f.io, &f.r.minter, .{
+            .question = q,
+            .target = f.r.bootstrap,
+            .promised = a,
+            .promised_field = null,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+        });
+        f.asked.add(q);
+    }
+
+    /// Question `q` is finished: nothing names it any more.
+    fn forget(f: *Fuzzer, q: u32) void {
+        f.echoes.remove(q);
+        f.pipelined.remove(q);
     }
 
     /// A capability for a message: one of this peer's, one of the vat's,
@@ -1770,7 +1851,8 @@ const Fuzzer = struct {
         return switch (random.uintLessThan(u2, 3)) {
             0 => .{ .sender_hosted = random.uintLessThan(u32, id_max) },
             1 => .{ .receiver_hosted = f.r.bootstrap },
-            else => .{ .receiver_answer = f.asked.pick(random) orelse 0 },
+            else => .{ .receiver_answer = f.pipelined.pick(random) orelse
+                f.asked.pick(random) orelse 0 },
         };
     }
 
@@ -1782,9 +1864,17 @@ const Fuzzer = struct {
             MoreStuff.Methods.call_held.id,
             MoreStuff.Methods.get_held.id,
         };
-        const promised = if (random.boolean()) f.asked.pick(random) else null;
+        const promised = switch (random.uintLessThan(u2, 3)) {
+            0 => null,
+            1 => f.asked.pick(random),
+            else => f.echoes.pick(random) orelse f.asked.pick(random),
+        };
+        const method = if (random.boolean())
+            MoreStuff.Methods.echo.id
+        else
+            methods[random.uintLessThan(usize, methods.len)];
         // Promises take ids of their own, so no id is sent as both.
-        const promise = random.boolean();
+        const promise = random.uintLessThan(u2, 3) == 0;
         const cap_id = random.uintLessThan(u32, id_max) + @as(u32, if (promise) id_max else 0);
         if (promise) f.promised.add(cap_id);
         const q = f.next_question;
@@ -1795,7 +1885,7 @@ const Fuzzer = struct {
             .promised = promised,
             .promised_field = if (random.boolean()) 0 else null,
             .interface_id = MoreStuff.type_id,
-            .method_id = methods[random.uintLessThan(usize, methods.len)],
+            .method_id = method,
             .caps = switch (random.uintLessThan(u2, 3)) {
                 0 => &.{},
                 else => if (promise)
@@ -1806,6 +1896,8 @@ const Fuzzer = struct {
             .yourself = random.uintLessThan(u8, 8) == 0,
         });
         f.asked.add(q);
+        if (promised != null) f.pipelined.add(q);
+        if (method == MoreStuff.Methods.echo.id) f.echoes.add(q);
     }
 
     /// A call with random ids, which the vat most likely rejects.
@@ -1820,6 +1912,28 @@ const Fuzzer = struct {
         });
     }
 
+    /// Answers `q` with up to the most caps a message may carry, mostly new
+    /// imports, so the vat's import table and its releases overflow.
+    fn answer_with_imports(f: *Fuzzer, q: u32) !void {
+        const random = f.random;
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(q);
+        const count = random.uintAtMost(u32, f.options.caps_per_message_max);
+        const caps = try (try ret.init_results()).init_cap_table(count);
+        for (0..count) |i| {
+            const d = caps.get(@intCast(i));
+            const at: u32 = @intCast(100 + i);
+            switch (random.uintLessThan(u3, 6)) {
+                0 => d.set_sender_promise(at),
+                1 => d.set_receiver_hosted(f.r.bootstrap),
+                else => d.set_sender_hosted(at),
+            }
+        }
+        try f.r.raw.send_message(f.io, &msg);
+    }
+
     /// A return for a question the vat may not have asked.
     fn answer_random(f: *Fuzzer) !void {
         try f.answer(f.random.uintLessThan(u32, id_max));
@@ -1829,26 +1943,17 @@ const Fuzzer = struct {
     fn answer(f: *Fuzzer, q: u32) !void {
         const random = f.random;
         const raw = &f.r.raw;
-        if (random.boolean()) return raw.send_return_cap(f.io, &f.r.minter, q, f.descriptor());
+        switch (random.uintLessThan(u2, 3)) {
+            0 => return raw.send_return_cap(f.io, &f.r.minter, q, f.descriptor()),
+            1 => return f.answer_with_imports(q),
+            else => {},
+        }
         var msg: capnp.MessageBuilder = .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(q);
         switch (random.int(u2)) {
-            0 => {
-                // A cap table up to a few entries over the limit.
-                const count = random.uintAtMost(u32, f.options.caps_per_message_max + 2);
-                const caps = try (try ret.init_results()).init_cap_table(count);
-                for (0..count) |i| {
-                    const d = caps.get(@intCast(i));
-                    const at = random.uintLessThan(u32, 4 * id_max);
-                    switch (random.uintLessThan(u2, 3)) {
-                        0 => d.set_sender_hosted(at),
-                        1 => d.set_sender_promise(at),
-                        else => d.set_receiver_hosted(at % id_max),
-                    }
-                }
-            },
+            0 => return f.answer_with_imports(q),
             1 => try (try ret.init_exception()).set_reason("fuzz"),
             2 => ret.set_canceled(),
             3 => ret.set_take_from_other_question(f.asked.pick(random) orelse q),
@@ -1897,6 +2002,8 @@ const Fuzzer = struct {
                     return;
                 },
                 .call => f.vat_asked.add((try root.get_call()).get_question_id()),
+                // A question the vat finished needs no answer any more.
+                .finish => f.vat_asked.remove((try root.get_finish()).get_question_id()),
                 .bootstrap => f.vat_asked.add((try root.get_bootstrap()).get_question_id()),
                 .@"return" => {
                     const ret = try root.get_return();
@@ -1905,7 +2012,10 @@ const Fuzzer = struct {
                         return raw.send_finish(f.io, probe, true);
                     }
                     // A question the vat rejected needs no `Finish`.
-                    if (ret.get_no_finish_needed()) f.asked.remove(ret.get_answer_id());
+                    if (ret.get_no_finish_needed()) {
+                        f.asked.remove(ret.get_answer_id());
+                        f.forget(ret.get_answer_id());
+                    }
                 },
                 else => {},
             }
