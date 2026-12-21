@@ -655,6 +655,14 @@ pub const ListReader = struct {
         };
     }
 
+    /// Element `i` for copying and sizing, which as in C++ spend no level
+    /// on the element: only reading it as a struct does.
+    fn element(self: ListReader, i: u32) StructReader {
+        var s = self.get_struct(i);
+        s.nesting = self.nesting;
+        return s;
+    }
+
     pub fn read_data(self: ListReader, comptime T: type, i: u32) T {
         if (self.data_bits < @bitSizeOf(T)) return 0;
         return read_scalar(T, self.seg, self.elem_bit(i) / 8, 0);
@@ -1214,7 +1222,7 @@ pub const PointerBuilder = struct {
                 const lb = try self.init_struct_list(src.len, @intCast(data_words), size.ptr_count);
                 for (0..src.len) |i| {
                     const e: u32 = @intCast(i);
-                    try copy_element(lb.get_struct(e), src.get_struct(e), size, canonical);
+                    try copy_element(lb.get_struct(e), src.element(e), size, canonical);
                 }
             },
             .pointer => {
@@ -1332,7 +1340,7 @@ pub fn total_size(p: PointerReader) Error!u64 {
     var n: u64 = words_for_bits(@as(u64, l.len) * l.step_bits);
     if (l.elem == .inline_composite) n += 1;
     if (l.ptr_count > 0) for (0..l.len) |i| {
-        const e = l.get_struct(@intCast(i));
+        const e = l.element(@intCast(i));
         for (0..e.ptr_count) |j| n += try total_size(e.get_pointer(@intCast(j)));
     };
     return n;

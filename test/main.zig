@@ -874,3 +874,39 @@ test "a message moved after get_root still reads" {
     }
     try check_all_types(root);
 }
+
+/// A root struct whose pointer holds `depth` nested lists: pointer lists
+/// (`List(List(...(Text)))`), or struct lists whose struct points at the next.
+fn nested_lists(mb: *capnp.MessageBuilder, structs: bool, depth: u32) !void {
+    const root = try (try mb.root_pointer()).init_struct(0, 1);
+    var p = root.get_pointer(0);
+    for (0..depth) |_| {
+        if (structs) {
+            p = (try p.init_struct_list(1, 0, 1)).get_struct(0).get_pointer(0);
+        } else {
+            p = (try p.init_list(.pointer, 1)).get_pointer(0);
+        }
+    }
+    try p.set_text("x");
+}
+
+// C++ totalSize and copying pass a list's nesting limit to its elements'
+// pointers: they spend one level per list, as reading pointer lists does.
+test "limits: canonicalize spends one nesting level per list, as in C++" {
+    const cases = [_]struct { structs: bool, depth: u32, nesting: u32 }{
+        .{ .structs = false, .depth = 40, .nesting = 64 },
+        .{ .structs = false, .depth = 3, .nesting = 5 },
+        .{ .structs = true, .depth = 3, .nesting = 5 },
+    };
+    for (cases) |c| {
+        var mb = capnp.MessageBuilder.init(gpa);
+        defer mb.deinit();
+        try nested_lists(&mb, c.structs, c.depth);
+        const bytes = try frame(&mb);
+        defer gpa.free(bytes);
+        var r: std.Io.Reader = .fixed(bytes);
+        var msg = try capnp.read_message(gpa, &r, .{ .nesting_limit = c.nesting });
+        defer msg.deinit();
+        try testing.expect(try msg.reader.is_canonical(gpa));
+    }
+}
