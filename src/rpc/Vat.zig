@@ -739,12 +739,14 @@ fn index_count(count: u64) u32 {
     return @intCast(count);
 }
 
-/// Records a session may have unwritten, beyond its slots: one finish or
-/// return per call each way, one release per import, one resolve per
-/// export, one disembargo per embargo of either share, and a few more. Records past these
-/// come from a peer that sends faster than it reads, which aborts.
+/// Records a session may have unwritten, beyond its slots, from a peer
+/// that reads: a return and a finish per call each way, a release per
+/// import and a resolve per export, a disembargo per embargo of either
+/// share, a reflection of each disembargo of a peer with as many
+/// embargoes as this vat, and a few more: 6C + 2K + 4. Records past these come from a peer
+/// that sends faster than it reads, which aborts.
 fn records_per_session(o: Options) u32 {
-    return 4 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4;
+    return 6 * @as(u32, o.calls_max) + 2 * @as(u32, o.caps_max) + 4;
 }
 
 /// Entries a session's outbox and waiting list can hold: records are
@@ -3263,8 +3265,9 @@ fn reflect(vat: *Vat, session: u16, at: u32, id: u32) bool {
 /// `rpc.c++` keeps one pipeline client per answer, the first such node
 /// starts the embargo and later ones on the same path forward to it.
 /// These embargoes have their own share of the far session's, `calls_max`;
-/// past it, calls go on unordered, which only the peer that asked for
-/// them sees.
+/// past it, calls through the path go on unordered. Any holder of the path
+/// may see that: the peer that asked, a local server, or a third peer it
+/// handed the path to. The far peer is never aborted for it.
 fn embargo_forwarded(vat: *Vat, session: u16, index: u32, p: u32, ops: Ops) void {
     const promise = &vat.promises[p];
     if (promise.state != .done or promise.failed or promise.route != .question) return;
