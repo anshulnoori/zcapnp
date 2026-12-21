@@ -530,16 +530,12 @@ fn default_name(g: *Generator, f: Field.Reader) Error![]const u8 {
 
 /// Encodes the pointer in `p` as a single-segment message whose root is it.
 fn encode_pointer(g: *Generator, p: capnp.PointerReader) Error![]const u8 {
-    var words: u32 = 1024;
-    while (true) {
-        var mb = capnp.MessageBuilder.init(g.arena);
-        mb.next_size = words;
-        try (try mb.root_pointer()).copy_from(p);
-        if (mb.segment_count() == 1) return mb.segment(0);
-        // Too big for one segment: retry with room for all of it.
-        words = 0;
-        for (0..mb.segment_count()) |i| words += @intCast(mb.segment(i).len / 8);
-    }
+    var mb = capnp.MessageBuilder.init(g.arena);
+    // The root pointer and every object, so one segment holds them all.
+    mb.next_size = @intCast(try capnp.total_size(p) + 1);
+    try (try mb.root_pointer()).copy_from(p);
+    assert(mb.segment_count() == 1);
+    return mb.segment(0);
 }
 
 fn bytes_literal(g: *Generator, bytes: []const u8) Error![]const u8 {
