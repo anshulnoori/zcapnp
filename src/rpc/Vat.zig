@@ -2213,6 +2213,26 @@ fn redeliver(vat: *Vat, list: *List) void {
     }
 }
 
+/// Redelivers `list` as `redeliver` does, but a call whose caller canceled
+/// it fails instead of starting, as `rpc.c++` drops a canceled answer's
+/// call before it runs.
+fn redeliver_uncanceled(vat: *Vat, list: *List) void {
+    var at = list.head;
+    list.* = .{};
+    var count: u32 = 0;
+    while (at != none) : (count += 1) {
+        assert(count < vat.slots.len + vat.probes.len);
+        const at_next = vat.next_of(at);
+        const next = at_next.*;
+        at_next.* = none;
+        vat.queue_of(at).* = null;
+        const canceled = at < vat.slots.len and
+            @atomicLoad(bool, &vat.promises[vat.slots[at].promise.index].canceled, .monotonic);
+        if (canceled) vat.fail_call(at, .init(.failed, "canceled")) else vat.deliver(at);
+        at = next;
+    }
+}
+
 fn list_push(vat: *Vat, list: *List, index: u32) void {
     assert(vat.next_of(index).* == none);
     if (list.tail == none) {
@@ -2285,7 +2305,7 @@ fn stream_send(vat: *Vat, at: u32, index: u32) bool {
 /// connection's questions, so other calls can go on.
 fn stream_room(vat: *Vat, at: u32) bool {
     const w = &vat.clients[at].stream;
-    if (w.calls > @max(1, vat.options.calls_max / 2)) return false;
+    if (w.calls >= @max(1, vat.options.calls_max / 2)) return false;
     return w.bytes <= w.bytes_max or w.bytes < stream_window_bytes + w.bytes_max;
 }
 
@@ -2325,7 +2345,7 @@ fn stream_ended(vat: *Vat, index: u32) void {
                 vat.promise_ref(index);
                 e.stream.failed = index;
             }
-            vat.redeliver(&e.queued);
+            vat.redeliver_uncanceled(&e.queued);
         },
         .window => {
             // The window is where the node leads now.

@@ -4609,15 +4609,14 @@ fn test_violation_among_held_calls_aborts(driver: Driver) !void {
     try expect_abort(&raw);
     const vat = &raw.node.vat;
     while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
-    // The calls the vat took before the abort still run, canceled, one at
-    // a time behind the stream call running.
+    // Only the call running at the abort still holds its server. The calls
+    // queued behind it fail without running once it ends, as in C++.
     var ran: u32 = 0;
     while (impl.running()) : (ran += 1) {
         impl.fulfill(io);
         _ = try vat.sync(io);
     }
-    // Calls 2 to `calls_max`, and the held call let in before the violation.
-    try testing.expectEqual(Pair.options.calls_max, ran);
+    try testing.expectEqual(1, ran);
     const u = try vat.sync(io);
     const freed: rpc.Vat.Usage = .{
         .clients = 1,
@@ -4951,7 +4950,8 @@ fn test_streaming_over_a_chain(driver: Driver) !void {
     const cap = try client.bootstrap(io, client_session);
     promise.resolver.resolve(io, cap);
     cap.release(io);
-    try sender.wait_sent(io, window);
+    // The last call fills the window, so its sender waits.
+    try sender.wait_sent(io, window - 1);
     var finish = try (try promise.client.finish_stream(io)).send(io);
     defer finish.deinit(io);
 
@@ -4990,7 +4990,8 @@ fn test_streaming_then_unwrap(driver: Driver) !void {
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
     try tasks.concurrent(io, StreamSender.run, .{ &sender, io });
-    try sender.wait_sent(io, window);
+    // The last call fills the window, so its sender waits.
+    try sender.wait_sent(io, window - 1);
 
     var unwrap: Unwrap = .{ .cap = cap.raw };
     try tasks.concurrent(io, Unwrap.run, .{ &unwrap, io });
@@ -5022,6 +5023,7 @@ fn expect_finish(io: Io, cap: Streaming.Client) !void {
 /// "Streaming over RPC" in `rpc-twoparty-test.c++`: the sender goes on
 /// while the stream calls in flight fit the window, here half the
 /// connection's questions, and one more each time the server finishes one.
+/// The call that fills the window goes out, and its sender waits.
 fn test_streaming_over_rpc(driver: Driver) !void {
     const io = testing.io;
     var impl: TestStreamingImpl = .{};
@@ -5036,22 +5038,22 @@ fn test_streaming_over_rpc(driver: Driver) !void {
     try tasks.concurrent(io, StreamSender.run, .{ &sender, io });
 
     const window = Pair.options.calls_max / 2;
-    try sender.wait_sent(io, window);
+    try sender.wait_sent(io, window - 1);
     try settle(io, &pair, 1);
-    // The next call went out too, and its sender waits.
-    try testing.expectEqual(window, sender.sent.load(.acquire));
+    // The call that filled the window went out, and its sender waits.
+    try testing.expectEqual(window - 1, sender.sent.load(.acquire));
     for (0..50) |n| {
         const i: u32 = @intCast(n);
         try testing.expectEqual(i + 1, impl.i_sum);
         impl.i_sum = 0;
         impl.fulfill(io);
-        try sender.wait_sent(io, window + i + 1);
+        try sender.wait_sent(io, window + i);
         try settle(io, &pair, 1);
-        try testing.expectEqual(window + i + 1, sender.sent.load(.acquire));
+        try testing.expectEqual(window + i, sender.sent.load(.acquire));
     }
     // A canceled sender leaves its call to run.
     tasks.cancel(io);
-    for (0..window + 1) |_| {
+    for (0..window) |_| {
         try settle(io, &pair, 1);
         impl.fulfill(io);
     }
