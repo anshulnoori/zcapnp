@@ -8,10 +8,6 @@ const Io = std.Io;
 
 const Vat = @import("Vat.zig");
 const rpc = @import("../rpc.zig");
-const framing = @import("../serialize.zig");
-
-/// Frames the writer sends before one flush.
-const write_batch_count = Vat.write_batch_max;
 
 /// Bytes a reader buffers. While a call of the peer waits for an answer to
 /// end, the reader watches for the peer going only until what the peer sent
@@ -158,9 +154,8 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
     var buffer: [16 * 1024]u8 = undefined;
     var writer = stream.writer(io, &buffer);
     const outbox = &vat.sessions[session].outbox;
-    var batch: [write_batch_count]u32 = undefined;
     // The handles it holds: see `Vat.records_count`.
-    comptime assert(batch.len <= Vat.write_batch_max);
+    var batch: [Vat.write_batch_max]u32 = undefined;
     // The writer copies or sends what it is given before it returns, so
     // one buffer serves every record.
     var record: Vat.RecordBuffer = .{};
@@ -195,8 +190,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
 /// Returns every queued slot to the actor, for a writer that never ran.
 fn drain(vat: *Vat, io: Io, session: u16) void {
     const outbox = &vat.sessions[session].outbox;
-    var batch: [write_batch_count]u32 = undefined;
-    comptime assert(batch.len <= Vat.write_batch_max);
+    var batch: [Vat.write_batch_max]u32 = undefined;
     while (true) {
         const n = outbox.getUncancelable(io, &batch, 1) catch return;
         for (batch[0..n]) |handle| written(vat, io, handle);

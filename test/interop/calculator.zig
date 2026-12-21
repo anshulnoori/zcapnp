@@ -54,7 +54,7 @@ fn usage() error{Usage} {
 }
 
 fn parse_address(text: []const u8) !Io.net.IpAddress {
-    const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.Usage;
+    const colon = std.mem.findScalarLast(u8, text, ':') orelse return error.Usage;
     const port = try std.fmt.parseInt(u16, text[colon + 1 ..], 10);
     return Io.net.IpAddress.parse(text[0..colon], port);
 }

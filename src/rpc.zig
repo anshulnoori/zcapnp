@@ -174,7 +174,7 @@ fn interfaces_of(comptime Interface: type) []const type {
         var list: []const type = &.{Interface};
         for (Interface.superclasses) |S| {
             for (interfaces_of(S)) |I| {
-                if (std.mem.indexOfScalar(type, list, I) == null) list = list ++ .{I};
+                if (std.mem.findScalar(type, list, I) == null) list = list ++ .{I};
             }
         }
         return list;

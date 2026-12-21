@@ -567,12 +567,6 @@ test "framing: two messages back to back, then a clean end of stream" {
 // ---------------------------------------------------------------------------
 // Hostile input
 
-fn word(v: u64) [8]u8 {
-    var w: [8]u8 = undefined;
-    std.mem.writeInt(u64, &w, v, .little);
-    return w;
-}
-
 fn struct_ptr(offset: i32, dw: u16, pc: u16) u64 {
     return @as(u64, @as(u32, @bitCast(offset << 2))) | (@as(u64, dw) << 32) | (@as(u64, pc) << 48);
 }

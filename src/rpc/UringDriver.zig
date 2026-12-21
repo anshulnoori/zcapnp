@@ -30,18 +30,13 @@ const UringDriver = @This();
 /// Submission queue entries. The loop submits whenever the queue could
 /// not take another connection's entries.
 const ring_entries = 256;
-/// Frames gathered into one write.
-const write_batch_count = Vat.write_batch_max;
 /// Iovecs of one write: a frame is one per segment.
 const write_iovecs_max = 256;
 const none: u32 = std.math.maxInt(u32);
 
 comptime {
     assert(std.math.isPowerOfTwo(ring_entries));
-    assert(write_iovecs_max >= write_batch_count);
-    // The handles a connection holds, the batch in flight and the one it
-    // carries, fit in `write_entries`: see `Vat.records_count`.
-    assert(@typeInfo(@FieldType(Connection, "write_entries")).array.len <= Vat.write_batch_max);
+    assert(write_iovecs_max >= Vat.write_batch_max);
 }
 
 /// What a completion is for, in the low byte of its user data. The session
@@ -82,10 +77,11 @@ const Connection = struct {
     /// Watching for the peer to hang up while reading is held back.
     polling: bool = false,
     /// Entries of the write in flight, the frames of its records, and an
-    /// entry taken from the outbox that did not fit the batch.
-    write_entries: [write_batch_count]u32 = undefined,
+    /// entry taken from the outbox that did not fit the batch: see
+    /// `Vat.records_count`.
+    write_entries: [Vat.write_batch_max]u32 = undefined,
     write_count: u32 = 0,
-    records: [write_batch_count]Vat.RecordBuffer = undefined,
+    records: [Vat.write_batch_max]Vat.RecordBuffer = undefined,
     /// Whether the batch has a record, whose frame is outside the
     /// registered buffer.
     write_records: bool = false,
@@ -370,7 +366,7 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
     c.iovec_at = 0;
     const outbox = &vat.sessions[session].outbox;
     c.write_records = false;
-    while (c.write_count < write_batch_count) {
+    while (c.write_count < Vat.write_batch_max) {
         const entry = if (c.carry) |e| blk: {
             c.carry = null;
             break :blk e;

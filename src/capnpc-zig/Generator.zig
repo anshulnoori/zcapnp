@@ -241,7 +241,7 @@ fn emit_struct(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
     const disc_off = s.get_discriminant_offset() * 2;
     const self_path = try g.type_path(n.get_id());
     inline for (.{ Side.reader, Side.builder }) |side| {
-        const Name = if (side == .reader) "Reader" else "Builder";
+        const Name = comptime side.name();
         try g.line("", .{});
         try g.open("pub const " ++ Name ++ " = struct {{", .{});
         try g.line("{s}: capnp.Struct{s},", .{ side.field(), Name });
@@ -350,7 +350,7 @@ fn emit_interface(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
 /// would: no spaces inside the braces for a single item.
 fn tuple(arena: Allocator, items: []const u8) Allocator.Error![]const u8 {
     if (items.len == 0) return ".{}";
-    if (std.mem.indexOf(u8, items, ", ") == null) {
+    if (std.mem.find(u8, items, ", ") == null) {
         return std.fmt.allocPrint(arena, ".{{{s}}}", .{items});
     }
     return std.fmt.allocPrint(arena, ".{{ {s} }}", .{items});
