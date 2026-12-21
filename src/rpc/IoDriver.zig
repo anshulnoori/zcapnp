@@ -38,8 +38,8 @@ pub fn run(vat: *Vat) Io.Cancelable!void {
     }
 }
 
-/// Stops the actor once it has applied the commands already posted, and
-/// ends every connection's writer.
+/// Stops the actor once it has applied the commands already posted, fails
+/// what depended on each connection, and ends every connection's writer.
 pub fn shutdown(vat: *Vat, io: Io) void {
     // The actor closes the outboxes too, so every writer ends.
     vat.post_uncancelable(io, .shutdown);

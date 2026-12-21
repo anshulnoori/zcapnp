@@ -1308,7 +1308,11 @@ pub fn apply(vat: *Vat, command: Command) void {
         .shutdown => {
             // A paused reader reads on, to the end its writer makes.
             vat.stopping = true;
-            for (vat.sessions) |*s| {
+            for (vat.sessions, 0..) |*s, i| {
+                // What depended on the session fails now, as when the
+                // io_uring driver stops: a `disconnected` its reader posts
+                // later finds the inbox closed.
+                if (s.state == .open) vat.abort_session(@intCast(i), .init(.disconnected, "vat shut down"));
                 s.outbox.close(vat.io);
                 s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
             }

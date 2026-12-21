@@ -6062,3 +6062,44 @@ fn test_embargoes_on_one_path(driver: Driver) !void {
 test "more pipelined clients on one path than calls_max share one embargo" {
     for (drivers) |driver| try test_embargoes_on_one_path(driver);
 }
+
+fn await_tasks(io: Io, tasks: *Io.Group, done: *std.atomic.Value(bool)) Io.Cancelable!void {
+    try tasks.await(io);
+    done.store(true, .release);
+}
+
+/// The server holds a call that waits on a promise of the client's, and
+/// shuts down: the call's wait fails, as the session ends with the vat.
+fn test_shutdown_ends_waits(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    defer client.raw.release(io);
+    const resolver = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
+    defer resolver.client.raw.release(io);
+    var request = try client.call_foo_when_resolved(io);
+    try (try request.params()).set_cap(resolver.client);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    while ((try pair.server.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&pair.server.vat, io),
+        .uring => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
+    }
+    var done: std.atomic.Value(bool) = .init(false);
+    var watcher = try io.concurrent(await_tasks, .{ io, &impl.tasks, &done });
+    defer watcher.cancel(io) catch {};
+    for (0..5000) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.ServerCallWaits;
+    try testing.expectError(error.Disconnected, promise.wait(io));
+}
+
+test "a vat that shuts down fails the calls that wait on its peers" {
+    for (drivers) |driver| try test_shutdown_ends_waits(driver);
+}
