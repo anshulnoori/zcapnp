@@ -294,6 +294,7 @@ fn emit_pipeline(g: *Generator, fields: capnp.List(Field).Reader) Error!void {
             .interface => {
                 const path = try g.type_path(t.get_interface().get_type_id());
                 try g.line("", .{});
+                try g.line("/// A new reference, which the caller releases.", .{});
                 try g.open(
                     "pub fn get_{s}(self: @This(), io: capnp.rpc.Io) capnp.rpc.Error!{s}.Client {{",
                     .{ cap, path },
@@ -766,6 +767,7 @@ fn emit_field(
         .interface => {
             const path = try g.type_path(t.get_interface().get_type_id());
             try g.emit_has(side, cap, off, disc);
+            try g.line("/// The message's reference: `dup` it to keep it, never release it.", .{});
             try g.open("pub fn get_{s}(self: @This()) capnp.Error!{s}.Client {{", .{ cap, path });
             const get = "return .{{ .raw = try self.{s}.get_pointer({d}).get_capability() }};";
             try g.line(get, .{ sf, off });
