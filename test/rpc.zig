@@ -6103,3 +6103,33 @@ fn test_shutdown_ends_waits(driver: Driver) !void {
 test "a vat that shuts down fails the calls that wait on its peers" {
     for (drivers) |driver| try test_shutdown_ends_waits(driver);
 }
+
+/// A call sent after its vat shut down fails, instead of waiting for an
+/// actor that no longer runs.
+fn test_send_after_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    var pair: Pair = undefined;
+    const client = try more_stuff(&pair, io, driver, &impl);
+    defer pair.deinit(io);
+    defer impl.deinit();
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&pair.client.vat, io),
+        .uring => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
+    }
+    // Until the actor applied it.
+    while (true) {
+        _ = pair.client.vat.sync(io) catch |err| {
+            try testing.expectEqual(error.Closed, err);
+            break;
+        };
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const request = try client.get_call_sequence(io);
+    try testing.expectError(error.Closed, request.send(io));
+}
+
+test "a call sent after shutdown fails" {
+    for (drivers) |driver| try test_send_after_shutdown(driver);
+}

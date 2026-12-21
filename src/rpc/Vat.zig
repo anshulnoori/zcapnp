@@ -2583,7 +2583,10 @@ pub const RawRequest = struct {
         vat.promise_ref(p);
         vat.promises[p].stream.sender = stream;
         vat.slots[self.slot].promise = vat.promise_handle(p);
-        vat.post_uncancelable(io, .{ .call = self.slot });
+        // After `shutdown` nothing would route the call or wake its waiter.
+        // Its slot and promise go with the vat.
+        vat.inbox.putOneUncancelable(io, .{ .call = self.slot }) catch return error.Closed;
+        if (vat.wake) |w| w.function(w.ctx);
         return .{ .vat = vat, .handle = vat.promise_handle(p) };
     }
 
