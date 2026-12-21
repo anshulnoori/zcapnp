@@ -1624,9 +1624,12 @@ fn send_return(vat: *Vat, index: u32) void {
         }, ReturnControl.build);
     }
     if (a.sent_elsewhere or p.result == none) {
+        // Empty results hold no caps: as below.
+        if (!a.sent_elsewhere) p.answer.?.finished = true;
         return vat.send_control(a.session, ReturnControl{
             .id = a.id,
             .sent_elsewhere = a.sent_elsewhere,
+            .no_finish_needed = !a.sent_elsewhere,
         }, ReturnControl.build);
     }
     if (vat.slots[p.result].state == .frame or vat.slots[p.result].writing) {
@@ -1639,7 +1642,12 @@ fn send_return(vat: *Vat, index: u32) void {
         }
     }
     const result = p.result;
-    vat.write_return(a.session, result, a.id) catch |err| {
+    // As in `rpc.c++`: results without caps need no `Finish`, since there
+    // is nothing for it to release, so the answer ends with its `Return`
+    // and a call frame fewer goes each way. Calls pipelined on it later
+    // reach a broken capability, as they would reach a null one.
+    const no_caps = vat.slots[result].caps.count == 0;
+    vat.write_return(a.session, result, a.id, no_caps) catch |err| {
         const f: Failure = .from_error(err);
         return vat.send_control(a.session, ReturnControl{
             .id = a.id,
@@ -1647,13 +1655,15 @@ fn send_return(vat: *Vat, index: u32) void {
         }, ReturnControl.build);
     };
     p.returned = true;
+    if (no_caps) p.answer.?.finished = true;
     vat.send_slot(a.session, result);
 }
 
-fn write_return(vat: *Vat, session: u16, index: u32, id: u32) Error!void {
+fn write_return(vat: *Vat, session: u16, index: u32, id: u32, no_finish_needed: bool) Error!void {
     const ret = try (try vat.slots[index].builder.get_root(wire.Message)).get_return();
     ret.set_answer_id(id);
     ret.set_release_param_caps(false);
+    ret.set_no_finish_needed(no_finish_needed);
     // The results stay for pipelined calls, so the slot keeps its caps.
     try vat.write_cap_table(session, try ret.get_results(), index, true);
 }
@@ -1982,8 +1992,9 @@ fn question_returned(vat: *Vat, session: u16, q: u16, ret: wire.Return.Reader) v
 
 fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!void {
     const s = &vat.sessions[session];
-    const index = s.answers.get(finish.get_question_id()) orelse
-        return vat.violate("finish for an unknown question");
+    // As in `rpc.c++`, a `Finish` for an answer that ended with a
+    // `Return` marked `noFinishNeeded` is ignored, so any unknown one is.
+    const index = s.answers.get(finish.get_question_id()) orelse return;
     const p = &vat.promises[index];
     if (p.answer.?.finished) return vat.violate("finish sent twice");
     if (p.state == .pending) {
@@ -2165,8 +2176,15 @@ fn answer_client(
     pa: wire.PromisedAnswer.Reader,
 ) (Error || Violation)!Client {
     const s = &vat.sessions[session];
-    const p = s.answers.get(pa.get_question_id()) orelse
-        return vat.violate("promised answer names no question");
+    // As in `rpc.c++`: the answer may have ended with a `Return` marked
+    // `noFinishNeeded`, which had no caps to pipeline on.
+    const p = s.answers.get(pa.get_question_id()) orelse {
+        const c = vat.client_new(.{ .broken = .init(
+            .failed,
+            "pipeline on a call that returned no capabilities or was finished",
+        ) }) orelse return error.Overloaded;
+        return vat.client_handle(c);
+    };
     var ops: Ops = .{};
     const transform = try pa.get_transform();
     for (0..transform.len()) |i| {

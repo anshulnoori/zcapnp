@@ -2170,6 +2170,62 @@ fn get_held_promise(raw: *Raw, io: Io, minter: *Minter, bootstrap: u32, question
     return d.get_sender_promise();
 }
 
+/// Results without caps come back marked `noFinishNeeded`, as `rpc.c++`
+/// marks them, so a call costs two frames instead of three. The answer
+/// ends with its `Return`: a late `Finish` is ignored, its id is free
+/// again, and a call pipelined on it reaches a broken capability.
+fn test_return_without_caps_needs_no_finish(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    const sequence: CallSpec = .{
+        .question = 1,
+        .target = 0,
+        .interface_id = t.TestCallOrder.type_id,
+        .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
+    };
+    try r.call(io, sequence);
+    {
+        var reply = try r.raw.next_return(1);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+        try testing.expect(ret.get_no_finish_needed());
+    }
+    // A pipelined call on it fails, and a late `Finish` is ignored.
+    try r.raw.send_call(io, &r.minter, .{
+        .question = 2,
+        .target = 0,
+        .promised = 1,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+    });
+    {
+        var reply = try r.raw.next_return(2);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+    }
+    try r.raw.send_finish(io, 1, false);
+    // The id is free again.
+    try r.call(io, sequence);
+    var again = try r.raw.next_return(1);
+    again.deinit();
+    // Results with a cap still need their `Finish`.
+    try r.call(io, .{
+        .question = 3,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var echoed = try r.raw.next_return(3);
+    defer echoed.deinit();
+    const ret = try (try echoed.get_root(rpc.wire.Message)).get_return();
+    try testing.expect(!ret.get_no_finish_needed());
+}
+
 /// A vat with hundreds of frames queued for a peer that stopped reading,
 /// and then reset the connection, still shuts down: before the fix the
 /// io_uring loop drained a failed connection's outbox 64 frames per turn,
@@ -2338,6 +2394,10 @@ test "Resolve cycle through an embargo" {
 
 test "fuzz: random rpc.capnp messages" {
     for (drivers) |driver| try test_fuzz(driver);
+}
+
+test "Return without caps needs no Finish" {
+    for (drivers) |driver| try test_return_without_caps_needs_no_finish(driver);
 }
 
 test "shutdown with a full outbox" {
