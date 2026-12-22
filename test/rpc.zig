@@ -7875,6 +7875,48 @@ test "a local call applied after shutdown fails" {
     for (drivers) |driver| try test_local_call_after_shutdown(driver);
 }
 
+/// Gemini H7: a connection attached as the vat shuts down, before its
+/// actor applied the shutdown, opened after it: nothing ended the session,
+/// so its bootstrap and the calls on it waited forever.
+fn test_attach_racing_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    node.driver = driver;
+    try node.vat.init(testing.allocator, io, Pair.options);
+    if (driver == .uring) if (builtin.os.tag == .linux) try node.uring.init(&node.vat, testing.allocator) else unreachable;
+    defer node.deinit();
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    var connections: Io.Group = .init;
+    defer connections.cancel(io);
+    // The actor has not started: it applies the shutdown, then the open.
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&node.vat, io),
+        .uring => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
+    }
+    const session = node.attach(io, &connections, b) catch |err| {
+        // A driver that opens on the actor may refuse it at once.
+        b.close(io);
+        return testing.expectEqual(error.Closed, err);
+    };
+    const client: TestInterface.Client = .{ .raw = try node.vat.bootstrap(io, session) };
+    defer client.raw.release(io);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    var actors: Io.Group = .init;
+    switch (driver) {
+        .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .uring => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
+    }
+    try actors.await(io);
+    try wait_bounded(io, &promise);
+    try testing.expectError(error.Disconnected, promise.wait(io));
+}
+
+test "a connection attached as the vat shuts down fails its calls" {
+    for (drivers) |driver| try test_attach_racing_shutdown(driver);
+}
+
 /// A local promise made after a shutdown is posted, and called before the
 /// actor applies it, is broken with the vat, and the closed vat makes no
 /// more: nothing would resolve them.

@@ -5323,6 +5323,10 @@ fn open_session(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     assert(s.state == .free);
     s.state = .open;
+    // Attached as the vat shut down: its bootstrap and calls fail now, as
+    // nothing would end the session later. `shutdown` closed its outbox,
+    // so its driver ends the connection, and may have closed the stream.
+    if (vat.stopping) vat.teardown(session, .init(.disconnected, "vat shut down"));
 }
 
 /// Sends `Abort`, then fails everything that depended on the session.
