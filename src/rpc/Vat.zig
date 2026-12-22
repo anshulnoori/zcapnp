@@ -3741,8 +3741,16 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
         if (ctx.tail_slot != none) vat.slot_unref(ctx.tail_slot);
         if (ctx.pipeline_slot != none) vat.slot_unref(ctx.pipeline_slot);
         if (ctx.deferred) {
-            // The method kept the call and failed anyway: it may not finish it.
-            vat.promises[p_index].deferred_held.store(0, .release);
+            // The method kept the call and failed anyway. A task that ended
+            // it first posted that end, which stands: `end_deferred` posts
+            // and clears the tag under the lock.
+            vat.deferred_lock.lockUncancelable(vat.io);
+            const held = vat.promises[p_index].deferred_held.swap(0, .acq_rel);
+            vat.deferred_lock.unlock(vat.io);
+            if (held == 0) {
+                if (ctx.stream) vat.stream_serve(at, p_index);
+                return vat.promise_unref(p_index);
+            }
             vat.deferred -= 1;
             vat.promise_unref(p_index);
         }

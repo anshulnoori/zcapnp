@@ -11582,3 +11582,46 @@ test "a peer's stream failure after a resolve to a local server stays remote" {
         try raw.send_finish(io, 41, false);
     }
 }
+
+/// Defers its return, has a task end the call, waits for that task, and
+/// then fails.
+const TaskEndsThenFail = struct {
+    io: Io,
+
+    pub const partial = true;
+
+    pub fn foo(self: *TaskEndsThenFail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        var task = self.io.concurrent(end, .{ self.io, call.defer_return() }) catch {
+            return error.Overloaded;
+        };
+        task.await(self.io);
+        return error.Failed;
+    }
+
+    fn end(io: Io, deferred: rpc.Deferred(TestInterface.Methods.foo)) void {
+        var d = deferred;
+        (d.results(io) catch unreachable).set_x("from the task") catch unreachable;
+        d.finish(io);
+    }
+};
+
+// The end the task posted first stands: the method's failure comes too late.
+test "a deferred call a task ended before its method failed returns once" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var impl: TaskEndsThenFail = .{ .io = io };
+        const client: TestInterface.Client = .{
+            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+        };
+        defer client.raw.release(io);
+        var promise = try (try client.foo(io)).send(io);
+        defer promise.deinit(io);
+        try wait_bounded(io, &promise);
+        const response = try promise.wait(io);
+        try testing.expectEqualStrings("from the task", try (try response.results()).get_x());
+        try testing.expectEqual(0, (try vat.sync(io)).deferred);
+    }
+}

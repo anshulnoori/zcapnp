@@ -402,7 +402,9 @@ pub fn Call(comptime M: type) type {
 
         /// Keeps the call open after the method returns, to finish it from
         /// another task with the returned handle. Write results before
-        /// this, or afterwards through the handle.
+        /// this, or afterwards through the handle. If the method then
+        /// fails, the failure ends the call unless the handle ended it
+        /// first; a later end through the handle does nothing.
         pub fn defer_return(self: Self) Deferred(M) {
             return .{ .raw = self.ctx.defer_return() };
         }
