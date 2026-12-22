@@ -1083,7 +1083,7 @@ test "generator: a -0.0 default reads as -0.0 and +0.0 is encoded as C++ does" {
 }
 
 // an acronym inside a name becomes its own word.
-test "probe G15b: acronyms in names become their own snake_case word" {
+test "generator: acronyms in names become their own snake_case word" {
     try testing.expect(@hasDecl(gaps.Names.Reader, "get_foo_http_bar"));
     try testing.expect(@hasDecl(gaps.Names.Reader, "get_parse_url"));
 }

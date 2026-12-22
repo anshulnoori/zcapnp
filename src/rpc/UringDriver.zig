@@ -6,8 +6,8 @@
 //! with frames to send, then submits them all with one `io_uring_enter` and
 //! handles what completed. Reads land in the vat's message slots, which are
 //! one registered buffer: a frame is parsed where the kernel put it, and only
-//! the start of the next frame, read along with it, is copied to a fresh
-//! slot. Writes gather a batch of frames, one iovec each, into one `writev`;
+//! the bytes read along with it are copied, each once, to fresh slots.
+//! Writes gather a batch of frames, one iovec each, into one `writev`;
 //! a lone message frame goes out with `write_fixed` from the registered buffer.
 //!
 //! Tasks on other threads post to the vat as with any driver. A post writes
@@ -51,7 +51,8 @@ wake_armed: bool = false,
 /// its next turn without one, sparing a syscall on each side.
 sleeping: std.atomic.Value(bool) = .init(false),
 /// Whether the slots are one registered buffer. Registering fails when the
-/// slots exceed the memory-lock limit; plain reads and writes then serve.
+/// slots exceed the memory-lock limit or 1 GiB; plain reads and writes then
+/// serve.
 registered: bool = false,
 /// Set once the inbox closed: the loop ends when every connection closed.
 stopping: bool = false,
@@ -65,8 +66,9 @@ const Connection = struct {
     /// The slot being read into, and how many bytes of it hold data.
     read_slot: u32 = none,
     read_bytes: u32 = 0,
-    /// The start of the next frame, left in a delivered frame's slot when
-    /// no slot was free to move it to. Reading waits until it moves.
+    /// The bytes read after a delivered frame, left in its slot until
+    /// `move_tail` moves them out, while reading may go on. Reading waits
+    /// until they all moved.
     tail_slot: u32 = none,
     tail_start: u32 = 0,
     tail_bytes: u32 = 0,
@@ -325,7 +327,8 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
             try driver.queue_write(ring, c, session);
         }
     }
-    // The vat ended the session itself, and its last frames are out.
+    // The vat ended the session, itself or after the peer's end of stream,
+    // and its last frames are out.
     if (c.state == .open and c.outbox_closed and c.write_count == 0) {
         driver.disconnect(c, session);
     }
@@ -488,10 +491,11 @@ fn polled(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     driver.vat.apply(.{ .disconnected = session });
 }
 
-/// Hands the vat every whole frame in the read slot.
+/// Hands the vat the whole frames in the read slot: the first, then the
+/// rest through `move_tail`.
 fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
     const vat = driver.vat;
-    while (c.state == .open and c.read_slot != none and vat.read_allowed(session)) {
+    if (c.state == .open and c.read_slot != none and vat.read_allowed(session)) {
         if (c.budget == 0) {
             c.held_back = true;
             return;

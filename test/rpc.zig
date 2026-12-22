@@ -2021,13 +2021,7 @@ fn test_results_sent_elsewhere_needs_a_tail_call(driver: Driver) !void {
     defer raw.deinit(io);
     const client = try raw.node.vat.bootstrap(io, raw.session);
     defer client.release(io);
-    const question = try raw.next_bootstrap();
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
-    defer msg.deinit();
-    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
-    ret.set_answer_id(question);
-    ret.set_results_sent_elsewhere();
-    try raw.send_message(io, &msg);
+    try send_results_sent_elsewhere(&raw, io, try raw.next_bootstrap());
     try raw.expect_violation(io, 9);
 }
 
@@ -2192,7 +2186,13 @@ const Raw = struct {
     /// Bootstraps the vat as question 0 and returns the export id it gives.
     fn bootstrap_export(raw: *Raw, io: Io) !u32 {
         try raw.send_bootstrap(io, 0);
-        var reply = try raw.next_return(0);
+        return raw.return_export(0);
+    }
+
+    /// Skips messages up to the `Return` for `answer`, and returns the one
+    /// export id its results hold.
+    fn return_export(raw: *Raw, answer: u32) !u32 {
+        var reply = try raw.next_return(answer);
         defer reply.deinit();
         const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
         const caps = try (try ret.get_results()).get_cap_table();
@@ -6086,11 +6086,6 @@ test "more pipelined clients on one path than calls_max share one embargo" {
     for (drivers) |driver| try test_embargoes_on_one_path(driver);
 }
 
-fn await_tasks(io: Io, tasks: *Io.Group, done: *std.atomic.Value(bool)) Io.Cancelable!void {
-    try tasks.await(io);
-    done.store(true, .release);
-}
-
 /// The server holds a call that waits on a promise of the client's, and
 /// shuts down: the call's wait fails, as the session ends with the vat.
 fn test_shutdown_ends_waits(driver: Driver) !void {
@@ -6114,12 +6109,9 @@ fn test_shutdown_ends_waits(driver: Driver) !void {
         .uring => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
     }
     var done: std.atomic.Value(bool) = .init(false);
-    var watcher = try io.concurrent(await_tasks, .{ io, &impl.tasks, &done });
+    var watcher = try io.concurrent(await_group, .{ io, &impl.tasks, &done });
     defer watcher.cancel(io) catch {};
-    for (0..5000) |_| {
-        if (done.load(.acquire)) break;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.ServerCallWaits;
+    if (!try done_soon(io, &done)) return error.ServerCallWaits;
     try testing.expectError(error.Disconnected, promise.wait(io));
 }
 
@@ -6942,7 +6934,7 @@ test "a peer's chain of takeFromOtherQuestion links frees in a loop" {
     for (drivers) |driver| try test_take_chain_frees(driver);
 }
 
-/// R1: The vat holds promise 7 imported from A and has calls on it waiting
+/// The vat holds promise 7 imported from A and has calls on it waiting
 /// for a free question (calls_max to A in flight). A resolves 7 to its
 /// export 8. rpc.c++ requires every message that names import 7 to come
 /// before the `Release` of 7: once the export's refcount reaches zero,
@@ -7233,10 +7225,6 @@ test "a call on a local promise fails at shutdown" {
     for (drivers) |driver| try test_local_promise_call_at_shutdown(driver);
 }
 
-// a call waiting for a free question carries the last reference
-// to a pipeline on a redirected question. Writing its cap table frees that
-// question, whose Finish settles it, and the calls behind it take the
-// freed question and more before the call itself starts its question.
 fn send_results_sent_elsewhere(raw: *Raw, io: Io, question: u32) !void {
     var msg: capnp.MessageBuilder = .init(testing.allocator);
     defer msg.deinit();
@@ -7246,6 +7234,10 @@ fn send_results_sent_elsewhere(raw: *Raw, io: Io, question: u32) !void {
     try raw.send_message(io, &msg);
 }
 
+/// A call waiting for a free question carries the last reference to a
+/// pipeline on a redirected question. Writing its cap table frees that
+/// question, whose Finish settles it, and the calls behind it must not take
+/// the freed question and more before the call itself starts its question.
 fn test_waiting_call_frees_a_question(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
@@ -7309,11 +7301,6 @@ test "a waiting call that frees a question goes first" {
     for (drivers) |driver| try test_waiting_call_frees_a_question(driver);
 }
 
-// tearing down a session iterates its answers map while
-// releasing each answer. Releasing one can settle a question on another
-// session, which sends a call that waited there; that call fails, and it
-// is a finished answer of the same session, so `answer_end` swap-removes
-// it from the map being iterated: the map's last answer is released twice.
 fn send_return_exception(raw: *Raw, io: Io, question: u32) !void {
     var msg: capnp.MessageBuilder = .init(testing.allocator);
     defer msg.deinit();
@@ -7323,15 +7310,10 @@ fn send_return_exception(raw: *Raw, io: Io, question: u32) !void {
     try raw.send_message(io, &msg);
 }
 
-fn return_export(raw: *Raw, question: u32) !u32 {
-    var reply = try raw.next_return(question);
-    defer reply.deinit();
-    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
-    const caps = try (try ret.get_results()).get_cap_table();
-    try testing.expectEqual(1, caps.len());
-    return caps.get(0).get_sender_hosted();
-}
-
+/// Tearing down a session releases each of its answers. Releasing one can
+/// settle a question on another session, which sends a call that waited
+/// there; that call fails, and it is a finished answer of the same session,
+/// which `answer_end` removes from the map: each answer is released once.
 fn test_teardown_answers_swap_remove(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
@@ -7355,7 +7337,7 @@ fn test_teardown_answers_swap_remove(driver: Driver) !void {
     try b.send_finish(io, 2, false);
     // A gets B's capability 7 as export `held`.
     try r.call(io, .{ .question = 1, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.get_held.id });
-    const held = try return_export(a, 1);
+    const held = try a.return_export(1);
     try a.send_finish(io, 1, false);
     // A1 goes to B as question QB1, which B returns; A keeps the answer.
     try a.send_call(io, &r.minter, .{ .question = 10, .target = held, .interface_id = TestInterface.type_id, .method_id = TestInterface.Methods.foo.id });
@@ -7404,11 +7386,11 @@ test "a teardown releases each answer once" {
     for (drivers) |driver| try test_teardown_answers_swap_remove(driver);
 }
 
-// a Return with takeFromOtherQuestion marks the named answer
-// taken, then settles its own question, which sends the calls waiting for
-// one. When the named answer is such a call and fails to go out, it ends
-// and is freed there, and the Return then links its question to the freed
-// promise.
+/// A Return with takeFromOtherQuestion marks the named answer
+/// taken, then settles its own question, which sends the calls waiting for
+/// one. When the named answer is such a call and fails to go out, it ends
+/// and is freed there, and the Return must not link its question to the
+/// freed promise.
 fn test_take_from_a_freed_answer(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;

@@ -147,7 +147,7 @@ Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
 `concurrent`. On Linux, `rpc.UringDriver` runs the actor and every
 connection on one io_uring: reads land in registered message buffers and are
 parsed in place, and writes go out in batches. When the buffers exceed the
-memory-lock limit, it falls back to plain reads and writes.
+memory-lock limit or 1 GiB, it falls back to plain reads and writes.
 
 `test/interop` ports the C++ calculator sample, server and client, and a
 test peer that serves and calls the C++ `test-util.c++` interfaces through

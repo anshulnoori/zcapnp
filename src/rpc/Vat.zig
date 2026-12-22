@@ -703,8 +703,8 @@ const Session = struct {
     state: enum { free, open, closed } = .free,
     /// Questions the peer has not settled: see `Question.settled`.
     questions: u16 = 0,
-    /// Calls waiting for a free question, in order, and the disembargoes
-    /// that must not overtake them.
+    /// Calls waiting for a free question, in order, and the records that
+    /// must not overtake them: see `queue_record_ordered`.
     waiting: Ring,
     /// Whether `send_calls_waiting` runs for this session: a call it sends
     /// can settle another question, which must not nest another loop.
@@ -2197,7 +2197,7 @@ fn promise_init(vat: *Vat, index: u32, refs: u32) void {
     const p = &vat.promises[index];
     assert(p.state == .free);
     // The actor scans every entry, this one too while a task initializes
-    // it, so a task writes only `state` and `refs`: `promise_free_now`
+    // it, so a task writes only `state` and `refs`: `promise_free_one`
     // reset the rest.
     @atomicStore(@TypeOf(p.state), &p.state, .pending, .monotonic);
     p.refs.store(refs, .monotonic);
@@ -2250,13 +2250,9 @@ fn promise_ref(vat: *Vat, index: u32) void {
 fn promise_unref(vat: *Vat, index: u32) void {
     const before = vat.promises[index].refs.fetchSub(1, .acq_rel);
     assert(before > 0);
-    if (before == 1) vat.promise_free_entry(index);
-}
-
-/// Nobody wants the result any more: cancels the call it waits for, if it
-/// is remote, and frees the entry, or leaves that to its `Return`.
-fn promise_free_entry(vat: *Vat, index: u32) void {
-    if (vat.promise_free_ready(index)) vat.promise_free_now(index);
+    // Nobody wants the result any more: a remote call is canceled, and its
+    // entry is freed with its `Return`.
+    if (before == 1 and vat.promise_free_ready(index)) vat.promise_free_now(index);
 }
 
 /// Sends a question's `Finish`; whether the entry can be freed now.
@@ -3489,7 +3485,7 @@ fn write_call(vat: *Vat, session: u16, index: u32, question: u32, yourself: bool
     if (yourself) call.get_send_results_to().set_yourself();
     const target = try call.init_target();
     try write_target(target, slot.wire_target);
-    try vat.write_cap_table(session, try call.get_params(), index, true);
+    try vat.write_cap_table(session, try call.get_params(), index);
 }
 
 fn write_target(b: wire.MessageTarget.Builder, target: WireTarget) layout.Error!void {
@@ -3689,7 +3685,7 @@ fn write_return(vat: *Vat, session: u16, index: u32, id: u32, no_finish_needed: 
     ret.set_release_param_caps(false);
     ret.set_no_finish_needed(no_finish_needed);
     // The results stay for pipelined calls, so the slot keeps its caps.
-    try vat.write_cap_table(session, try ret.get_results(), index, true);
+    try vat.write_cap_table(session, try ret.get_results(), index);
 }
 
 /// Replaces a promise's result with a copy that can be sent: results read
@@ -4358,14 +4354,13 @@ fn import_drop(vat: *Vat, imp: Import) void {
     assert(removed);
 }
 
-/// Writes the slot's cap table into `payload`. Unless `keep`, the slot's
-/// references go: the exports now hold what the peer needs.
+/// Writes the slot's cap table into `payload`. The slot keeps its
+/// references.
 fn write_cap_table(
     vat: *Vat,
     session: u16,
     payload: wire.Payload.Builder,
     index: u32,
-    keep: bool,
 ) Error!void {
     const caps = vat.slots[index].caps.items();
     const list = try payload.init_cap_table(@intCast(caps.len));
@@ -4382,9 +4377,6 @@ fn write_cap_table(
             return err;
         };
     }
-    if (keep) return;
-    for (caps) |c| vat.client_unref(c);
-    vat.slots[index].caps.count = 0;
 }
 
 /// Drops the export reference each of the first `count` descriptors added.
@@ -4939,7 +4931,6 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
         vat.promise_unref(index);
     }
-    s.answers_pending = 0;
     vat.teardown_tables(session, failure);
 }
 
@@ -4968,7 +4959,6 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
         if (e.embargo) |emb| if (emb.session == session) vat.lift_embargo(@intCast(i));
         if (e.owner == session) e.owner = orphan_owner;
     }
-    s.nodes = 0;
     // A node freed here must find no export of it.
     for (s.exports.values()) |*x| x.refs = 0;
     for (s.exports.keys()) |index| vat.client_unref_index(index);
