@@ -12546,6 +12546,58 @@ test "a client and a server complete the handshake" {
     try testing.expectError(error.HandshakeFailed, ws.read_response(&other_in, ws.client_key(@splat(0))));
 }
 
+test "a client refuses an answer that does not upgrade to WebSocket" {
+    const key = ws.client_key("the sample nonce".*);
+    const accept = ws.accept_key(&key);
+    const answers = .{
+        "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nbad\r\n" ++
+            "Sec-WebSocket-Accept: {s}\r\n\r\n",
+        // Cut short before the blank line that ends it.
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {s}\r\n",
+    };
+    var buffer: [256]u8 = undefined;
+    inline for (answers) |answer| {
+        var in: Io.Reader = .fixed(try std.fmt.bufPrint(&buffer, answer, .{accept}));
+        try testing.expectError(error.HandshakeFailed, ws.read_response(&in, key));
+    }
+    // Header names and the upgrade's value in any case are fine.
+    const fine = "HTTP/1.1 101 Switching Protocols\r\nUPGRADE: WebSocket\r\n" ++
+        "sec-websocket-accept: {s}\r\n\r\n";
+    var in: Io.Reader = .fixed(try std.fmt.bufPrint(&buffer, fine, .{accept}));
+    try ws.read_response(&in, key);
+}
+
+test "a server refuses a request that does not upgrade to WebSocket" {
+    const requests = [_][]const u8{
+        "GET / HTTP/1.1\r\nHost: h\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        // No `Sec-WebSocket-Key`.
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+    };
+    for (requests) |request| {
+        var in: Io.Reader = .fixed(request);
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectError(error.HandshakeFailed, ws.accept(&in, &out.writer));
+    }
+}
+
+test "a frame with reserved bits, a reserved opcode or a length of 2^63 is refused" {
+    const frames = [_][]const u8{
+        &.{ 0xc2, 0x80, 0, 0, 0, 0 },
+        &.{ 0x83, 0x80, 0, 0, 0, 0 },
+        &.{ 0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    for (frames) |frame| {
+        var in: Io.Reader = .fixed(frame);
+        try testing.expectError(error.ProtocolError, ws.read_header(&in, .server));
+    }
+}
+
 test "a client refuses an answer of another status or with a header twice, as C++" {
     const key = ws.client_key("the sample nonce".*);
     const accept = "Sec-WebSocket-Accept: " ++ ws.accept_key(&key) ++ "\r\n";
@@ -12848,6 +12900,143 @@ fn test_ws_refuses_text(driver: Driver) !void {
         try exception.get_reason(),
     );
     try testing.expect(try peer.closed());
+}
+
+/// The vat's next frame is an `Abort` for `reason`, then it closes.
+fn expect_ws_abort(peer: *WsPeer, reason: []const u8) !void {
+    const opcode, const payload = try peer.next();
+    try testing.expectEqual(ws.Opcode.binary, opcode);
+    var in: Io.Reader = .fixed(payload);
+    var abort = try capnp.read_message(testing.allocator, &in, .{});
+    defer abort.deinit();
+    const root = try abort.get_root(rpc.wire.Message);
+    try testing.expectEqual(rpc.wire.Message.Which.abort, root.which());
+    try testing.expectEqualStrings(reason, try (try root.get_abort()).get_reason());
+    try testing.expect(try peer.closed());
+}
+
+/// Frames that break a message's rules end the stream, and a message too
+/// large or too small for what it holds is refused, on both drivers.
+fn test_ws_refuses_frames(driver: Driver) !void {
+    const io = testing.io;
+    const too_large = "message too large or with too many segments";
+    // A frame header with a 64-bit length of 1 MiB, more than a slot.
+    const huge = [_]u8{ 0x82, 0xff, 0, 0, 0, 0, 0, 0x10, 0, 0, 1, 2, 3, 4 };
+    // A segment table for 4 words, which the payload lacks.
+    const short = [_]u8{ 0, 0, 0, 0, 4, 0, 0, 0 };
+    const Case = struct { fin: bool, opcode: ws.Opcode, payload: []const u8, reason: []const u8 };
+    const cases = [_][]const Case{
+        // A message started before the last one ended.
+        &.{
+            .{ .fin = false, .opcode = .binary, .payload = "abc", .reason = "" },
+            .{ .fin = true, .opcode = .binary, .payload = "def", .reason = "disconnected" },
+        },
+        &.{.{ .fin = true, .opcode = .continuation, .payload = "abc", .reason = "disconnected" }},
+        &.{.{ .fin = true, .opcode = .binary, .payload = "abcd", .reason = too_large }},
+        &.{.{ .fin = true, .opcode = .binary, .payload = &short, .reason = too_large }},
+        // Too short to give its size.
+        &.{.{ .fin = true, .opcode = .binary, .payload = "ab", .reason = too_large }},
+    };
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    for (cases) |frames| {
+        var peer: WsPeer = undefined;
+        try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+        defer peer.deinit(io);
+        for (frames) |f| try peer.send(io, f.fin, f.opcode, f.payload);
+        try expect_ws_abort(&peer, frames[frames.len - 1].reason);
+    }
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    var w = peer.stream.writer(io, &.{});
+    try w.interface.writeAll(&huge);
+    try expect_ws_abort(&peer, too_large);
+
+    // Fragments that each fit a slot but together do not.
+    var parts: WsPeer = undefined;
+    try parts.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer parts.deinit(io);
+    const part = Pair.options.message_bytes_max / 2 + 8;
+    const zeroes: [part]u8 = @splat(0);
+    var p = parts.stream.writer(io, &.{});
+    for ([_]u8{ 0x02, 0x80 }) |first| {
+        var header: [8]u8 = .{ first, 0xfe, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u16, header[2..4], part, .big);
+        try p.interface.writeAll(&header);
+        try p.interface.writeAll(&zeroes);
+    }
+    try expect_ws_abort(&parts, too_large);
+}
+
+/// As "a burst of calls in one read gets every result on io_uring", over
+/// WebSocket: the loop hands the vat no more messages per turn than a
+/// std.Io reader reads ahead.
+fn test_ws_burst(driver: Driver) !void {
+    const io = testing.io;
+    var impl: DeferFoo = .{ .hold = false };
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    var bootstrap: capnp.MessageBuilder = try .init(testing.allocator);
+    defer bootstrap.deinit();
+    (try (try bootstrap.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try ws_send_message(&peer, io, &bootstrap);
+    _, const payload = try peer.next();
+    var in: Io.Reader = .fixed(payload);
+    var reply = try capnp.read_message(testing.allocator, &in, .{});
+    const results = try (try (try reply.get_root(rpc.wire.Message)).get_return()).get_results();
+    const cap = (try results.get_cap_table()).get(0).get_sender_hosted();
+    reply.deinit();
+    const n = 3 * rpc.Vat.slots_count(Pair.options);
+    cork(peer.stream, true);
+    for (1..n + 1) |question| {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+        call.set_question_id(@intCast(question));
+        call.set_interface_id(TestInterface.type_id);
+        call.set_method_id(TestInterface.Methods.foo.id);
+        (try call.init_target()).set_imported_cap(cap);
+        _ = try (try call.init_params()).get_content().init_struct(0, 0);
+        try ws_send_message(&peer, io, &msg);
+    }
+    cork(peer.stream, false);
+    for (1..n + 1) |question| try expect_ws_return(&peer, @intCast(question));
+}
+
+test "a burst of calls over WebSocket gets every result" {
+    for (ws_drivers) |driver| try test_ws_burst(driver);
+}
+
+test "a vat over WebSocket refuses frames that break a message" {
+    for (ws_drivers) |driver| try test_ws_refuses_frames(driver);
+}
+
+/// A ping whose payload comes in two reads is answered with all of it.
+fn test_ws_ping_read_in_parts(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    const payload = "a ping in two parts";
+    var frame: [6 + payload.len]u8 = undefined;
+    frame[0..6].* = .{ 0x89, 0x80 | payload.len, 1, 2, 3, 4 };
+    for (frame[6..], payload, 0..) |*f, b, i| f.* = b ^ @as(u8, @intCast(i % 4 + 1));
+    var w = peer.stream.writer(io, &.{});
+    try w.interface.writeAll(frame[0..8]);
+    _ = try peer.node.vat.sync(io);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try w.interface.writeAll(frame[8..]);
+    const opcode, const echo = try peer.next();
+    try testing.expectEqual(ws.Opcode.pong, opcode);
+    try testing.expectEqualStrings(payload, echo);
+}
+
+test "a vat over WebSocket answers a ping read in parts" {
+    for (ws_drivers) |driver| try test_ws_ping_read_in_parts(driver);
 }
 
 /// A hand-driven TLS 1.3 server for a vat's TLS client, which std's TLS
