@@ -8687,3 +8687,69 @@ test "a request whose send fails is freed once by its caller" {
         p.deinit(io);
     }
 }
+
+/// Each `foo` sends calls to `target` from inside the method, without
+/// waiting, until a send fails.
+const SendingFoo = struct {
+    io: Io,
+    target: TestInterface.Client,
+    sent: [128]rpc.Promise(TestInterface.Methods.foo) = undefined,
+    count: u32 = 0,
+    failure: ?anyerror = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *SendingFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        while (self.count < self.sent.len) {
+            const request = self.target.foo(self.io) catch |err| {
+                self.failure = err;
+                break;
+            };
+            self.sent[self.count] = request.send(self.io) catch |err| {
+                request.deinit(self.io);
+                self.failure = err;
+                break;
+            };
+            self.count += 1;
+        }
+        try (try call.results()).set_x("sent");
+    }
+};
+
+// A method runs on the vat's actor, which frees slots and promises: a send
+// from inside it fails as overloaded once none is free, where waiting for
+// one would wait for the actor itself.
+test "a send inside a server method fails once the vat runs out" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .calls_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var held: DeferFoo = .{};
+    const target: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &held)) };
+    defer target.raw.release(io);
+    var impl: SendingFoo = .{ .io = io, .target = target };
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var done: std.atomic.Value(bool) = .init(false);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    var waiter = try io.concurrent(wait_foo_done, .{ io, &promise, &done });
+    defer waiter.cancel(io) catch {};
+    for (0..5000) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.MethodWaits;
+    try testing.expectEqual(error.Overloaded, impl.failure.?);
+    try held.finish_all(io);
+    for (impl.sent[0..impl.count]) |*p| p.deinit(io);
+}
+
+fn wait_foo_done(io: Io, promise: *rpc.Promise(TestInterface.Methods.foo), done: *std.atomic.Value(bool)) Io.Cancelable!void {
+    _ = promise.wait(io) catch |err| if (err == error.Canceled) return error.Canceled;
+    done.store(true, .release);
+}

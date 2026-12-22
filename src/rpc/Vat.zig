@@ -2214,6 +2214,8 @@ fn promise_init(vat: *Vat, index: u32, refs: u32) void {
 /// A new pending promise with one reference. Any task.
 fn promise_new_user(vat: *Vat, io: Io) Error!u32 {
     if (vat.closed.load(.acquire)) return error.Closed;
+    // Only the actor running the method frees promises.
+    if (vat.in_method()) return vat.promise_new() orelse error.Overloaded;
     const index = vat.promise_free.getOne(io) catch |err| return map_queue_error(err);
     vat.promise_init(index, 1);
     return index;
@@ -2710,7 +2712,9 @@ pub fn request_start(
     method_id: u16,
 ) Error!RawRequest {
     if (vat.closed.load(.acquire)) return error.Closed;
-    const request: RawRequest = .{ .vat = vat, .slot = try vat.take_big(io) };
+    // Only the actor running the method frees slots.
+    const slot = if (vat.in_method()) vat.try_take_big() orelse return error.Overloaded else try vat.take_big(io);
+    const request: RawRequest = .{ .vat = vat, .slot = slot };
     try request_init(request, io, target, interface_id, method_id);
     return request;
 }
@@ -2740,6 +2744,7 @@ pub const RawPromise = struct {
     pub fn wait(self: RawPromise, io: Io) Error!RawResponse {
         const vat = self.vat;
         vat.check_promise(self.handle);
+        if (vat.in_method()) @panic("a server method waits for a result: only the actor running it could end the wait");
         const p = &vat.promises[self.handle.index];
         if (!p.event.isSet()) try wait_slow(vat, io, &p.event);
         assert(p.state == .done);
@@ -3218,6 +3223,15 @@ fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
 }
 
 /// Runs call `index` on `server`, the server of node `at`.
+/// The vat whose actor runs a server method on this thread, if one does.
+threadlocal var method_vat: ?*const Vat = null;
+
+/// Whether a server method of this vat runs on this thread: it runs on the
+/// actor, so it must not wait for what only the actor does.
+fn in_method(vat: *const Vat) bool {
+    return method_vat == vat;
+}
+
 fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     const slot = &vat.slots[index];
     const p_index = slot.promise.index;
@@ -3239,7 +3253,11 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     // target too, so the server lives until the call returns, even once
     // the caller dropped the capability, as in C++.
     p.params = index;
-    server.vtable.dispatch(server.ptr, &ctx) catch |err| {
+    const outer = method_vat;
+    method_vat = vat;
+    const dispatched = server.vtable.dispatch(server.ptr, &ctx);
+    method_vat = outer;
+    dispatched catch |err| {
         if (ctx.tail_slot != none) vat.slot_unref(ctx.tail_slot);
         if (ctx.pipeline_slot != none) vat.slot_unref(ctx.pipeline_slot);
         if (ctx.deferred) {

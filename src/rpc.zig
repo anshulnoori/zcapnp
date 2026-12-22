@@ -236,7 +236,9 @@ pub fn Request(comptime M: type) type {
         }
 
         /// Sends the call. When it fails, the request is still the
-        /// caller's to `deinit`, as before it was sent.
+        /// caller's to `deinit`, as before it was sent. Inside a server
+        /// method it fails with `Overloaded` once the vat has no promise
+        /// free, where waiting for one would wait for the method itself.
         pub fn send(self: Self, io: Io) Error!Promise(M) {
             return .{ .raw = try self.raw.send(io) };
         }
@@ -270,7 +272,8 @@ pub fn Promise(comptime M: type) type {
         const Self = @This();
 
         /// Waits for the call to return. The response stays valid, and may
-        /// move, until `deinit`.
+        /// move, until `deinit`. Panics inside a server method, which runs
+        /// on the actor that would end the wait.
         pub fn wait(self: *Self, io: Io) Error!Response(M) {
             return .{ .raw = try self.raw.wait(io) };
         }

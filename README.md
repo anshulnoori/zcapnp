@@ -118,7 +118,10 @@ A `Vat` holds every table, message buffer, and client, allocated once at
 `init` with the sizes in `rpc.Options`. One actor runs it, so its tables need
 no locks; any task can hold clients, send requests, and wait on promises.
 Server methods run on the actor and must not wait: one that needs another
-call's result calls `defer_return()` and finishes from a task.
+call's result calls `defer_return()` and finishes from a task. A wait inside
+a method panics. A method may send calls, but only the actor frees message
+slots and promises, so a send there fails with `error.Overloaded` once none
+is free instead of waiting.
 Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
 A method can end with a tail call, whose results its caller gets:
 `call.tail_request(target, M)` builds it and `call.tail_call(request)` hands
