@@ -7722,7 +7722,15 @@ fn test_linked_question_reused(driver: Driver) !void {
     _ = try p.sync(io, 1);
     // Q takes O's results: Q's tail is O.
     try send_take_from_other(p, io, q, 1);
-    try testing.expectEqual(vat.promises.len, (try p.sync(io, 1)).promises);
+    // A frame read while a `Return` waits for its writer parks until the
+    // write is reported: the barrier counts it received, not applied.
+    var u = try p.sync(io, 1);
+    for (0..5000) |_| {
+        if (u.parked == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+        u = try p.sync(io, 1);
+    } else return error.NeverUnparked;
+    try testing.expectEqual(vat.promises.len, u.promises);
     // O ends: W1 runs and frees Q, W2's tail call takes Q's index.
     r.impl.never.?.finish(io);
     r.impl.never = null;
