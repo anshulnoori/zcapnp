@@ -515,6 +515,9 @@ pub const PointerReader = struct {
 pub const CapTable = struct {
     clients: []Client,
     count: u32 = 0,
+    /// The vat whose clients the table holds, when it belongs to one: a
+    /// client of another vat would name an unrelated capability of it.
+    vat: @FieldType(Client, "vat") = null,
 
     pub fn get(self: *const CapTable, index: u32) ?Client {
         assert(self.count <= self.clients.len);
@@ -525,6 +528,7 @@ pub const CapTable = struct {
     /// Adds `client`, taking over its reference, and returns its index.
     pub fn add(self: *CapTable, client: Client) Error!u32 {
         assert(self.count <= self.clients.len);
+        if (self.vat != null and !client.is_null() and client.vat != self.vat) return error.InvalidCapability;
         if (self.count == self.clients.len) return error.CapTableFull;
         self.clients[self.count] = client;
         self.count += 1;

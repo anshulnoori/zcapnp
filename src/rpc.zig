@@ -56,7 +56,9 @@ pub fn no_delay(stream: Io.net.Stream) void {
 
 /// A reference to a capability. Each copy that is kept must be balanced:
 /// `dup` adds a reference and `release` drops one. Clients read from a
-/// message belong to that message and stay valid while it does.
+/// message belong to that message and stay valid while it does. A client
+/// belongs to its vat: messages and promises of another vat refuse it. To
+/// pass a capability on to another vat, serve a forwarder in that vat.
 pub const Client = struct {
     vat: ?*Vat = null,
     index: u32 = 0,
@@ -104,6 +106,10 @@ pub const Resolver = struct {
     /// Calls to the promise go to `to` from now on. The caller keeps its
     /// own reference to `to`.
     pub fn resolve(self: Resolver, io: Io, to: Client) void {
+        // A client of another vat is none of this vat's capabilities.
+        if (to.vat != null and to.vat != self.node.vat) {
+            return self.reject(io, .init(.failed, "capability of another vat"));
+        }
         self.node.vat.?.promise_resolve(io, self.node, to.dup());
     }
 

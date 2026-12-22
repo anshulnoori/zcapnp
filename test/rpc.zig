@@ -8310,3 +8310,31 @@ test "a burst of calls in one read gets every result on io_uring" {
         try testing.expectEqual(.results, ret.which());
     }
 }
+
+// A client belongs to its vat: a message or promise of another vat in the
+// same program refuses it, where it would name an unrelated capability of
+// that vat on the wire.
+test "a client of another vat is refused" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var pair: Pair = undefined;
+    try pair.init(io, .io, null);
+    defer pair.deinit(io);
+    var other: Pair = undefined;
+    try other.init(io, .io, null);
+    defer other.deinit(io);
+    const foreign: TestInterface.Client = .{ .raw = try other.client.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer foreign.raw.release(io);
+    var more: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    defer more.deinit();
+    const local: t.TestMoreStuff.Client = .{ .raw = try pair.client.vat.local_client(io, rpc.Server.of(t.TestMoreStuff, &more)) };
+    defer local.raw.release(io);
+    var request = try local.call_foo(io);
+    defer request.raw.discard(io);
+    try testing.expectError(error.InvalidCapability, (try request.params()).set_cap(foreign));
+    const p = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
+    defer p.client.raw.release(io);
+    p.resolver.resolve(io, foreign.raw);
+    try testing.expectError(error.Failed, expect_foo(io, p.client));
+}

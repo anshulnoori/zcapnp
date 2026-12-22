@@ -1201,7 +1201,7 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
         slot.* = .{
             .list_bytes = @alignCast(lists[i * list_bytes ..][0..list_bytes]),
             .bytes = @alignCast(vat.bytes_buffer[i * message ..][0..message]),
-            .caps = .{ .clients = vat.caps_buffer[i * caps ..][0..caps] },
+            .caps = .{ .clients = vat.caps_buffer[i * caps ..][0..caps], .vat = vat },
             .segments = vat.segments_buffer[i * segments ..][0..segments],
         };
     }
