@@ -11625,3 +11625,63 @@ test "a deferred call a task ended before its method failed returns once" {
         try testing.expectEqual(0, (try vat.sync(io)).deferred);
     }
 }
+
+/// Defers `foo` and keeps the handle for the test.
+const DeferKeeper = struct {
+    held: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *DeferKeeper, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.held = call.defer_return();
+    }
+};
+
+/// Holds the actor in `foo` until `go` is set.
+const ActorGate = struct {
+    in: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+
+    pub const partial = true;
+
+    pub fn foo(self: *ActorGate, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = call;
+        self.in.store(true, .release);
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+    }
+};
+
+// The shutdown fails and frees the deferred call before the actor reaches
+// the `set_pipeline` queued behind it.
+test "a deferred call's set_pipeline queued behind a shutdown is dropped" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var keeper: DeferKeeper = .{};
+        var gate: ActorGate = .{};
+        const k: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &keeper)) };
+        defer k.raw.release(io);
+        const g: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &gate)) };
+        defer g.raw.release(io);
+        var first = try (try k.foo(io)).send(io);
+        while ((try vat.sync(io)).deferred == 0) try io.sleep(.fromMilliseconds(1), .awake);
+        // Only the handle holds the call now.
+        first.deinit(io);
+        var d = keeper.held.?;
+        _ = try d.pipeline(io);
+        var held = try (try g.foo(io)).send(io);
+        while (!gate.in.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        // The actor is in `foo`: these two queue in this order.
+        switch (driver) {
+            .io => rpc.IoDriver.shutdown(vat, io),
+            .uring => if (builtin.os.tag == .linux) chain.nodes[0].uring.shutdown(io) else unreachable,
+        }
+        d.set_pipeline(io);
+        gate.go.store(true, .release);
+        _ = held.wait(io) catch {};
+        held.deinit(io);
+        d.finish(io);
+    }
+}
