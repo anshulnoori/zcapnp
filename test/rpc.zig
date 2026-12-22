@@ -9885,6 +9885,77 @@ fn test_deferred_end_full_inbox(driver: Driver) !void {
     try wait_bounded(io, &third);
 }
 
+/// The first call defers, keeps its handle, and fails anyway; later calls
+/// defer into `held`.
+const DeferKeepThenFail = struct {
+    stale: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+    held: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *DeferKeepThenFail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        if (self.stale == null) {
+            self.stale = call.defer_return();
+            return error.Failed;
+        }
+        self.held = call.defer_return();
+    }
+};
+
+// Round 5 r5-09 F1: a method that deferred its call and then failed left
+// its handle stale. Once a later call took the promise entry, finishing the
+// stale handle answered that call with the wrong results, and each stale
+// end leaked its results slot. A handle now ends only its own call.
+test "a deferred handle of a failed method ends no later call" {
+    for (drivers) |driver| try test_stale_deferred(driver);
+}
+
+fn test_stale_deferred(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: DeferKeepThenFail = .{};
+    const client: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+    };
+    defer client.raw.release(io);
+    var failed = try (try client.foo(io)).send(io);
+    const stale_index = failed.raw.handle.index;
+    try testing.expectError(error.Failed, failed.wait(io));
+    failed.deinit(io);
+    const before = try node.vat.sync(io);
+    // Calls until one takes the failed call's promise entry.
+    var reused = for (0..2 * node.vat.promises.len) |_| {
+        var p = try (try client.foo(io)).send(io);
+        _ = try node.vat.sync(io);
+        if (p.raw.handle.index == stale_index) break p;
+        var d = impl.held.?;
+        try (try d.results(io)).set_x("other");
+        d.finish(io);
+        _ = try p.wait(io);
+        p.deinit(io);
+    } else return error.EntryNotReused;
+    defer reused.deinit(io);
+    var stale = impl.stale.?;
+    try (try stale.results(io)).set_x("stale");
+    stale.finish(io);
+    var own = impl.held.?;
+    try (try own.results(io)).set_x("own");
+    own.finish(io);
+    const response = try reused.wait(io);
+    try testing.expectEqualStrings("own", try (try response.results()).get_x());
+    // The stale results went back too.
+    _ = try node.vat.sync(io);
+    const after = try node.vat.sync(io);
+    try testing.expectEqual(before.slots + 1, after.slots);
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {

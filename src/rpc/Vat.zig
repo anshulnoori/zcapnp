@@ -620,10 +620,11 @@ const PromiseEntry = struct {
     /// place while the response moves. Only the waiting task touches it.
     reader: layout.MessageReader = undefined,
     canceled: bool = false,
-    /// Whether a task holds the call deferred and may still end it. The
-    /// task and a shutdown each take it, under `Vat.deferred_lock`, and
-    /// only the one that took it ends the call.
-    deferred_held: std.atomic.Value(bool) = .init(false),
+    /// While a task holds the call deferred and may still end it, the
+    /// call's `held_tag`, else 0. The task and a shutdown each take it,
+    /// under `Vat.deferred_lock`, and only the one that took it ends the
+    /// call: a stale handle, of an earlier call in this entry, never can.
+    deferred_held: std.atomic.Value(u64) = .init(0),
     /// Set by the actor for a deferred call a shutdown took.
     deferred_taken: bool = false,
     /// Calls on this promise's pipeline waiting for a local result.
@@ -3288,7 +3289,7 @@ pub const CallContext = struct {
         self.deferred = true;
         self.vat.deferred += 1;
         self.vat.promise_ref(self.promise.index);
-        self.vat.promises[self.promise.index].deferred_held.store(true, .release);
+        self.vat.promises[self.promise.index].deferred_held.store(held_tag(self.promise), .release);
         // A pipeline built so far is the method's, set as it returns.
         var ctx = self.*;
         ctx.pipeline_slot = none;
@@ -3345,10 +3346,11 @@ pub const RawDeferred = struct {
         defer self.ctx.promise.index = none;
         assert(self.ctx.results_slot == none);
         self.drop_pipeline(io);
-        self.ctx.vat.end_deferred(io, self.ctx.promise, none, null, .{ .tail = .{
+        const ended = self.ctx.vat.end_deferred(io, self.ctx.promise, none, null, .{ .tail = .{
             .promise = self.ctx.promise,
             .slot = request.slot,
         } });
+        if (!ended) request.discard(io);
     }
 
     /// Hands the results, or `failure`, to the actor. The promise is the
@@ -3359,9 +3361,15 @@ pub const RawDeferred = struct {
         if (self.ctx.promise.index == none) return;
         defer self.ctx.promise.index = none;
         self.drop_pipeline(io);
-        self.ctx.vat.end_deferred(io, self.ctx.promise, self.ctx.results_slot, failure, .{
-            .deferred_return = .{ .promise = self.ctx.promise, .failed = failure != null },
-        });
+        const command: Command = .{ .deferred_return = .{
+            .promise = self.ctx.promise,
+            .failed = failure != null,
+        } };
+        const vat = self.ctx.vat;
+        const results = self.ctx.results_slot;
+        const ended = vat.end_deferred(io, self.ctx.promise, results, failure, command);
+        // Results written meanwhile go back unused.
+        if (!ended and results != none) vat.post_uncancelable(io, .{ .discard = results });
     }
 
     /// A pipeline built but never set goes back unused.
@@ -3389,8 +3397,9 @@ fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
 }
 
 /// Posts `command`, which ends deferred call `h` with `result` or
-/// `failure`, unless a shutdown failed the call first: then its slots go
-/// with the vat. `fail_deferred` closes the inbox under `deferred_lock`,
+/// `failure`, and returns true, unless a shutdown failed the call first,
+/// or the method that deferred it failed: then the caller frees what the
+/// handle built. `fail_deferred` closes the inbox under `deferred_lock`,
 /// so the end is posted under it too; but posting never waits there, as
 /// the actor, which alone makes room in the inbox, may wait for the lock.
 /// A full inbox is waited for without it. Any task.
@@ -3401,13 +3410,14 @@ fn end_deferred(
     result: u32,
     failure: ?Failure,
     command: Command,
-) void {
+) bool {
     const p = &vat.promises[h.index];
     while (true) {
         vat.deferred_lock.lockUncancelable(io);
         // A shutdown may also have freed the promise.
-        if (vat.closed.load(.monotonic) or !p.deferred_held.load(.acquire)) {
-            return vat.deferred_lock.unlock(io);
+        if (vat.closed.load(.monotonic) or p.deferred_held.load(.acquire) != held_tag(h)) {
+            vat.deferred_lock.unlock(io);
+            return false;
         }
         assert(p.state == .pending and p.route == .local);
         // The promise is the deferred call's until the command is applied.
@@ -3417,13 +3427,19 @@ fn end_deferred(
             vat.post_in_method(command) catch unreachable; // Not closed.
             break :posted true;
         } else (vat.inbox.putUncancelable(io, (&command)[0..1], 0) catch unreachable) == 1;
-        if (posted) p.deferred_held.store(false, .release) else p.result = none;
+        if (posted) p.deferred_held.store(0, .release) else p.result = none;
         vat.deferred_lock.unlock(io);
         if (vat.wake) |w| w.function(w.ctx);
-        if (posted) return;
+        if (posted) return true;
         // Waits for room, without the lock.
         vat.inbox.putOneUncancelable(io, .dropped) catch {};
     }
+}
+
+/// What `PromiseEntry.deferred_held` holds while the call `h` names is
+/// deferred.
+fn held_tag(h: Handle) u64 {
+    return @as(u64, 1) << 32 | h.generation;
 }
 
 /// Closes the inbox and fails each deferred call whose task has not ended
@@ -3435,7 +3451,7 @@ fn fail_deferred(vat: *Vat) void {
     vat.deferred_lock.lockUncancelable(vat.io);
     vat.closed.store(true, .release);
     vat.inbox.close(vat.io);
-    for (vat.promises) |*p| p.deferred_taken = p.deferred_held.swap(false, .acq_rel);
+    for (vat.promises) |*p| p.deferred_taken = p.deferred_held.swap(0, .acq_rel) != 0;
     vat.deferred_lock.unlock(vat.io);
     for (vat.promises, 0..) |*p, i| {
         if (!p.deferred_taken) continue;
@@ -3706,7 +3722,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
         if (ctx.pipeline_slot != none) vat.slot_unref(ctx.pipeline_slot);
         if (ctx.deferred) {
             // The method kept the call and failed anyway: it may not finish it.
-            vat.promises[p_index].deferred_held.store(false, .release);
+            vat.promises[p_index].deferred_held.store(0, .release);
             vat.deferred -= 1;
             vat.promise_unref(p_index);
         }
