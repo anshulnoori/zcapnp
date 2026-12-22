@@ -966,9 +966,9 @@ promise_free: Io.Queue(u32),
 sessions: []Session,
 session_free: Io.Queue(u16),
 inbox: Io.Queue(Command),
-/// Commands that server methods and release hooks posted while the inbox
-/// was full, in order: they run on the actor, which alone empties the
-/// inbox. Applied after the command the actor is on. Actor only.
+/// Commands that server methods and release hooks posted, in order: they
+/// run on the actor, which alone empties the inbox. Applied after the
+/// command the actor is on. Actor only.
 later: []Command = &.{},
 later_head: u32 = 0,
 later_count: u32 = 0,
@@ -1346,21 +1346,17 @@ pub fn post(vat: *Vat, io: Io, command: Command) Error!void {
 
 /// Like `post`, for cleanup that must not be skipped.
 pub fn post_uncancelable(vat: *Vat, io: Io, command: Command) void {
-    if (vat.in_method()) return vat.post_in_method(io, command) catch {};
+    if (vat.in_method()) return vat.post_in_method(command) catch {};
     vat.inbox.putOneUncancelable(io, command) catch return;
     if (vat.wake) |w| w.function(w.ctx);
 }
 
 /// Posts from a server method or release hook, which runs on the actor:
-/// waiting for room in the inbox would wait for itself, so the command
-/// goes to `later` instead, and so does every one after it until the
-/// actor applied them, to keep their order.
-fn post_in_method(vat: *Vat, io: Io, command: Command) error{Closed}!void {
+/// waiting for room in the inbox would wait for itself, so every command
+/// goes to `later`. None goes to the inbox even when it has room: the
+/// actor applies `later` first, so a later post would overtake it.
+fn post_in_method(vat: *Vat, command: Command) error{Closed}!void {
     assert(vat.in_method());
-    if (vat.later_count == 0) {
-        const put = vat.inbox.putUncancelable(io, (&command)[0..1], 0) catch return error.Closed;
-        if (put == 1) return;
-    }
     if (vat.closed.load(.acquire)) return error.Closed;
     assert(vat.later_count < vat.later.len);
     const len: u32 = @intCast(vat.later.len);
@@ -3006,7 +3002,7 @@ pub const RawRequest = struct {
         // After `shutdown` nothing would route the call or wake its waiter.
         // Its slot and promise, taken as the inbox closed, go with the vat.
         if (vat.in_method()) {
-            vat.post_in_method(io, .{ .call = self.slot }) catch return error.Closed;
+            vat.post_in_method(.{ .call = self.slot }) catch return error.Closed;
         } else {
             vat.inbox.putOneUncancelable(io, .{ .call = self.slot }) catch return error.Closed;
         }

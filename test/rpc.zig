@@ -9080,6 +9080,68 @@ test "a server method posts while the inbox is full" {
     _ = try held.finish_all(io);
 }
 
+/// Calls `target` once, waits until the inbox is full, and calls it again.
+const OrderedFullInboxFoo = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    target: t.TestCallOrder.Client,
+    full: std.atomic.Value(bool) = .init(false),
+    first: ?CallSequence = null,
+    second: ?CallSequence = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *OrderedFullInboxFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.first = call_sequence(self.io, self.target, 0) catch return error.Failed;
+        const inbox = &self.vat.inbox.type_erased;
+        while (@atomicLoad(usize, &inbox.len, .acquire) < inbox.buffer.len) {
+            self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        self.full.store(true, .release);
+        self.second = call_sequence(self.io, self.target, 1) catch return error.Failed;
+        try (try call.results()).set_x("done");
+    }
+};
+
+fn fill_inbox_ordered(io: Io, vat: *rpc.Vat, impl: *const OrderedFullInboxFoo) Io.Cancelable!void {
+    while (!impl.full.load(.acquire)) vat.post(io, .dropped) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+}
+
+// Review O1: calls a method sends reach their target in the order it sent
+// them, though the inbox filled between them. The first went to the inbox
+// and the second to `later`, which the actor applied first.
+test "a server method's calls keep their order across a full inbox" {
+    for (drivers) |driver| try test_method_calls_keep_their_order(driver);
+}
+
+fn test_method_calls_keep_their_order(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, .{ .sessions_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var order: TestCallOrderImpl = .{};
+    const target: t.TestCallOrder.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(t.TestCallOrder, &order)) };
+    defer target.raw.release(io);
+    var impl: OrderedFullInboxFoo = .{ .io = io, .vat = &node.vat, .target = target };
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    var filler = try io.concurrent(fill_inbox_ordered, .{ io, &node.vat, &impl });
+    defer filler.cancel(io) catch {};
+    try wait_bounded(io, &promise);
+    try testing.expectEqual(0, try sequence_of(io, &impl.first.?));
+    try testing.expectEqual(1, try sequence_of(io, &impl.second.?));
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {
