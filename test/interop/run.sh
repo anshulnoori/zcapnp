@@ -36,6 +36,9 @@ zig build-exe -OReleaseSafe --dep capnp --dep test_schema -Mroot=test/interop/te
 # calculator clients do).
 pair() {
   local name=$1 server=$2 client=$3 passes=${4:-5} log=$tmp/server.log pid port
+  # Empty the log first: the background server opens it after this shell
+  # goes on, so the wait below could read the last server's port.
+  : >"$log"
   $server 127.0.0.1:0 >"$log" 2>&1 &
   pid=$!
   for _ in $(seq 1 100); do
