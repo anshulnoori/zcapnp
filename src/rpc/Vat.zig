@@ -441,9 +441,9 @@ const PromiseStream = struct {
     role: enum { none, window, server } = .none,
     node: Handle = .{},
     bytes: u32 = 0,
-    /// The next promise in its node's `blocked` list.
+    /// The next promise in its node's `blocked` list, which holds a
+    /// window's call while its `outcome` is `pending`.
     next: u32 = none,
-    blocked: bool = false,
 };
 
 /// Bytes of stream calls in flight through one node before their senders
@@ -2843,7 +2843,6 @@ fn stream_send(vat: *Vat, at: u32, index: u32) bool {
     if (vat.stream_room(at)) {
         vat.stream_ready(p_index, .released);
     } else {
-        p.stream.blocked = true;
         const blocked = &e.stream.blocked;
         if (blocked.tail == none) {
             blocked.head = p_index;
@@ -2921,7 +2920,7 @@ fn stream_ended(vat: *Vat, index: u32) void {
             const w = &vat.clients[end].stream;
             w.bytes -= p.stream.bytes;
             w.calls -= 1;
-            if (p.stream.blocked) vat.stream_unblock(end, index);
+            if (p.stream.outcome == .pending) vat.stream_unblock(end, index);
             // A local server's failure fails every call to it: a peer's
             // stays with the window it came through, as `rpc.c++` keeps a
             // flow controller per connection.
@@ -2971,7 +2970,6 @@ fn stream_unblock(vat: *Vat, at: u32, index: u32) void {
             if (prev == none) blocked.head = next else vat.promises[prev].stream.next = next;
             if (blocked.tail == index) blocked.tail = prev;
             vat.promises[index].stream.next = none;
-            vat.promises[index].stream.blocked = false;
             return;
         }
         prev = it;
