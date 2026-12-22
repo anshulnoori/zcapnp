@@ -7872,6 +7872,38 @@ test "a local call applied after shutdown fails" {
     for (drivers) |driver| try test_local_call_after_shutdown(driver);
 }
 
+/// A local promise made after a shutdown is posted, and called before the
+/// actor applies it, is broken with the vat, and the closed vat makes no
+/// more: nothing would resolve them.
+fn test_local_promise_call_after_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    node.driver = driver;
+    try node.vat.init(testing.allocator, io, Pair.options);
+    if (driver == .uring) if (builtin.os.tag == .linux) try node.uring.init(&node.vat, testing.allocator) else unreachable;
+    defer node.deinit();
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&node.vat, io),
+        .uring => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
+    }
+    const p = try rpc.new_promise(TestInterface.Client, &node.vat);
+    defer p.client.raw.release(io);
+    var promise = try (try p.client.foo(io)).send(io);
+    defer promise.deinit(io);
+    var actors: Io.Group = .init;
+    switch (driver) {
+        .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .uring => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
+    }
+    try actors.await(io);
+    try testing.expectError(error.Disconnected, promise.wait(io));
+    try testing.expectError(error.Closed, rpc.new_promise(TestInterface.Client, &node.vat));
+}
+
+test "a call on a local promise made after shutdown is posted fails" {
+    for (drivers) |driver| try test_local_promise_call_after_shutdown(driver);
+}
+
 const ShutdownRacer = struct {
     promises: [8]rpc.Promise(TestInterface.Methods.foo) = undefined,
     sent: usize = 0,

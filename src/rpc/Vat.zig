@@ -2216,6 +2216,8 @@ pub fn local_client(vat: *Vat, io: Io, server: Server) Error!Client {
 /// exactly once. Calls to the promise wait until it resolves, then go to
 /// its resolution in the order they were made. Any task.
 pub fn promise_client(vat: *Vat) Error!Client {
+    // Nothing would resolve or break it.
+    if (vat.closed.load(.acquire)) return error.Closed;
     const index = vat.client_take() orelse return error.Overloaded;
     vat.client_init(index, .promise);
     vat.clients[index].refs.store(2, .monotonic);
