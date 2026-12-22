@@ -8,6 +8,13 @@ const testing = std.testing;
 const Io = std.Io;
 const capnp = @import("capnp");
 const rpc = capnp.rpc;
+
+/// Sends `request`, discarding it when the send fails.
+fn send_now(request: anytype, io: Io) rpc.Error!rpc.Promise(@TypeOf(request).Method) {
+    var r = request;
+    errdefer r.deinit(io);
+    return r.send(io);
+}
 const t = @import("test_schema");
 
 const TestInterface = t.TestInterface;
@@ -578,10 +585,10 @@ fn test_large_messages(driver: Driver) !void {
     var corges: [4]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
     var graults: [4]rpc.Promise(t.TestExtends.Methods.grault) = undefined;
     for (&corges, &graults) |*c, *g| {
-        const request = try client.corge(io);
+        var request = try client.corge(io);
         LargeImpl.fill(try (try request.params()).init_data_field(LargeImpl.bytes), 7);
         c.* = try request.send(io);
-        g.* = try (try client.grault(io)).send(io);
+        g.* = try send_now(try client.grault(io), io);
     }
     for (&corges, &graults) |*c, *g| {
         defer c.deinit(io);
@@ -592,7 +599,7 @@ fn test_large_messages(driver: Driver) !void {
     }
     // A message larger than `message_bytes_max` fails as too large, not as
     // out of memory.
-    const request = try client.corge(io);
+    var request = try client.corge(io);
     defer request.deinit(io);
     const params = try request.params();
     try testing.expectError(
@@ -667,11 +674,11 @@ fn test_release(driver: Driver) !void {
     defer impl.deinit();
     defer client.raw.release(io);
 
-    var p1 = try (try client.get_handle(io)).send(io);
+    var p1 = try send_now(try client.get_handle(io), io);
     const r1 = try p1.wait(io);
     const handle1 = (try (try r1.results()).get_handle()).raw.dup();
     p1.deinit(io);
-    var p2 = try (try client.get_handle(io)).send(io);
+    var p2 = try send_now(try client.get_handle(io), io);
     const r2 = try p2.wait(io);
     const handle2 = (try (try r2.results()).get_handle()).raw.dup();
     try testing.expectEqual(2, impl.handle_count.load(.monotonic));
@@ -715,15 +722,15 @@ fn test_retainandrelease(driver: Driver) !void {
     try testing.expectEqual(1, try sequence_of(io, &seq));
 
     {
-        var p = try (try client.call_held(io)).send(io);
+        var p = try send_now(try client.call_held(io), io);
         defer p.deinit(io);
-        const r = try p.wait(io);
+        var r = try p.wait(io);
         try testing.expectEqualStrings("bar", try (try r.results()).get_s());
     }
     {
-        var p = try (try client.get_held(io)).send(io);
+        var p = try send_now(try client.get_held(io), io);
         defer p.deinit(io);
-        const r = try p.wait(io);
+        var r = try p.wait(io);
         const copy = try (try r.results()).get_cap();
         // The held capability is this vat's own: calling it stays local.
         try expect_foo(io, copy);
@@ -830,7 +837,7 @@ fn test_call_broken_promise(driver: Driver) !void {
         defer held.deinit(io);
         _ = try held.wait(io);
     }
-    var call = try (try client.call_held(io)).send(io);
+    var call = try send_now(try client.call_held(io), io);
     defer call.deinit(io);
     // The held call waits on the promise: its method has not returned.
     try settle(io, &pair, 1);
@@ -1014,12 +1021,12 @@ fn test_promise_resolved_to_its_own_call(driver: Driver) !void {
 
     for (0..2) |depth| {
         const promise = try rpc.new_promise(t.TestMoreStuff.Client, vat);
-        var first = try (try promise.client.echo(io)).send(io);
+        var first = try send_now(try promise.client.echo(io), io);
         var pipeline = try first.pipeline().get_cap(io);
         var second: ?@TypeOf(first) = null;
         if (depth == 1) {
             const more: t.TestMoreStuff.Client = .{ .raw = pipeline.raw };
-            second = try (try more.echo(io)).send(io);
+            second = try send_now(try more.echo(io), io);
             const next = try second.?.pipeline().get_cap(io);
             pipeline.raw.release(io);
             pipeline = next;
@@ -1127,7 +1134,7 @@ fn test_release_on_cancel(driver: Driver) !void {
     defer client.raw.release(io);
     try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
 
-    var promise = try (try client.get_handle(io)).send(io);
+    var promise = try send_now(try client.get_handle(io), io);
     const question = try raw.next_call();
     const before = try raw.sync(io, 0);
     promise.deinit(io);
@@ -1245,7 +1252,7 @@ fn test_embargo_null(driver: Driver) !void {
     defer impl.deinit();
     defer client.raw.release(io);
 
-    var promise = try (try client.get_null(io)).send(io);
+    var promise = try send_now(try client.get_null(io), io);
     defer promise.deinit(io);
     const cap = try promise.pipeline().get_null_cap(io);
     defer cap.raw.release(io);
@@ -1371,7 +1378,7 @@ fn test_dropping_capability_during_call(driver: Driver) !void {
     const client = try pair.bootstrap(io, t.TestMoreStuff);
     defer client.raw.release(io);
 
-    var held = try (try client.get_held(io)).send(io);
+    var held = try send_now(try client.get_held(io), io);
     const cap = try held.pipeline().get_cap(io);
     held.deinit(io);
     var request = try cap.foo(io);
@@ -1459,7 +1466,7 @@ fn test_local_basic(driver: Driver) !void {
     (try foo.params()).set_j(true);
     var foo_promise = try foo.send(io);
     defer foo_promise.deinit(io);
-    var bar_promise = try (try client.bar(io)).send(io);
+    var bar_promise = try send_now(try client.bar(io), io);
     defer bar_promise.deinit(io);
     const response = try foo_promise.wait(io);
     try testing.expectEqualStrings("foo", try (try response.results()).get_x());
@@ -1486,7 +1493,7 @@ fn test_local_inheritance(driver: Driver) !void {
     (try foo.params()).set_i(321);
     var foo_promise = try foo.send(io);
     defer foo_promise.deinit(io);
-    var grault_promise = try (try client.grault(io)).send(io);
+    var grault_promise = try send_now(try client.grault(io), io);
     defer grault_promise.deinit(io);
     const grault = try grault_promise.wait(io);
     try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
@@ -1537,7 +1544,7 @@ fn test_local_pipelining(driver: Driver, wait_first: bool) !void {
     var foo_promise = try foo.send(io);
     defer foo_promise.deinit(io);
     const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
-    var grault_promise = try (try extends.grault(io)).send(io);
+    var grault_promise = try send_now(try extends.grault(io), io);
     defer grault_promise.deinit(io);
     const response = try foo_promise.wait(io);
     try testing.expectEqualStrings("bar", try (try response.results()).get_x());
@@ -1577,7 +1584,7 @@ fn test_set_pipeline(driver: Driver, remote: bool, from_task: bool) !void {
     }
     defer client.raw.release(io);
 
-    var promise = try (try client.get_cap_pipeline_only(io)).send(io);
+    var promise = try send_now(try client.get_cap_pipeline_only(io), io);
     defer promise.deinit(io);
     const out_cap = try promise.pipeline().get_out_box().get_cap(io);
     defer out_cap.raw.release(io);
@@ -1586,7 +1593,7 @@ fn test_set_pipeline(driver: Driver, remote: bool, from_task: bool) !void {
     var foo_promise = try foo.send(io);
     defer foo_promise.deinit(io);
     const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
-    var grault_promise = try (try extends.grault(io)).send(io);
+    var grault_promise = try send_now(try extends.grault(io), io);
     defer grault_promise.deinit(io);
 
     const response = try foo_promise.wait(io);
@@ -1623,7 +1630,7 @@ fn test_pipeline_never_set(driver: Driver) !void {
     defer client.raw.release(io);
     const before = try impl.vat.sync(io);
 
-    var promise = try (try client.get_cap_pipeline_only(io)).send(io);
+    var promise = try send_now(try client.get_cap_pipeline_only(io), io);
     _ = try impl.vat.sync(io);
     try impl.tasks.await(io);
     impl.pipeline_only.?.fail(io, .init(.failed, "test over"));
@@ -1690,7 +1697,7 @@ fn test_settle_waits_for_deferred_calls(driver: Driver) !void {
     try testing.expectEqual(1, foo_count.load(.monotonic));
     const vat = p.raw.vat;
     try testing.expect(vat.promises[p.raw.handle.index].event.isSet());
-    const r = try p.wait(io);
+    var r = try p.wait(io);
     try testing.expectEqualStrings("bar", try (try r.results()).get_s());
 }
 
@@ -1728,7 +1735,7 @@ const TestTailCallerImpl = struct {
         self.count += 1;
         const params = try call.params();
         const callee = if (self.callee.is_null()) (try params.get_callee()).raw else self.callee;
-        const request = try call.tail_request(callee, TailCallee.Methods.foo);
+        var request = try call.tail_request(callee, TailCallee.Methods.foo);
         errdefer request.deinit(self.io);
         const tail_params = try request.params();
         tail_params.set_i(params.get_i());
@@ -2035,7 +2042,7 @@ fn test_method_throws_exception(driver: Driver) !void {
     defer impl.deinit();
     defer client.raw.release(io);
 
-    var p = try (try client.throw_exception(io)).send(io);
+    var p = try send_now(try client.throw_exception(io), io);
     defer p.deinit(io);
     try testing.expectError(error.Failed, p.wait(io));
     try testing.expect(p.failure() != null);
@@ -2053,7 +2060,7 @@ fn test_call_unimplemented_method(driver: Driver) !void {
     defer impl.deinit();
     defer client.raw.release(io);
 
-    var p = try (try client.get_enormous_string(io)).send(io);
+    var p = try send_now(try client.get_enormous_string(io), io);
     defer p.deinit(io);
     try testing.expectError(error.Unimplemented, p.wait(io));
 }
@@ -2274,7 +2281,7 @@ const Raw = struct {
     fn send_resolve(raw: *Raw, io: Io, id: u32, to: ?Descriptor) !void {
         var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
-        const r = try (try msg.init_root(rpc.wire.Message)).init_resolve();
+        var r = try (try msg.init_root(rpc.wire.Message)).init_resolve();
         r.set_promise_id(id);
         if (to) |d| switch (d) {
             .sender_hosted => |e| (try r.init_cap()).set_sender_hosted(e),
@@ -3046,7 +3053,7 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
     defer client.raw.release(io);
     try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
 
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     const question = try raw.next_call();
     var msg: capnp.MessageBuilder = try .init(testing.allocator);
@@ -3176,7 +3183,7 @@ fn test_reexported_promise_resolves_with_its_import(driver: Driver) !void {
     var reply = try b.next_return(1);
     const promise_id = blk: {
         defer reply.deinit();
-        const r = try (try reply.get_root(rpc.wire.Message)).get_return();
+        var r = try (try reply.get_root(rpc.wire.Message)).get_return();
         const caps = try (try r.get_results()).get_cap_table();
         try testing.expectEqual(1, caps.len());
         const d = caps.get(0);
@@ -3199,7 +3206,7 @@ fn test_reexported_promise_resolves_with_its_import(driver: Driver) !void {
         defer m.deinit();
         const root = try m.get_root(rpc.wire.Message);
         if (root.which() != .resolve) continue;
-        const r = try root.get_resolve();
+        var r = try root.get_resolve();
         try testing.expectEqual(promise_id, r.get_promise_id());
         try testing.expectEqual(rpc.wire.Resolve.Which.exception, r.which());
         break;
@@ -4276,7 +4283,7 @@ fn get_held_promise(raw: *Raw, io: Io, minter: *Minter, bootstrap: u32, question
     });
     var reply = try raw.next_return(question);
     defer reply.deinit();
-    const r = try (try reply.get_root(rpc.wire.Message)).get_return();
+    var r = try (try reply.get_root(rpc.wire.Message)).get_return();
     const caps = try (try r.get_results()).get_cap_table();
     try testing.expectEqual(1, caps.len());
     const d = caps.get(0);
@@ -4362,7 +4369,7 @@ fn test_shutdown_with_a_full_outbox(driver: Driver) !void {
     // 16 MiB of calls, more than the socket buffers hold.
     var promises: [400]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
     for (&promises) |*p| {
-        const request = try client.corge(io);
+        var request = try client.corge(io);
         @memset(try (try request.params()).init_data_field(40 * 1024), 7);
         p.* = try request.send(io);
     }
@@ -4919,7 +4926,7 @@ fn test_streaming_blocks_later_calls(driver: Driver) !void {
     defer p2.deinit(io);
     var p3 = try stream_i(io, cap, 456);
     defer p3.deinit(io);
-    var p4 = try (try cap.finish_stream(io)).send(io);
+    var p4 = try send_now(try cap.finish_stream(io), io);
     defer p4.deinit(io);
     _ = try vat.sync(io);
     try testing.expect(!is_done(&p1) and !is_done(&p2) and !is_done(&p3) and !is_done(&p4));
@@ -4964,7 +4971,7 @@ fn test_streaming_can_be_canceled(driver: Driver) !void {
     var p2 = try stream_j(io, cap, 321);
     var p3 = try stream_i(io, cap, 456);
     defer p3.deinit(io);
-    var p4 = try (try cap.finish_stream(io)).send(io);
+    var p4 = try send_now(try cap.finish_stream(io), io);
     defer p4.deinit(io);
     p2.deinit(io);
     _ = try vat.sync(io);
@@ -5007,7 +5014,7 @@ fn test_streaming_failure_cascades(driver: Driver) !void {
     defer p2.deinit(io);
     var p3 = try stream_i(io, cap, 456);
     defer p3.deinit(io);
-    var p4 = try (try cap.finish_stream(io)).send(io);
+    var p4 = try send_now(try cap.finish_stream(io), io);
     defer p4.deinit(io);
     _ = try vat.sync(io);
     try testing.expect(!is_done(&p1) and !is_done(&p2) and !is_done(&p3) and !is_done(&p4));
@@ -5086,7 +5093,7 @@ fn test_streaming_over_a_chain(driver: Driver) !void {
     try sender.wait_sent(io, window - 1);
     var last = try stream_i(io, promise.client, window);
     defer last.deinit(io);
-    var finish = try (try promise.client.finish_stream(io)).send(io);
+    var finish = try send_now(try promise.client.finish_stream(io), io);
     defer finish.deinit(io);
 
     var impl: TestStreamingImpl = .{};
@@ -5203,7 +5210,7 @@ fn test_stream_return_under_an_embargo(driver: Driver) !void {
 }
 
 fn expect_finish(io: Io, cap: Streaming.Client) !void {
-    var promise = try (try cap.finish_stream(io)).send(io);
+    var promise = try send_now(try cap.finish_stream(io), io);
     defer promise.deinit(io);
     _ = try promise.wait(io);
 }
@@ -5265,7 +5272,7 @@ fn test_streaming_survives_dropped_client(driver: Driver) !void {
         (try request.params()).set_i(i);
         try request.send_stream(io);
     }
-    var finish = try (try cap.finish_stream(io)).send(io);
+    var finish = try send_now(try cap.finish_stream(io), io);
     defer finish.deinit(io);
     try testing.expectEqual(0, impl.i_sum);
     cap.raw.release(io);
@@ -5797,12 +5804,12 @@ fn test_return_frees_held_question(driver: Driver, unimplemented: bool) !void {
     var promises: [Pair.options.calls_max]rpc.Promise(t.TestMoreStuff.Methods.get_held) = undefined;
     var questions: [Pair.options.calls_max]u32 = undefined;
     for (&promises, &questions) |*p, *q| {
-        p.* = try (try client.get_held(io)).send(io);
+        p.* = try send_now(try client.get_held(io), io);
         q.* = try raw.next_call();
     }
     defer for (promises[1..]) |*p| p.deinit(io);
     const cap = try promises[0].pipeline().get_cap(io);
-    var foo = try (try cap.foo(io)).send(io);
+    var foo = try send_now(try cap.foo(io), io);
     defer foo.deinit(io);
     cap.raw.release(io);
     _ = try raw.sync(io, 0);
@@ -5867,7 +5874,7 @@ fn test_reexported_promise_on_disconnect(driver: Driver) !void {
     var reply = try b.next_return(1);
     const promise_id = blk: {
         defer reply.deinit();
-        const r = try (try reply.get_root(rpc.wire.Message)).get_return();
+        var r = try (try reply.get_root(rpc.wire.Message)).get_return();
         const caps = try (try r.get_results()).get_cap_table();
         break :blk caps.get(0).get_sender_promise();
     };
@@ -5882,7 +5889,7 @@ fn test_reexported_promise_on_disconnect(driver: Driver) !void {
         defer m.deinit();
         const root = try m.get_root(rpc.wire.Message);
         if (root.which() == .resolve) {
-            const r = try root.get_resolve();
+            var r = try root.get_resolve();
             try testing.expectEqual(promise_id, r.get_promise_id());
             broken = r.which() == .exception;
         }
@@ -6240,7 +6247,7 @@ fn test_echoed_bootstrap(driver: Driver) !void {
     defer bootstrap.deinit();
     try echo_unimplemented(&raw, io, &bootstrap);
     _ = try raw.sync(io, 0);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     _ = try raw.sync(io, 0);
     try testing.expect(promise.failure() != null);
@@ -6609,7 +6616,7 @@ fn test_failed_write_frees_slots(driver: Driver) !void {
     try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
     var promises: [400]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
     for (&promises) |*p| {
-        const request = try client.corge(io);
+        var request = try client.corge(io);
         @memset(try (try request.params()).init_data_field(40 * 1024), 7);
         p.* = try request.send(io);
     }
@@ -6713,11 +6720,11 @@ test "a long chain of pipelined calls runs in bounded stack" {
     defer root.raw.release(io);
     const promises = try testing.allocator.alloc(rpc.Promise(t.TestMoreStuff.Methods.echo), n);
     defer testing.allocator.free(promises);
-    promises[0] = try (try root.echo(io)).send(io);
+    promises[0] = try send_now(try root.echo(io), io);
     var cap = try promises[0].pipeline().get_cap(io);
     for (1..n) |i| {
         const target: t.TestMoreStuff.Client = .{ .raw = cap.raw };
-        promises[i] = try (try target.echo(io)).send(io);
+        promises[i] = try send_now(try target.echo(io), io);
         cap.raw.release(io);
         cap = try promises[i].pipeline().get_cap(io);
     }
@@ -6749,16 +6756,16 @@ test "a call pipelined on one waiting to be redelivered runs" {
     const Promise = rpc.Promise(t.TestMoreStuff.Methods.echo);
     var promises: [chain + 3]Promise = undefined;
     var caps: [chain + 3]t.TestCallOrder.Client = undefined;
-    promises[0] = try (try root.echo(io)).send(io);
+    promises[0] = try send_now(try root.echo(io), io);
     caps[0] = try promises[0].pipeline().get_cap(io);
     for (1..chain) |i| {
         const target: t.TestMoreStuff.Client = .{ .raw = caps[i - 1].raw };
-        promises[i] = try (try target.echo(io)).send(io);
+        promises[i] = try send_now(try target.echo(io), io);
         caps[i] = try promises[i].pipeline().get_cap(io);
     }
     // X on the last call of the chain.
     const x = chain;
-    promises[x] = try (try (t.TestMoreStuff.Client{ .raw = caps[chain - 1].raw }).echo(io)).send(io);
+    promises[x] = try send_now(try (t.TestMoreStuff.Client{ .raw = caps[chain - 1].raw }).echo(io), io);
     caps[x] = try promises[x].pipeline().get_cap(io);
     // Z on the one before, given X's pipeline.
     const z = chain + 1;
@@ -6768,7 +6775,7 @@ test "a call pipelined on one waiting to be redelivered runs" {
     caps[z] = try promises[z].pipeline().get_cap(io);
     // W on Z.
     const w = chain + 2;
-    promises[w] = try (try (t.TestMoreStuff.Client{ .raw = caps[z].raw }).echo(io)).send(io);
+    promises[w] = try send_now(try (t.TestMoreStuff.Client{ .raw = caps[z].raw }).echo(io), io);
     caps[w] = try promises[w].pipeline().get_cap(io);
     try settle(io, &pair, 1);
     try server.finish_held(&pair.server.vat);
@@ -6995,7 +7002,7 @@ fn test_release_after_waiting_calls(driver: Driver, local: bool) !void {
         const root = try m.get_root(rpc.wire.Message);
         switch (root.which()) {
             .release => {
-                const r = try root.get_release();
+                var r = try root.get_release();
                 if (r.get_id() == 7) released_7 = true;
             },
             .call => {
@@ -7044,7 +7051,7 @@ fn test_finish_before_waiting_calls(driver: Driver) !void {
     var promises: [3]rpc.Promise(TestInterface.Methods.foo) = undefined;
     var questions: [2]u32 = undefined;
     for (&promises, 0..) |*p, i| {
-        const request = try client.foo(io);
+        var request = try client.foo(io);
         p.* = try request.send(io);
         if (i < 2) questions[i] = try raw.next_call();
     }
@@ -7106,7 +7113,7 @@ fn test_fanout_pipelined(driver: Driver) !void {
     for (&graults, &promises) |*g, *p| {
         const out_cap = try p.pipeline().get_out_box().get_cap(io);
         const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
-        g.* = try (try extends.grault(io)).send(io);
+        g.* = try send_now(try extends.grault(io), io);
         out_cap.raw.release(io);
         p.deinit(io);
     }
@@ -7511,7 +7518,7 @@ fn test_blocked_writer_ends(driver: Driver, how: enum { shutdown, cancel }) !voi
     try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
     var promises: [100]rpc.Promise(t.TestExtends.Methods.corge) = undefined;
     for (&promises) |*p| {
-        const request = try client.corge(io);
+        var request = try client.corge(io);
         @memset(try (try request.params()).init_data_field(40 * 1024), 7);
         p.* = try request.send(io);
     }
@@ -7871,7 +7878,7 @@ fn test_local_call_after_shutdown(driver: Driver) !void {
         .io => rpc.IoDriver.shutdown(&node.vat, io),
         .uring => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
     }
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
@@ -7913,7 +7920,7 @@ fn test_attach_racing_shutdown(driver: Driver) !void {
     };
     const client: TestInterface.Client = .{ .raw = try node.vat.bootstrap(io, session) };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
@@ -7992,7 +7999,7 @@ fn test_local_promise_call_after_shutdown(driver: Driver) !void {
     }
     const p = try rpc.new_promise(TestInterface.Client, &node.vat);
     defer p.client.raw.release(io);
-    var promise = try (try p.client.foo(io)).send(io);
+    var promise = try send_now(try p.client.foo(io), io);
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
@@ -8208,7 +8215,7 @@ fn test_failed_stream_finishes(driver: Driver) !void {
     const q = try raw.next_call();
     try send_return_exception(&raw, io, q);
     _ = try raw.sync(io, 0);
-    var finish = try (try client.finish_stream(io)).send(io);
+    var finish = try send_now(try client.finish_stream(io), io);
     defer finish.deinit(io);
     // The `Finish` comes before the next call.
     while (true) {
@@ -8341,7 +8348,7 @@ fn test_releases_pass_waiting_calls(driver: Driver) !void {
     r.impl.held = .{};
     defer ms.raw.release(io);
     var promises: [2]rpc.Promise(MoreStuff.Methods.echo) = undefined;
-    for (&promises) |*p| p.* = try (try ms.echo(io)).send(io);
+    for (&promises) |*p| p.* = try send_now(try ms.echo(io), io);
     defer for (&promises) |*p| p.deinit(io);
     _ = try r.raw.sync(io, 0);
     for (100..100 + 500) |q| {
@@ -8480,7 +8487,7 @@ test "a deferred handle used again after finish does nothing" {
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
     var promises: [64]rpc.Promise(TestInterface.Methods.foo) = undefined;
-    promises[0] = try (try client.foo(io)).send(io);
+    promises[0] = try send_now(try client.foo(io), io);
     while ((try node.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
     var first = impl.held[0];
     try (try first.results(io)).set_x("first");
@@ -8490,7 +8497,7 @@ test "a deferred handle used again after finish does nothing" {
     // Calls, left deferred, until one takes the first call's entry.
     var i: u32 = 1;
     while (i < promises.len) : (i += 1) {
-        promises[i] = try (try client.foo(io)).send(io);
+        promises[i] = try send_now(try client.foo(io), io);
         while ((try node.vat.sync(io)).deferred < i) try io.sleep(.fromMilliseconds(1), .awake);
         if (impl.held[i].raw.ctx.promise.index == impl.held[0].raw.ctx.promise.index) break;
     } else return error.NoReuse;
@@ -8524,7 +8531,7 @@ test "a deferred handle tail-called after finish does nothing" {
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
     var promises: [64]rpc.Promise(TestInterface.Methods.foo) = undefined;
-    promises[0] = try (try client.foo(io)).send(io);
+    promises[0] = try send_now(try client.foo(io), io);
     while ((try node.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
     var first = impl.held[0];
     try (try first.results(io)).set_x("first");
@@ -8533,7 +8540,7 @@ test "a deferred handle tail-called after finish does nothing" {
     promises[0].deinit(io);
     var i: u32 = 1;
     while (i < promises.len) : (i += 1) {
-        promises[i] = try (try client.foo(io)).send(io);
+        promises[i] = try send_now(try client.foo(io), io);
         while ((try node.vat.sync(io)).deferred < i) try io.sleep(.fromMilliseconds(1), .awake);
         if (impl.held[i].raw.ctx.promise.index == impl.held[0].raw.ctx.promise.index) break;
     } else return error.NoReuse;
@@ -8837,10 +8844,37 @@ test "frames behind a parked call stay unread" {
     for (drivers) |driver| try test_parked_tail(driver);
 }
 
+test "send takes its request, so a deinit after it does nothing" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var count: Counter = .init(0);
+        var impl: TestInterfaceImpl = .{ .call_count = &count };
+        var pair: Pair = undefined;
+        try pair.init(io, driver, rpc.Server.of(TestInterface, &impl));
+        defer pair.deinit(io);
+        const client = try pair.bootstrap(io, TestInterface);
+        defer client.raw.release(io);
+        var request = try client.foo(io);
+        defer request.deinit(io);
+        const params = try request.params();
+        params.set_i(123);
+        params.set_j(true);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        // The request is spent: dropping it again must not free the slot
+        // its call now holds.
+        request.deinit(io);
+        _ = try promise.wait(io);
+        var unsent = try client.foo(io);
+        unsent.deinit(io);
+        unsent.deinit(io);
+    }
+}
+
 /// A request whose `send` fails stays the caller's: the usual `errdefer
 /// request.deinit` frees its slot, once.
 fn send_or_deinit(io: Io, client: TestInterface.Client) !void {
-    const request = try client.foo(io);
+    var request = try client.foo(io);
     errdefer request.deinit(io);
     var promise = try request.send(io);
     promise.deinit(io);
@@ -8862,7 +8896,7 @@ test "a request whose send fails is freed once by its caller" {
     // Deferred calls take every promise: the next send waits for one.
     var promises: [64]rpc.Promise(TestInterface.Methods.foo) = undefined;
     const n = node.vat.promises.len;
-    for (promises[0..n]) |*p| p.* = try (try client.foo(io)).send(io);
+    for (promises[0..n]) |*p| p.* = try send_now(try client.foo(io), io);
     while ((try node.vat.sync(io)).deferred < n) try io.sleep(.fromMilliseconds(1), .awake);
     var sender = try io.concurrent(send_or_deinit, .{ io, client });
     try io.sleep(.fromMilliseconds(20), .awake);
@@ -8888,7 +8922,7 @@ const SendingFoo = struct {
 
     pub fn foo(self: *SendingFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         while (self.count < self.sent.len) {
-            const request = self.target.foo(self.io) catch |err| {
+            var request = self.target.foo(self.io) catch |err| {
                 self.failure = err;
                 break;
             };
@@ -8922,7 +8956,7 @@ test "a send inside a server method fails once the vat runs out" {
     var impl: SendingFoo = .{ .io = io, .target = target };
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     try wait_bounded(io, &promise);
     try testing.expectEqual(error.Overloaded, impl.failure.?);
@@ -8949,7 +8983,7 @@ const RequestingFoo = struct {
             };
             self.count += 1;
         }
-        for (requests[0..self.count]) |r| r.deinit(self.io);
+        for (requests[0..self.count]) |*r| r.deinit(self.io);
         try (try call.results()).set_x("started");
     }
 };
@@ -8972,7 +9006,7 @@ test "a request started inside a server method fails once the slots run out" {
     var impl: RequestingFoo = .{ .io = io, .target = target };
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     try wait_bounded(io, &promise);
     try testing.expectEqual(error.Overloaded, impl.failure.?);
@@ -9099,7 +9133,7 @@ fn test_stream_send_in_method(driver: Driver) !void {
     var forwarder: StreamForwarder = .{ .io = io, .target = target };
     const front: Streaming.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(Streaming, &forwarder)) };
     defer front.raw.release(io);
-    var promise = try (try front.finish_stream(io)).send(io);
+    var promise = try send_now(try front.finish_stream(io), io);
     defer promise.deinit(io);
     try wait_bounded(io, &promise);
     try testing.expectEqual(error.Sent, forwarder.outcome.?);
@@ -9132,7 +9166,7 @@ const FullInboxFoo = struct {
         }
         self.full.store(true, .release);
         for (0..2) |_| {
-            const request = try self.target.foo(self.io);
+            var request = try self.target.foo(self.io);
             var promise = request.send(self.io) catch |err| {
                 request.deinit(self.io);
                 self.failure = err;
@@ -9170,7 +9204,7 @@ test "a server method posts while the inbox is full" {
     var impl: FullInboxFoo = .{ .io = io, .vat = &node.vat, .target = target };
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     var filler = try io.concurrent(fill_inbox, .{ io, &node.vat, &impl });
     defer filler.cancel(io) catch {};
@@ -9701,7 +9735,7 @@ fn test_method_calls_keep_their_order(driver: Driver) !void {
     var impl: OrderedFullInboxFoo = .{ .io = io, .vat = &node.vat, .target = target };
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     var filler = try io.concurrent(fill_inbox_ordered, .{ io, &node.vat, &impl });
     defer filler.cancel(io) catch {};
@@ -9721,7 +9755,7 @@ const SelfCaller = struct {
     pub fn foo(self: *SelfCaller, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         _ = call;
         if (!self.again.load(.monotonic)) return;
-        const request = try self.me.foo(self.io);
+        var request = try self.me.foo(self.io);
         var promise = request.send(self.io) catch |err| {
             request.deinit(self.io);
             return err;
@@ -9751,9 +9785,9 @@ fn test_self_caller(driver: Driver) !void {
     var impl: SelfCaller = .{ .io = io };
     impl.me = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer impl.me.raw.release(io);
-    var first = try (try impl.me.foo(io)).send(io);
+    var first = try send_now(try impl.me.foo(io), io);
     first.deinit(io);
-    var second = try (try impl.me.foo(io)).send(io);
+    var second = try send_now(try impl.me.foo(io), io);
     defer second.deinit(io);
     const outcome = wait_bounded(io, &second);
     // Ends the loop either way, so the vat can stop.
@@ -9805,7 +9839,7 @@ fn test_resolve_again(driver: Driver) !void {
         .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
     };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     const response = try promise.wait(io);
     try testing.expectEqualStrings("done", try (try response.results()).get_x());
@@ -9862,13 +9896,13 @@ fn test_deferred_end_full_inbox(driver: Driver) !void {
         .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &ender)),
     };
     defer ender_cap.raw.release(io);
-    var first = try (try target.foo(io)).send(io);
+    var first = try send_now(try target.foo(io), io);
     defer first.deinit(io);
-    var second = try (try target.foo(io)).send(io);
+    var second = try send_now(try target.foo(io), io);
     defer second.deinit(io);
     _ = try node.vat.sync(io);
     try testing.expectEqual(2, held.count);
-    var third = try (try ender_cap.foo(io)).send(io);
+    var third = try send_now(try ender_cap.foo(io), io);
     defer third.deinit(io);
     while (!ender.entered.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
     // The inbox fills while the actor runs the method.
@@ -9927,14 +9961,14 @@ fn test_stale_deferred(driver: Driver) !void {
         .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
     };
     defer client.raw.release(io);
-    var failed = try (try client.foo(io)).send(io);
+    var failed = try send_now(try client.foo(io), io);
     const stale_index = failed.raw.handle.index;
     try testing.expectError(error.Failed, failed.wait(io));
     failed.deinit(io);
     const before = try node.vat.sync(io);
     // Calls until one takes the failed call's promise entry.
     var reused = for (0..2 * node.vat.promises.len) |_| {
-        var p = try (try client.foo(io)).send(io);
+        var p = try send_now(try client.foo(io), io);
         _ = try node.vat.sync(io);
         if (p.raw.handle.index == stale_index) break p;
         var d = impl.held.?;
@@ -10024,10 +10058,10 @@ fn test_released_pipeline_resolves(driver: Driver) !void {
         .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &sleeper)),
     };
     defer slow.raw.release(io);
-    var a0 = try (try slow.foo(io)).send(io);
+    var a0 = try send_now(try slow.foo(io), io);
     defer a0.deinit(io);
     try io.sleep(.fromMilliseconds(50), .awake);
-    var a1 = try (try slow.foo(io)).send(io);
+    var a1 = try send_now(try slow.foo(io), io);
     defer a1.deinit(io);
     var deferred = impl.deferred.?;
     deferred.finish(io);
@@ -10175,7 +10209,7 @@ const GoodbyeFoo = struct {
             self.io.sleep(.fromMilliseconds(1), .awake) catch {};
         }
         self.full.store(true, .release);
-        const request = self.target.foo(self.io) catch return;
+        var request = self.target.foo(self.io) catch return;
         var promise = request.send(self.io) catch return request.deinit(self.io);
         promise.deinit(self.io);
         self.sent.store(true, .release);
@@ -10246,7 +10280,7 @@ fn test_local_server_in_method(driver: Driver) !void {
     var impl: Unwrapper = .{ .io = io, .held = held };
     const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     try wait_bounded(io, &promise);
     try testing.expectEqual(server.ptr, impl.found.?.ptr);
@@ -10286,7 +10320,7 @@ fn test_stream_burst_in_method(driver: Driver) !void {
     var burst: StreamBurst = .{ .io = io, .target = target };
     const front: Streaming.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(Streaming, &burst)) };
     defer front.raw.release(io);
-    var promise = try (try front.finish_stream(io)).send(io);
+    var promise = try send_now(try front.finish_stream(io), io);
     defer promise.deinit(io);
     try wait_bounded(io, &promise);
     for (0..3) |_| {
@@ -10315,7 +10349,7 @@ const StreamOutOfPromises = struct {
 
     pub fn foo(self: *StreamOutOfPromises, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         while (self.count < self.sent.len) {
-            const request = try self.target.foo(self.io);
+            var request = try self.target.foo(self.io);
             self.sent[self.count] = request.send(self.io) catch {
                 request.deinit(self.io);
                 break;
@@ -10355,7 +10389,7 @@ test "a stream request that fails to send is freed" {
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
     {
-        var promise = try (try client.foo(io)).send(io);
+        var promise = try send_now(try client.foo(io), io);
         defer promise.deinit(io);
         try wait_bounded(io, &promise);
     }
@@ -10419,7 +10453,7 @@ fn test_stream_failure_stays_remote(driver: Driver) !void {
     // And from local code, through the vat's bootstrap node itself.
     const index = vat.bootstrap_client;
     const local: TestInterface.Client = .{ .raw = .{ .vat = vat, .index = index, .generation = vat.clients[index].generation } };
-    var p = try (try local.raw.dup().request(io, TestInterface.Methods.foo)).send(io);
+    var p = try send_now(try local.raw.dup().request(io, TestInterface.Methods.foo), io);
     defer p.deinit(io);
     local.raw.release(io);
     _ = try p.wait(io);
@@ -10467,7 +10501,7 @@ fn test_cross_vat_tail_call(driver: Driver) !void {
     var impl: CrossVatTail = .{ .io = io, .target = target };
     const client: TestInterface.Client = .{ .raw = try x.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     _ = try x.sync(io);
     try testing.expectEqual(error.InvalidCapability, impl.failure.?);
@@ -10646,7 +10680,7 @@ fn test_waiting_finishes_raw(driver: Driver, calls: u32) !void {
     var promises: std.ArrayList(rpc.Promise(MoreStuff.Methods.echo)) = .empty;
     defer promises.deinit(testing.allocator);
     defer for (promises.items) |*p| p.deinit(io);
-    for (0..calls) |_| try promises.append(testing.allocator, try (try ms.echo(io)).send(io));
+    for (0..calls) |_| try promises.append(testing.allocator, try send_now(try ms.echo(io), io));
     while (promises.items.len > 0) {
         const q = try r.raw.next_call();
         try r.raw.send_return_caps(io, &r.minter, q, &.{});
@@ -10923,12 +10957,12 @@ fn test_bootstrap_waits_for_a_question(driver: Driver, hang_up: bool) !void {
     var promises: [2]rpc.Promise(TestInterface.Methods.foo) = undefined;
     var questions: [2]u32 = undefined;
     for (&promises, &questions) |*p, *q| {
-        p.* = try (try client.foo(io)).send(io);
+        p.* = try send_now(try client.foo(io), io);
         q.* = try raw.next_call();
     }
     const again: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
     defer again.raw.release(io);
-    var call = try (try again.foo(io)).send(io);
+    var call = try send_now(try again.foo(io), io);
     defer call.deinit(io);
     _ = try raw.node.vat.sync(io);
     try testing.expect(call.failure() == null);
@@ -11006,7 +11040,7 @@ fn call_big_foos(io: Io, cap: TestInterface.Client, n: u32, window: u32) !void {
     errdefer for (done..sent) |i| promises[i % window].deinit(io);
     while (done < n) {
         if (sent < n and sent - done < window) {
-            promises[sent % window] = try (try cap.foo(io)).send(io);
+            promises[sent % window] = try send_now(try cap.foo(io), io);
             sent += 1;
             continue;
         }
@@ -11193,7 +11227,7 @@ test "params and results set from another message" {
     var reader = try capnp.MessageReader.init(&segments, .{});
     for ([_]u32{ 123, 124 }) |i| {
         built.set_i(i);
-        const request = try client.foo(io);
+        var request = try client.foo(io);
         try request.set_params(try reader.get_root(TestInterface.Methods.foo.Params));
         var promise = try request.send(io);
         defer promise.deinit(io);
@@ -11222,7 +11256,7 @@ const KeepLastCaller = struct {
 
     pub fn foo(self: *KeepLastCaller, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         _ = call;
-        const request = try self.me.foo(self.io);
+        var request = try self.me.foo(self.io);
         const promise = request.send(self.io) catch |err| {
             request.deinit(self.io);
             return err;
@@ -11244,7 +11278,7 @@ const Stopper = struct {
 
     pub fn foo(self: *Stopper, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         _ = call;
-        const request = try self.relay.foo(self.io);
+        var request = try self.relay.foo(self.io);
         var promise = request.send(self.io) catch |err| {
             request.deinit(self.io);
             return err;
@@ -11265,7 +11299,7 @@ const Hop = struct {
 
     pub fn foo(self: *Hop, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         _ = call;
-        const request = try self.next.foo(self.io);
+        var request = try self.next.foo(self.io);
         var promise = request.send(self.io) catch |err| {
             request.deinit(self.io);
             return err;
@@ -11296,7 +11330,7 @@ test "a call a method posted before shutdown still settles" {
         const hop2_client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &hop2)) };
         var hop1: Hop = .{ .io = io, .next = hop2_client };
         const front: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &hop1)) };
-        var first = try (try front.foo(io)).send(io);
+        var first = try send_now(try front.foo(io), io);
         try actors.await(io);
         _ = first.wait(io) catch {};
         first.deinit(io);
@@ -11326,7 +11360,7 @@ const ChainCaller = struct {
     pub fn foo(self: *ChainCaller, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         _ = call;
         if (self.left.fetchSub(1, .monotonic) == 1) return self.done.store(true, .release);
-        const request = try self.me.foo(self.io);
+        var request = try self.me.foo(self.io);
         var promise = request.send(self.io) catch |err| {
             request.deinit(self.io);
             return err;
@@ -11351,7 +11385,7 @@ test "a chain of method posts settles without other inbox traffic" {
         var impl: ChainCaller = .{ .io = io };
         impl.me = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
         defer impl.me.raw.release(io);
-        var first = try (try impl.me.foo(io)).send(io);
+        var first = try send_now(try impl.me.foo(io), io);
         try wait_bounded(io, &first);
         first.deinit(io);
         // Nothing posts to the inbox from here on.
@@ -11452,7 +11486,7 @@ test "a bootstrap behind a waiting call waits for its own question" {
         var promises: [3]rpc.Promise(TestInterface.Methods.foo) = undefined;
         var questions: [2]u32 = undefined;
         for (&promises, 0..) |*p, i| {
-            p.* = try (try client.foo(io)).send(io);
+            p.* = try send_now(try client.foo(io), io);
             if (i < 2) questions[i] = try raw.next_call();
         }
         // The third call waits for a question, and the bootstrap behind it.
@@ -11577,7 +11611,7 @@ test "a peer's stream failure after a resolve to a local server stays remote" {
         try testing.expectEqual(.results, ret.which());
         const index = vat.bootstrap_client;
         const local: TestInterface.Client = .{ .raw = .{ .vat = vat, .index = index, .generation = vat.clients[index].generation } };
-        var p = try (try local.raw.dup().request(io, TestInterface.Methods.foo)).send(io);
+        var p = try send_now(try local.raw.dup().request(io, TestInterface.Methods.foo), io);
         defer p.deinit(io);
         local.raw.release(io);
         _ = try p.wait(io);
@@ -11619,7 +11653,7 @@ test "a deferred call a task ended before its method failed returns once" {
             .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
         };
         defer client.raw.release(io);
-        var promise = try (try client.foo(io)).send(io);
+        var promise = try send_now(try client.foo(io), io);
         defer promise.deinit(io);
         try wait_bounded(io, &promise);
         const response = try promise.wait(io);
@@ -11667,13 +11701,13 @@ test "a deferred call's set_pipeline queued behind a shutdown is dropped" {
         defer k.raw.release(io);
         const g: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &gate)) };
         defer g.raw.release(io);
-        var first = try (try k.foo(io)).send(io);
+        var first = try send_now(try k.foo(io), io);
         while ((try vat.sync(io)).deferred == 0) try io.sleep(.fromMilliseconds(1), .awake);
         // Only the handle holds the call now.
         first.deinit(io);
         var d = keeper.held.?;
         _ = try d.pipeline(io);
-        var held = try (try g.foo(io)).send(io);
+        var held = try send_now(try g.foo(io), io);
         while (!gate.in.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
         // The actor is in `foo`: these two queue in this order.
         switch (driver) {
@@ -11743,7 +11777,7 @@ test "the io_uring loop survives a handled signal while it waits" {
     var count: Counter = .init(0);
     var impl: TestInterfaceImpl = .{ .call_count = &count };
     const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
-    var promise = try (try client.foo(io)).send(io);
+    var promise = try send_now(try client.foo(io), io);
     const settled = wait_bounded(io, &promise);
     promise.deinit(io);
     client.raw.release(io);
@@ -11783,7 +11817,7 @@ const LongPoll = struct {
     }
 
     fn subscribe(io: Io, client: TestInterface.Client) void {
-        var promise = (client.foo(io) catch return).send(io) catch return;
+        var promise = send_now(client.foo(io) catch return, io) catch return;
         _ = promise.wait(io) catch {};
         promise.deinit(io);
     }
@@ -11807,7 +11841,7 @@ test "a method ending deferred calls fails when no slot is free" {
         defer group.cancel(io);
         for (0..subscribers) |_| try group.concurrent(io, LongPoll.subscribe, .{ io, client });
         while ((try vat.sync(io)).deferred < subscribers) try io.sleep(.fromMilliseconds(1), .awake);
-        const request = try client.foo(io);
+        var request = try client.foo(io);
         (try request.params()).set_i(1);
         var publish = try request.send(io);
         defer publish.deinit(io);
@@ -11926,13 +11960,13 @@ test "a promise dropped twice is dropped once" {
         const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
         defer client.raw.release(io);
         const before = try vat.sync(io);
-        var promise = try (try client.foo(io)).send(io);
+        var promise = try send_now(try client.foo(io), io);
         _ = promise.wait(io) catch {};
         promise.deinit(io);
         promise.deinit(io);
         // A later call takes the freed entry, which the second drop would
         // otherwise free under it.
-        var next = try (try client.foo(io)).send(io);
+        var next = try send_now(try client.foo(io), io);
         defer next.deinit(io);
         _ = next.wait(io) catch {};
         try testing.expectEqual(before.promises + 1, (try vat.sync(io)).promises);

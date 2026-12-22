@@ -220,7 +220,7 @@ fn now_ns(io: Io) i96 {
 }
 
 fn ping_send(io: Io, bench: Bench.Client, n: u64) !rpc.Promise(Ping) {
-    const request = try bench.ping(io);
+    var request = try bench.ping(io);
     (try request.params()).set_n(n);
     return request.send(io);
 }
@@ -283,7 +283,7 @@ fn rate(io: Io, w: *Io.Writer, bench: Bench.Client, depth: u32, calls: u32) !voi
 }
 
 fn push_send(io: Io, bench: Bench.Client, data: []const u8) !rpc.Promise(Push) {
-    const request = try bench.push(io);
+    var request = try bench.push(io);
     try (try request.params()).set_data(data);
     return request.send(io);
 }

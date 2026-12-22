@@ -13,6 +13,13 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const capnp = @import("capnp");
 const rpc = capnp.rpc;
+
+/// Sends `request`, discarding it when the send fails.
+fn send_now(request: anytype, io: Io) rpc.Error!rpc.Promise(@TypeOf(request).Method) {
+    var r = request;
+    errdefer r.deinit(io);
+    return r.send(io);
+}
 const Calculator = @import("calculator").Calculator;
 const Expression = Calculator.Expression;
 const Value = Calculator.Value;
@@ -365,7 +372,7 @@ fn evaluate_expression(
 }
 
 fn read_value(io: Io, value: Value.Client) !f64 {
-    var promise = try (try value.read(io)).send(io);
+    var promise = try send_now(try value.read(io), io);
     defer promise.deinit(io);
     var response = promise.wait(io) catch |err| {
         if (promise.failure()) |f| std.debug.print("read failed: {s}\n", .{f.reason()});
@@ -375,7 +382,7 @@ fn read_value(io: Io, value: Value.Client) !f64 {
 }
 
 fn call_function(io: Io, function: Function.Client, values: []const f64) !f64 {
-    const request = try function.call(io);
+    var request = try function.call(io);
     const list = try (try request.params()).init_params(@intCast(values.len));
     for (values, 0..) |v, i| list.set(@intCast(i), v);
     var promise = try request.send(io);
@@ -438,14 +445,14 @@ fn expect_value(io: Io, value: Value.Client, expected: f64) !void {
 
 /// Sends an `evaluate` and returns the pipelined `Value`, dropping the
 /// promise: the pipeline keeps what it needs.
-fn send_evaluate(io: Io, request: rpc.Request(Calculator.Methods.evaluate)) !Value.Client {
+fn send_evaluate(io: Io, request: *rpc.Request(Calculator.Methods.evaluate)) !Value.Client {
     var promise = try request.send(io);
     defer promise.deinit(io);
     return promise.pipeline().get_value(io);
 }
 
 fn get_operator(io: Io, calculator: Calculator.Client, op: Calculator.Operator) !Function.Client {
-    const request = try calculator.get_operator(io);
+    var request = try calculator.get_operator(io);
     (try request.params()).set_op(op);
     var promise = try request.send(io);
     defer promise.deinit(io);
@@ -453,9 +460,9 @@ fn get_operator(io: Io, calculator: Calculator.Client, op: Calculator.Operator) 
 }
 
 fn literal(_: *Node, io: Io, calculator: Calculator.Client) !void {
-    const request = try calculator.evaluate(io);
+    var request = try calculator.evaluate(io);
     (try (try request.params()).init_expression()).set_literal(123);
-    const value = try send_evaluate(io, request);
+    const value = try send_evaluate(io, &request);
     defer value.raw.release(io);
     try expect_value(io, value, 123);
 }
@@ -466,7 +473,7 @@ fn add_and_subtract(_: *Node, io: Io, calculator: Calculator.Client) !void {
     const subtract = try get_operator(io, calculator, .subtract);
     defer subtract.raw.release(io);
 
-    const request = try calculator.evaluate(io);
+    var request = try calculator.evaluate(io);
     const subtract_call = (try (try request.params()).init_expression()).init_call();
     try subtract_call.set_function(subtract);
     const subtract_params = try subtract_call.init_params(2);
@@ -477,7 +484,7 @@ fn add_and_subtract(_: *Node, io: Io, calculator: Calculator.Client) !void {
     add_params.get(0).set_literal(123);
     add_params.get(1).set_literal(45);
 
-    const value = try send_evaluate(io, request);
+    const value = try send_evaluate(io, &request);
     defer value.raw.release(io);
     try expect_value(io, value, 101);
 }
@@ -488,24 +495,24 @@ fn pipelining(_: *Node, io: Io, calculator: Calculator.Client) !void {
     const multiply = try get_operator(io, calculator, .multiply);
     defer multiply.raw.release(io);
 
-    const request = try calculator.evaluate(io);
+    var request = try calculator.evaluate(io);
     const multiply_call = (try (try request.params()).init_expression()).init_call();
     try multiply_call.set_function(multiply);
     const multiply_params = try multiply_call.init_params(2);
     multiply_params.get(0).set_literal(4);
     multiply_params.get(1).set_literal(6);
-    const product = try send_evaluate(io, request);
+    const product = try send_evaluate(io, &request);
     defer product.raw.release(io);
 
     var sums: [2]Value.Client = undefined;
     for (&sums, [_]f64{ 3, 5 }) |*sum, addend| {
-        const add_request = try calculator.evaluate(io);
+        var add_request = try calculator.evaluate(io);
         const add_call = (try (try add_request.params()).init_expression()).init_call();
         try add_call.set_function(add);
         const add_params = try add_call.init_params(2);
         try add_params.get(0).set_previous_result(product);
         add_params.get(1).set_literal(addend);
-        sum.* = try send_evaluate(io, add_request);
+        sum.* = try send_evaluate(io, &add_request);
     }
     defer for (sums) |sum| sum.raw.release(io);
     try expect_value(io, sums[0], 27);
@@ -519,7 +526,7 @@ fn def_function(
     body: *const fn (Expression.Builder, [3]Function.Client) anyerror!void,
     funcs: [3]Function.Client,
 ) !Function.Client {
-    const request = try calculator.def_function(io);
+    var request = try calculator.def_function(io);
     const params = try request.params();
     params.set_param_count(param_count);
     try body(try params.init_body(), funcs);
@@ -568,20 +575,20 @@ fn defining_functions(_: *Node, io: Io, calculator: Calculator.Client) !void {
     const g = try def_function(io, calculator, 1, g_body, .{ add, multiply, f });
     defer g.raw.release(io);
 
-    const f_request = try calculator.evaluate(io);
+    var f_request = try calculator.evaluate(io);
     const f_call = (try (try f_request.params()).init_expression()).init_call();
     try f_call.set_function(f);
     const f_params = try f_call.init_params(2);
     f_params.get(0).set_literal(12);
     f_params.get(1).set_literal(34);
-    const f_value = try send_evaluate(io, f_request);
+    const f_value = try send_evaluate(io, &f_request);
     defer f_value.raw.release(io);
 
-    const g_request = try calculator.evaluate(io);
+    var g_request = try calculator.evaluate(io);
     const g_call = (try (try g_request.params()).init_expression()).init_call();
     try g_call.set_function(g);
     (try g_call.init_params(1)).get(0).set_literal(21);
-    const g_value = try send_evaluate(io, g_request);
+    const g_value = try send_evaluate(io, &g_request);
     defer g_value.raw.release(io);
 
     try expect_value(io, f_value, 1234);
@@ -597,7 +604,7 @@ fn callback(node: *Node, io: Io, calculator: Calculator.Client) !void {
     };
     defer pow.raw.release(io);
 
-    const request = try calculator.evaluate(io);
+    var request = try calculator.evaluate(io);
     const pow_call = (try (try request.params()).init_expression()).init_call();
     try pow_call.set_function(pow);
     const pow_params = try pow_call.init_params(2);
@@ -608,7 +615,7 @@ fn callback(node: *Node, io: Io, calculator: Calculator.Client) !void {
     add_params.get(0).set_literal(4);
     add_params.get(1).set_literal(5);
 
-    const value = try send_evaluate(io, request);
+    const value = try send_evaluate(io, &request);
     defer value.raw.release(io);
     try expect_value(io, value, 512);
 }

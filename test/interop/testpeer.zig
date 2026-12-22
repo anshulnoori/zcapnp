@@ -24,6 +24,13 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const capnp = @import("capnp");
 const rpc = capnp.rpc;
+
+/// Sends `request`, discarding it when the send fails.
+fn send_now(request: anytype, io: Io) rpc.Error!rpc.Promise(@TypeOf(request).Method) {
+    var r = request;
+    errdefer r.deinit(io);
+    return r.send(io);
+}
 const t = @import("test_schema");
 
 const TestInterface = t.TestInterface;
@@ -266,7 +273,7 @@ const TestTailCallerImpl = struct {
     pub fn foo(self: *TestTailCallerImpl, call: rpc.Call(TailCaller.Methods.foo)) rpc.Error!void {
         const params = try call.params();
         const callee = (try params.get_callee()).raw;
-        const request = try call.tail_request(callee, TailCallee.Methods.foo);
+        var request = try call.tail_request(callee, TailCallee.Methods.foo);
         errdefer request.deinit(self.io);
         const tail_params = try request.params();
         tail_params.set_i(params.get_i());
@@ -478,7 +485,7 @@ fn run_pipeline_client(io: Io, address: Io.net.IpAddress, driver: Driver) !void 
 /// "RPC context.setPipeline": calls pipelined on a call that never returns
 /// reach the capability its method put in the pipeline.
 fn set_pipeline(io: Io, client: TestPipeline.Client) !void {
-    var promise = try (try client.get_cap_pipeline_only(io)).send(io);
+    var promise = try send_now(try client.get_cap_pipeline_only(io), io);
     defer promise.deinit(io);
     const cap = try promise.pipeline().get_out_box().get_cap(io);
     defer cap.raw.release(io);
@@ -487,7 +494,7 @@ fn set_pipeline(io: Io, client: TestPipeline.Client) !void {
     var foo_promise = try foo.send(io);
     defer foo_promise.deinit(io);
     const extends: TestExtends.Client = .{ .raw = cap.raw };
-    var grault_promise = try (try extends.grault(io)).send(io);
+    var grault_promise = try send_now(try extends.grault(io), io);
     defer grault_promise.deinit(io);
     const response = try foo_promise.wait(io);
     if (!std.mem.eql(u8, "bar", try (try response.results()).get_x())) return error.Failed;
@@ -672,7 +679,7 @@ fn broken_promise(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
         defer held.deinit(io);
         _ = try held.wait(io);
     }
-    var call = try (try client.call_held(io)).send(io);
+    var call = try send_now(try client.call_held(io), io);
     defer call.deinit(io);
     try round_trip(io, client);
     promise.resolver.reject(io, .init(.failed, "foo"));
@@ -682,7 +689,7 @@ fn broken_promise(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
 
 fn embargo_null(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
     _ = vat;
-    var promise = try (try client.get_null(io)).send(io);
+    var promise = try send_now(try client.get_null(io), io);
     defer promise.deinit(io);
     const cap = try promise.pipeline().get_null_cap(io);
     defer cap.raw.release(io);
@@ -712,7 +719,7 @@ fn send_twice(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
 
 fn exception(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
     _ = vat;
-    var promise = try (try client.throw_exception(io)).send(io);
+    var promise = try send_now(try client.throw_exception(io), io);
     defer promise.deinit(io);
     if (promise.wait(io)) |_| return error.Failed else |_| {}
     try round_trip(io, client);
@@ -764,7 +771,7 @@ fn stream_all(io: Io, client: Streaming.Client) !void {
         try request.send_stream(io);
         total += i;
     }
-    var finish = try (try client.finish_stream(io)).send(io);
+    var finish = try send_now(try client.finish_stream(io), io);
     defer finish.deinit(io);
     const response = try finish.wait(io);
     const results = try response.results();
@@ -777,7 +784,7 @@ fn stream_failure(io: Io, client: Streaming.Client) !void {
     (try request.params()).set_j(0);
     // The window may let it go on before the server fails it.
     request.send_stream(io) catch {};
-    var finish = try (try client.finish_stream(io)).send(io);
+    var finish = try send_now(try client.finish_stream(io), io);
     defer finish.deinit(io);
     if (finish.wait(io)) |_| return error.FinishSucceeded else |_| {}
     var again = try client.do_stream_i(io);

@@ -102,14 +102,17 @@ Capability fields read and write as clients, and every results struct has a
 `Pipeline` for calls on capabilities it will hold.
 
 ```zig
-const request = try calculator.evaluate(io);
+var request = try calculator.evaluate(io);
+defer request.deinit(io); // Does nothing once the request is sent.
 (try (try request.params()).init_expression()).set_literal(123);
 var promise = try request.send(io);
 defer promise.deinit(io);
 // Pipelined: read() goes out before evaluate() returns.
 const value = try promise.pipeline().get_value(io);
 defer value.raw.release(io);
-var read = try (try value.read(io)).send(io);
+var read_request = try value.read(io);
+defer read_request.deinit(io);
+var read = try read_request.send(io);
 defer read.deinit(io);
 const response = try read.wait(io);
 const result = (try response.results()).get_value();
@@ -123,6 +126,8 @@ call's result calls `defer_return()` and finishes from a task. A wait inside
 a method panics. A method may send calls, but only the actor frees message
 slots and promises, so a send there fails with `error.Overloaded` once none
 is free instead of waiting.
+`send` and `send_stream` take a `*Request` and spend it: a `deinit` after
+them does nothing, and a second send is a bug that safe builds catch.
 Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
 A method can end with a tail call, whose results its caller gets:
 `call.tail_request(target, M)` builds it and `call.tail_call(request)` hands

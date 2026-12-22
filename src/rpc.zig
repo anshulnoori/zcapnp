@@ -228,13 +228,26 @@ fn dispatch_method(
 }
 
 /// A call being built. `params` writes the parameters; `send` starts the
-/// call, and `deinit` discards it unsent.
+/// call, and `deinit` discards it unsent. `send` and `send_stream` take the
+/// request, so a `deinit` after them does nothing, and a second send is a
+/// bug that safe builds catch. A tail call takes it too: do not `deinit`
+/// one passed to `tail_call`.
 pub fn Request(comptime M: type) type {
     return struct {
         raw: Vat.RawRequest,
 
         const Self = @This();
         pub const Method = M;
+
+        /// The slot of a request that was sent or discarded.
+        const taken = std.math.maxInt(u32);
+
+        fn take(self: *Self) Vat.RawRequest {
+            assert(self.raw.slot != taken);
+            const raw = self.raw;
+            self.raw.slot = taken;
+            return raw;
+        }
 
         pub fn params(self: Self) Error!M.Params.Builder {
             return capnp.get_as(M.Params, try self.raw.content());
@@ -250,8 +263,11 @@ pub fn Request(comptime M: type) type {
         /// caller's to `deinit`, as before it was sent. Inside a server
         /// method it fails with `Overloaded` once the vat has no promise
         /// free, where waiting for one would wait for the method itself.
-        pub fn send(self: Self, io: Io) Error!Promise(M) {
-            return .{ .raw = try self.raw.send(io) };
+        pub fn send(self: *Self, io: Io) Error!Promise(M) {
+            assert(self.raw.slot != taken);
+            const promise: Promise(M) = .{ .raw = try self.raw.send(io) };
+            self.raw.slot = taken;
+            return promise;
         }
 
         /// Sends a call to a `-> stream` method and returns once there is
@@ -264,15 +280,18 @@ pub fn Request(comptime M: type) type {
         /// server method it returns once the call is queued, without the
         /// window, and fails `Overloaded` once slots run out: a method
         /// that forwards stream calls should end with a tail call.
-        pub fn send_stream(self: Self, io: Io) Error!void {
+        pub fn send_stream(self: *Self, io: Io) Error!void {
             if (comptime !is_stream(M)) {
                 @compileError(M.name ++ " is not a `-> stream` method; use `send`");
             }
-            return self.raw.send_stream(io);
+            return self.take().send_stream(io);
         }
 
-        pub fn deinit(self: Self, io: Io) void {
-            self.raw.discard(io);
+        /// Discards the request unless it was sent; a second `deinit` does
+        /// nothing.
+        pub fn deinit(self: *Self, io: Io) void {
+            if (self.raw.slot == taken) return;
+            self.take().discard(io);
         }
     };
 }
