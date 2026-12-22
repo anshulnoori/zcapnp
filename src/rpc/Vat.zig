@@ -3345,12 +3345,7 @@ pub const RawDeferred = struct {
         defer self.ctx.promise.index = none;
         assert(self.ctx.results_slot == none);
         self.drop_pipeline(io);
-        const vat = self.ctx.vat;
-        vat.deferred_lock.lockUncancelable(io);
-        defer vat.deferred_lock.unlock(io);
-        // A shutdown failed the call: its slots go with the vat.
-        if (!vat.promises[self.ctx.promise.index].deferred_held.swap(false, .acq_rel)) return;
-        vat.post_uncancelable(io, .{ .tail = .{
+        self.ctx.vat.end_deferred(io, self.ctx.promise, none, null, .{ .tail = .{
             .promise = self.ctx.promise,
             .slot = request.slot,
         } });
@@ -3363,22 +3358,10 @@ pub const RawDeferred = struct {
         // call that took its promise entry since.
         if (self.ctx.promise.index == none) return;
         defer self.ctx.promise.index = none;
-        const vat = self.ctx.vat;
-        const p = &vat.promises[self.ctx.promise.index];
         self.drop_pipeline(io);
-        vat.deferred_lock.lockUncancelable(io);
-        defer vat.deferred_lock.unlock(io);
-        // A shutdown failed the call, and may have freed its promise: its
-        // slots go with the vat. `fail_deferred` closes under this lock.
-        if (vat.closed.load(.monotonic)) return;
-        if (!p.deferred_held.swap(false, .acq_rel)) return;
-        assert(p.state == .pending and p.route == .local);
-        p.result = self.ctx.results_slot;
-        if (failure) |f| p.failure = f;
-        vat.post_uncancelable(io, .{ .deferred_return = .{
-            .promise = self.ctx.promise,
-            .failed = failure != null,
-        } });
+        self.ctx.vat.end_deferred(io, self.ctx.promise, self.ctx.results_slot, failure, .{
+            .deferred_return = .{ .promise = self.ctx.promise, .failed = failure != null },
+        });
     }
 
     /// A pipeline built but never set goes back unused.
@@ -3403,6 +3386,44 @@ fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
     }
     const root = try vat.slots[slot.*].builder.get_root(wire.Message);
     return (try (try root.get_return()).get_results()).get_content();
+}
+
+/// Posts `command`, which ends deferred call `h` with `result` or
+/// `failure`, unless a shutdown failed the call first: then its slots go
+/// with the vat. `fail_deferred` closes the inbox under `deferred_lock`,
+/// so the end is posted under it too; but posting never waits there, as
+/// the actor, which alone makes room in the inbox, may wait for the lock.
+/// A full inbox is waited for without it. Any task.
+fn end_deferred(
+    vat: *Vat,
+    io: Io,
+    h: Handle,
+    result: u32,
+    failure: ?Failure,
+    command: Command,
+) void {
+    const p = &vat.promises[h.index];
+    while (true) {
+        vat.deferred_lock.lockUncancelable(io);
+        // A shutdown may also have freed the promise.
+        if (vat.closed.load(.monotonic) or !p.deferred_held.load(.acquire)) {
+            return vat.deferred_lock.unlock(io);
+        }
+        assert(p.state == .pending and p.route == .local);
+        // The promise is the deferred call's until the command is applied.
+        p.result = result;
+        if (failure) |f| p.failure = f;
+        const posted = if (vat.in_method()) posted: {
+            vat.post_in_method(command) catch unreachable; // Not closed.
+            break :posted true;
+        } else (vat.inbox.putUncancelable(io, (&command)[0..1], 0) catch unreachable) == 1;
+        if (posted) p.deferred_held.store(false, .release) else p.result = none;
+        vat.deferred_lock.unlock(io);
+        if (vat.wake) |w| w.function(w.ctx);
+        if (posted) return;
+        // Waits for room, without the lock.
+        vat.inbox.putOneUncancelable(io, .dropped) catch {};
+    }
 }
 
 /// Closes the inbox and fails each deferred call whose task has not ended

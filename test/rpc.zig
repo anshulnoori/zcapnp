@@ -9809,6 +9809,82 @@ fn test_resolve_again(driver: Driver) !void {
     try testing.expectEqualStrings("done", try (try response.results()).get_x());
 }
 
+/// Waits for `go`, then ends `held`'s second deferred call from the actor.
+const FinishInMethod = struct {
+    held: *DeferFoo,
+    entered: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+
+    pub const partial = true;
+
+    pub fn foo(self: *FinishInMethod, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.entered.store(true, .release);
+        while (!self.go.load(.acquire)) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        try (try self.held.held[1].results(testing.io)).set_x("from method");
+        self.held.held[1].finish(testing.io);
+        try (try call.results()).set_x("x");
+    }
+};
+
+fn finish_first(held: *DeferFoo, done: *std.atomic.Value(bool)) void {
+    (held.held[0].results(testing.io) catch unreachable).set_x("from task") catch unreachable;
+    held.held[0].finish(testing.io);
+    done.store(true, .release);
+}
+
+// Round 5 r5-07-1: a task ended a deferred call holding `deferred_lock`
+// while it waited for room in a full inbox, and a server method ending
+// another deferred call then waited for the lock on the actor, which alone
+// makes room: the vat hung. Nothing waits for the inbox under the lock now.
+test "a task ending a deferred call into a full inbox lets a method end another" {
+    for (drivers) |driver| try test_deferred_end_full_inbox(driver);
+}
+
+fn test_deferred_end_full_inbox(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var held: DeferFoo = .{};
+    const target: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &held)),
+    };
+    defer target.raw.release(io);
+    var ender: FinishInMethod = .{ .held = &held };
+    const ender_cap: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &ender)),
+    };
+    defer ender_cap.raw.release(io);
+    var first = try (try target.foo(io)).send(io);
+    defer first.deinit(io);
+    var second = try (try target.foo(io)).send(io);
+    defer second.deinit(io);
+    _ = try node.vat.sync(io);
+    try testing.expectEqual(2, held.count);
+    var third = try (try ender_cap.foo(io)).send(io);
+    defer third.deinit(io);
+    while (!ender.entered.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    // The inbox fills while the actor runs the method.
+    while ((node.vat.inbox.putUncancelable(io, &.{.dropped}, 0) catch 0) == 1) {}
+    var done: std.atomic.Value(bool) = .init(false);
+    const task = try std.Thread.spawn(.{}, finish_first, .{ &held, &done });
+    defer task.join();
+    try io.sleep(.fromMilliseconds(100), .awake);
+    ender.go.store(true, .release);
+    for (0..500) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else std.debug.panic("vat deadlocked on deferred_lock", .{});
+    try wait_bounded(io, &first);
+    try wait_bounded(io, &second);
+    try wait_bounded(io, &third);
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {
