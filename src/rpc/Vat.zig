@@ -931,6 +931,15 @@ promise_free: Io.Queue(u32),
 sessions: []Session,
 session_free: Io.Queue(u16),
 inbox: Io.Queue(Command),
+/// Commands that server methods and release hooks posted while the inbox
+/// was full, in order: they run on the actor, which alone empties the
+/// inbox. Applied after the command the actor is on. Actor only.
+later: []Command = &.{},
+later_head: u32 = 0,
+later_count: u32 = 0,
+/// Whether `apply_later` runs: the commands it applies drain the rest in
+/// its loop, not in nested ones.
+later_applying: bool = false,
 /// Orders a task ending a deferred call before or after a shutdown: see
 /// `PromiseEntry.deferred_held`.
 deferred_lock: Io.Mutex = .init,
@@ -1146,6 +1155,11 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     // Room for a command per slot, a call, a frame, or a write, and for
     // each probe's start and cancel.
     vat.inbox = .init(try a.alloc(Command, vat.slots.len + 2 * probes_max));
+    // What a method or hook posts names a slot (a call, discard, tail, or
+    // pipeline), a promise it drops or ends, or a client it resolves or
+    // links, at most twice each.
+    vat.later = try a.alloc(Command, index_count(@as(u64, vat.slots.len) +
+        2 * @as(u64, promises_max) + 2 * @as(u64, clients_max)));
     vat.dropped = .init(try a.alloc(u32, clients_max));
     vat.sessions = try a.alloc(Session, options.sessions_max);
     for (vat.sessions) |*s| try vat.init_session(a, s);
@@ -1258,8 +1272,42 @@ pub fn post(vat: *Vat, io: Io, command: Command) Error!void {
 
 /// Like `post`, for cleanup that must not be skipped.
 pub fn post_uncancelable(vat: *Vat, io: Io, command: Command) void {
+    if (vat.in_method()) return vat.post_in_method(io, command) catch {};
     vat.inbox.putOneUncancelable(io, command) catch return;
     if (vat.wake) |w| w.function(w.ctx);
+}
+
+/// Posts from a server method or release hook, which runs on the actor:
+/// waiting for room in the inbox would wait for itself, so the command
+/// goes to `later` instead, and so does every one after it until the
+/// actor applied them, to keep their order.
+fn post_in_method(vat: *Vat, io: Io, command: Command) error{Closed}!void {
+    assert(vat.in_method());
+    if (vat.later_count == 0) {
+        const put = vat.inbox.putUncancelable(io, (&command)[0..1], 0) catch return error.Closed;
+        if (put == 1) return;
+    }
+    if (vat.closed.load(.acquire)) return error.Closed;
+    assert(vat.later_count < vat.later.len);
+    const len: u32 = @intCast(vat.later.len);
+    vat.later[(vat.later_head + vat.later_count) % len] = command;
+    vat.later_count += 1;
+}
+
+/// Applies what methods and hooks posted to `later`. Actor only, outside
+/// any method: the commands may end the calls and free the lists that a
+/// method runs inside.
+fn apply_later(vat: *Vat) void {
+    if (vat.in_method() or vat.later_applying) return;
+    vat.later_applying = true;
+    defer vat.later_applying = false;
+    const len: u32 = @intCast(vat.later.len);
+    while (vat.later_count > 0) {
+        const command = vat.later[vat.later_head];
+        vat.later_head = (vat.later_head + 1) % len;
+        vat.later_count -= 1;
+        vat.apply(command);
+    }
 }
 
 /// Waits until the std.Io reader of `session` may read another frame, see
@@ -1297,6 +1345,7 @@ pub fn inbox_pending(vat: *Vat) bool {
 
 /// Applies one command. Actor only.
 pub fn apply(vat: *Vat, command: Command) void {
+    defer vat.apply_later();
     defer vat.run_aborts();
     defer vat.run_tails_and_unparks();
     switch (command) {
@@ -1911,6 +1960,8 @@ pub fn drain_dropped(vat: *Vat) void {
             vat.client_maybe_free(index);
         }
         vat.run_aborts();
+        // What release hooks posted.
+        vat.apply_later();
     }
 }
 
@@ -2724,7 +2775,11 @@ pub const RawRequest = struct {
         vat.slots[self.slot].promise = vat.promise_handle(p);
         // After `shutdown` nothing would route the call or wake its waiter.
         // Its slot and promise, taken as the inbox closed, go with the vat.
-        vat.inbox.putOneUncancelable(io, .{ .call = self.slot }) catch return error.Closed;
+        if (vat.in_method()) {
+            vat.post_in_method(io, .{ .call = self.slot }) catch return error.Closed;
+        } else {
+            vat.inbox.putOneUncancelable(io, .{ .call = self.slot }) catch return error.Closed;
+        }
         if (vat.wake) |w| w.function(w.ctx);
         return .{ .vat = vat, .handle = vat.promise_handle(p) };
     }
@@ -2756,7 +2811,8 @@ pub const RawRequest = struct {
     }
 
     pub fn discard(self: RawRequest, io: Io) void {
-        if (self.actor) return self.vat.slot_unref(self.slot);
+        // On the actor, posting to its own inbox could wait forever.
+        if (self.actor or self.vat.in_method()) return self.vat.slot_unref(self.slot);
         self.vat.post_uncancelable(io, .{ .discard = self.slot });
     }
 };

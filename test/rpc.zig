@@ -8889,3 +8889,72 @@ fn test_stream_send_in_method(driver: Driver) !void {
 test "a stream call sent from a server method does not wait for its window" {
     for (drivers) |driver| try test_stream_send_in_method(driver);
 }
+
+/// Sends calls, drops their promises, and resolves a promise from inside
+/// its method once the vat's inbox is full.
+const FullInboxFoo = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    target: TestInterface.Client,
+    full: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *FullInboxFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        const pending = try rpc.new_promise(TestInterface.Client, self.vat);
+        defer pending.client.raw.release(self.io);
+        const inbox = &self.vat.inbox.type_erased;
+        while (@atomicLoad(usize, &inbox.len, .acquire) < inbox.buffer.len) {
+            self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        self.full.store(true, .release);
+        for (0..2) |_| {
+            const request = try self.target.foo(self.io);
+            var promise = request.send(self.io) catch |err| {
+                request.deinit(self.io);
+                self.failure = err;
+                break;
+            };
+            promise.deinit(self.io);
+        }
+        pending.resolver.resolve(self.io, self.target.raw);
+        try (try call.results()).set_x("done");
+    }
+};
+
+fn fill_inbox(io: Io, vat: *rpc.Vat, impl: *const FullInboxFoo) Io.Cancelable!void {
+    while (!impl.full.load(.acquire)) vat.post(io, .dropped) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+}
+
+// The actor alone empties its inbox: what a method posts while the inbox
+// is full waits on the actor, in order, instead of waiting for room.
+test "a server method posts while the inbox is full" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var held: DeferFoo = .{};
+    const target: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &held)) };
+    defer target.raw.release(io);
+    var impl: FullInboxFoo = .{ .io = io, .vat = &node.vat, .target = target };
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    var filler = try io.concurrent(fill_inbox, .{ io, &node.vat, &impl });
+    defer filler.cancel(io) catch {};
+    try wait_bounded(io, &promise);
+    try testing.expectEqual(null, impl.failure);
+    _ = try node.vat.sync(io);
+    try testing.expectEqual(2, held.count);
+    try held.finish_all(io);
+}
