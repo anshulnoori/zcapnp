@@ -4925,6 +4925,8 @@ fn write_cap_table(
     index: u32,
 ) Error!void {
     const caps = vat.slots[index].caps.items();
+    // As `rpc.c++`'s `writeDescriptors`: an empty list still costs a tag word.
+    if (caps.len == 0) return;
     const list = try payload.init_cap_table(@intCast(caps.len));
     for (caps, 0..) |c, i| {
         // The message will not go out on an error: take back the exports

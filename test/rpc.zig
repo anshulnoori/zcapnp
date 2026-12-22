@@ -11878,3 +11878,40 @@ fn test_bootstrap_tail(driver: Driver) !void {
     try wait_bounded(io, &promise);
     _ = try promise.raw.wait(io);
 }
+
+// `rpc.c++`'s `writeDescriptors` writes no capTable for no capabilities:
+// an empty list would still cost a tag word.
+test "a Call or Return without capabilities carries no capTable" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var r: RawMoreStuff = undefined;
+        try r.init(io, driver, Pair.options);
+        defer r.deinit(io);
+        try r.call(io, .{
+            .question = 1,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.hold.id,
+            .caps = &.{.{ .sender_hosted = 5 }},
+        });
+        var held = try r.raw.next_return(1);
+        defer held.deinit();
+        const ret = try (try held.get_root(rpc.wire.Message)).get_return();
+        try testing.expect(!(try ret.get_results()).has_cap_table());
+        // `callHeld` calls `foo` on import 5 with no capabilities.
+        try r.call(io, .{
+            .question = 2,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.call_held.id,
+        });
+        while (true) {
+            var m = (try r.raw.next()) orelse return error.ConnectionClosed;
+            defer m.deinit();
+            const root = try m.get_root(rpc.wire.Message);
+            if (root.which() != .call) continue;
+            try testing.expect(!(try (try root.get_call()).get_params()).has_cap_table());
+            break;
+        }
+    }
+}
