@@ -7913,6 +7913,55 @@ fn test_attach_racing_shutdown(driver: Driver) !void {
     try testing.expectError(error.Disconnected, promise.wait(io));
 }
 
+// Gemini H12: an io_uring write that failed only shut the socket, for its
+// reader to see the end. With every slot held, no read runs, so the
+// session stayed open for good. The failed write now ends it.
+test "a failed io_uring write ends its session with every slot held" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    const options: rpc.Options = .{ .sessions_max = 1, .calls_max = 2, .message_bytes_max = 16 * 1024 };
+    try node.start(io, .uring, options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const vat = &node.vat;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    const local = try vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    defer local.release(io);
+    var held: std.ArrayList(rpc.Vat.RawRequest) = .empty;
+    defer {
+        for (held.items) |r| r.discard(io);
+        held.deinit(testing.allocator);
+    }
+    // Requests not sent hold their slots: the driver can arm no read.
+    while (vat.slots_free.try_take(io)) |slot| {
+        vat.slots_free.put(io, slot);
+        try held.append(testing.allocator, try vat.request_start(io, local, 0, 0));
+    }
+    const peer, const stream = try loopback(io);
+    peer.close(io);
+    var connections: Io.Group = .init;
+    defer connections.cancel(io);
+    const session = try node.attach(io, &connections, stream);
+    // The first write reaches the closed peer, which resets the
+    // connection: the second fails.
+    const first = try vat.bootstrap(io, session);
+    defer first.release(io);
+    _ = try vat.sync(io);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    const second = try vat.bootstrap(io, session);
+    defer second.release(io);
+    for (0..500) |_| {
+        if ((try vat.sync(io)).sessions == 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.SessionStuckOpen;
+}
+
 test "a connection attached as the vat shuts down fails its calls" {
     for (drivers) |driver| try test_attach_racing_shutdown(driver);
 }

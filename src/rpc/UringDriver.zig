@@ -473,8 +473,13 @@ fn write_done(driver: *UringDriver, c: *Connection, session: u16) void {
     c.write_count = 0;
     c.iovec_at = 0;
     if (c.write_failed) {
-        // The reader sees the connection end next.
-        _ = linux.shutdown(c.fd, linux.SHUT.RDWR);
+        // Nothing more goes out. A reader may not see the end: none runs
+        // while every slot is held, or while reading is held back.
+        if (c.state == .open) {
+            driver.disconnect(c, session);
+        } else {
+            _ = linux.shutdown(c.fd, linux.SHUT.RDWR);
+        }
     }
 }
 
