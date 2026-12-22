@@ -203,8 +203,9 @@ pub fn attach(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16
 }
 
 /// `attach`, over the layers of `transport`, whose handshakes run first,
-/// in the calling task, before the loop serves the connection. A failed
-/// handshake returns `error.Disconnected`, and the stream stays the
+/// in the calling task, once it has a session, before the loop serves the
+/// connection. A failed handshake returns `error.Disconnected`, or
+/// `error.Canceled` if the task was canceled, and the stream stays the
 /// caller's. A server should call it from a task of its own for each
 /// connection it accepts: called from its accept loop, a slow or hostile
 /// client's handshake would hold back every accept after it.
@@ -237,6 +238,13 @@ fn attach_with(
 ) rpc.Error!u16 {
     const vat = driver.vat;
     rpc.no_delay(stream);
+    // The session first: a refusal comes at once, and nothing is allocated
+    // or read while waiting for one.
+    const session = switch (full) {
+        .wait => try vat.session_take(io),
+        .refuse => try vat.session_try_take(io),
+    };
+    errdefer vat.session_free.putOneUncancelable(io, session) catch {};
     var layer: ?*Layer = null;
     errdefer if (layer) |l| {
         l.out.deinit();
@@ -246,13 +254,11 @@ fn attach_with(
         const l = try driver.gpa.create(Layer);
         l.* = .{ .link = undefined, .out = .init(driver.gpa) };
         layer = l;
-        l.link.open(io, stream, transport) catch return error.Disconnected;
+        l.link.open(io, stream, transport) catch |err| {
+            return if (l.link.canceled(err)) error.Canceled else error.Disconnected;
+        };
         l.link.redirect(&l.out.writer);
     }
-    const session = switch (full) {
-        .wait => try vat.session_take(io),
-        .refuse => try vat.session_try_take(io),
-    };
     const c = &driver.connections[session];
     // The session was free, so the loop reads only the entry's state until
     // it applies `.open`, which the inbox orders after this write. Until
@@ -262,7 +268,6 @@ fn attach_with(
     c.layer = layer;
     vat.post(io, .{ .open = session }) catch |err| {
         c.layer = null;
-        vat.session_free.putOneUncancelable(io, session) catch {};
         return err;
     };
     return session;

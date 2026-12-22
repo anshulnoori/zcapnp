@@ -11045,6 +11045,19 @@ fn test_attach_or_refuse(driver: Driver) !void {
     };
     try testing.expectError(error.Overloaded, refused);
     d.close(io);
+    // Over a transport too, before any handshake: a client that sends
+    // nothing would hold the refusal up until it goes.
+    const g, const h = try loopback(io);
+    defer g.close(io);
+    var hang_up = try io.concurrent(hang_up_later, .{ io, g });
+    const server: rpc.Transport = .{ .websocket = .server };
+    const refused_over = switch (driver) {
+        .io, .websocket, .tls, .wss => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, h, server),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, h, server) else unreachable,
+    };
+    hang_up.cancel(io);
+    h.close(io);
+    try testing.expectError(error.Overloaded, refused_over);
     // Once the idle peer goes, its session is free again.
     a.close(io);
     for (0..5000) |_| {
@@ -11061,6 +11074,12 @@ fn test_attach_or_refuse(driver: Driver) !void {
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     return error.SessionNeverFreed;
+}
+
+/// Hangs `stream` up after a second, unless canceled first.
+fn hang_up_later(io: Io, stream: Io.net.Stream) void {
+    io.sleep(.fromSeconds(1), .awake) catch return;
+    stream.shutdown(io, .both) catch {};
 }
 
 test "attach_or_refuse refuses while every session is open" {
@@ -13788,12 +13807,18 @@ test "a failed handshake returns an error and leaves the stream open" {
     for (ws_drivers) |driver| try test_failed_handshake_leaves_the_stream(driver);
 }
 
-test "a std.Io attach canceled in its handshake fails Canceled and leaves the stream" {
+test "an attach canceled in its handshake fails Canceled and leaves the stream" {
+    for (ws_drivers) |driver| try test_canceled_handshake(driver);
+}
+
+fn test_canceled_handshake(driver: Driver) !void {
     const io = testing.io;
     var actors: Io.Group = .init;
     var connections: Io.Group = .init;
+    var options = Pair.options;
+    options.sessions_max = 1;
     var node: Node = undefined;
-    try node.start(io, .websocket, Pair.options, &actors);
+    try node.start(io, driver, options, &actors);
     defer {
         node.stop(io);
         connections.cancel(io);
@@ -13815,6 +13840,22 @@ test "a std.Io attach canceled in its handshake fails Canceled and leaves the st
     var read_buffer: [64]u8 = undefined;
     var r = a.reader(io, &read_buffer);
     try testing.expectEqualStrings("still open", try r.interface.take(10));
+    // The session went back: the one there is serves the next peer.
+    for (0..5000) |_| {
+        const c, const d = try loopback(io);
+        defer c.close(io);
+        const attached = switch (driver) {
+            .websocket => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, d, .{}),
+            .uring_websocket => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, d, .{}) else unreachable,
+            else => unreachable,
+        };
+        if (attached) |_| return else |err| {
+            try testing.expectEqual(error.Overloaded, err);
+            d.close(io);
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.SessionNeverFreed;
 }
 
 test "masking matches a byte at a time at every offset and length" {
