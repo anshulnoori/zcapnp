@@ -11685,3 +11685,69 @@ test "a deferred call's set_pipeline queued behind a shutdown is dropped" {
         d.finish(io);
     }
 }
+
+/// Runs the io_uring loop on its own thread, which it publishes for
+/// signals, and keeps the loop's error.
+const SignaledLoop = struct {
+    driver: *rpc.UringDriver,
+    tid: std.atomic.Value(i32) = .init(0),
+    failure: ?anyerror = null,
+
+    fn run(self: *SignaledLoop) void {
+        self.tid.store(std.os.linux.gettid(), .release);
+        self.driver.run() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn ignore(_: std.posix.SIG) callconv(.c) void {}
+};
+
+// A handled signal ends the loop's wait early, with EINTR even under
+// SA_RESTART: the loop must look again, not stop.
+test "the io_uring loop survives a handled signal while it waits" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const linux = std.os.linux;
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, Pair.options);
+    defer vat.deinit();
+    var driver: rpc.UringDriver = undefined;
+    try driver.init(&vat, testing.allocator);
+    defer driver.deinit();
+    var loop: SignaledLoop = .{ .driver = &driver };
+    const thread = try std.Thread.spawn(.{}, SignaledLoop.run, .{&loop});
+    var joined = false;
+    defer if (!joined) {
+        driver.shutdown(io);
+        thread.join();
+    };
+    while (loop.tid.load(.acquire) == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = SignaledLoop.ignore },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.USR1, &act, &old);
+    defer std.posix.sigaction(.USR1, &old, null);
+    // The first wait may also submit, and return the count it submitted.
+    for (0..3) |_| {
+        try io.sleep(.fromMilliseconds(50), .awake);
+        _ = linux.tgkill(linux.getpid(), loop.tid.load(.acquire), .USR1);
+    }
+    try io.sleep(.fromMilliseconds(50), .awake);
+    // The loop still applies commands.
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    var promise = try (try client.foo(io)).send(io);
+    const settled = wait_bounded(io, &promise);
+    promise.deinit(io);
+    client.raw.release(io);
+    try settled;
+    driver.shutdown(io);
+    thread.join();
+    joined = true;
+    try testing.expectEqual(null, loop.failure);
+}

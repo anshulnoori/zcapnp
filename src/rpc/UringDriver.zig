@@ -234,7 +234,12 @@ pub fn run(driver: *UringDriver) !void {
             driver.sleeping.store(false, .monotonic);
             _ = try ring.submit();
         } else {
-            _ = try ring.submit_and_wait(1);
+            // A signal handled on this thread ends the wait early, even
+            // under SA_RESTART: the loop looks again, as after a wake.
+            _ = ring.submit_and_wait(1) catch |err| switch (err) {
+                error.SignalInterrupt => 0,
+                else => return err,
+            };
             driver.sleeping.store(false, .monotonic);
         }
         const n = try ring.copy_cqes(&cqes, 0);
