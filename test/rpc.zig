@@ -8059,3 +8059,47 @@ fn send_foo(raw: *Raw, io: Io, minter: *Minter, question: u32, target: u32) !voi
 test "a half-close after a held read still gets every reply" {
     for (drivers) |driver| try test_half_close_after_held(driver);
 }
+
+/// A stream call that failed keeps only its failure for the capability's
+/// later stream calls: its question finishes at once, as in `rpc.c++`,
+/// and does not hold a turn of `calls_max` until the capability goes.
+fn test_failed_stream_finishes(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 4;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: Streaming.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    var request = try client.do_stream_i(io);
+    (try request.params()).set_i(1);
+    try request.send_stream(io);
+    const q = try raw.next_call();
+    try send_return_exception(&raw, io, q);
+    _ = try raw.sync(io, 0);
+    var finish = try (try client.finish_stream(io)).send(io);
+    defer finish.deinit(io);
+    // The `Finish` comes before the next call.
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .finish => if ((try root.get_finish()).get_question_id() == q) break,
+            .call => return error.NoFinish,
+            else => {},
+        }
+    }
+    try raw.send_return_caps(io, &minter, try raw.next_call(), &.{});
+    _ = finish.wait(io) catch {};
+}
+
+test "a failed stream call's question finishes at once" {
+    for (drivers) |driver| try test_failed_stream_finishes(driver);
+}

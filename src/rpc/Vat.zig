@@ -2498,7 +2498,8 @@ fn stream_ended(vat: *Vat, index: u32) void {
             w.bytes -= p.stream.bytes;
             w.calls -= 1;
             if (p.stream.blocked) vat.stream_unblock(end, index);
-            if (p.failed and w.failed == none) {
+            const keep = p.failed and w.failed == none;
+            if (keep) {
                 vat.promise_ref(index);
                 w.failed = index;
             }
@@ -2506,6 +2507,9 @@ fn stream_ended(vat: *Vat, index: u32) void {
             // The references `stream_send` took.
             vat.client_unref_index(node.index);
             vat.promise_unref(index);
+            // The window keeps only the failure: the question is done, as
+            // `rpc.c++` drops the response once it keeps the exception.
+            if (keep and p.route == .question and p.route.question.returned) vat.send_finish(index);
         },
     }
 }
