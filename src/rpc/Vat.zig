@@ -304,7 +304,6 @@ pub const Entry = union(enum) {
 
 /// Room for a driver to build one record's frame.
 pub const RecordBuffer = struct {
-    list: [256]u8 align(word_bytes) = undefined,
     frame: [record_bytes_max]u8 align(word_bytes) = undefined,
 };
 
@@ -2108,8 +2107,8 @@ pub fn handle_frame(vat: *Vat, session: u16, out: u32, buffer: *RecordBuffer) []
 
 /// Builds a record's frame: one segment, behind its segment table.
 pub fn encode_record(record: *const Record, buffer: *RecordBuffer) []const u8 {
-    var fba: std.heap.FixedBufferAllocator = .init(&buffer.list);
-    var builder: layout.BuilderArena = .init_buffer(fba.allocator(), buffer.frame[word_bytes..]);
+    // The arena keeps its segment list inline, and the one segment fits.
+    var builder: layout.BuilderArena = .init_buffer(.failing, buffer.frame[word_bytes..]);
     builder.bounded = true;
     const ok = blk: {
         const root = builder.init_root(wire.Message) catch break :blk false;

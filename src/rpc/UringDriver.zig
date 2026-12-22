@@ -42,6 +42,8 @@ const Op = enum(u8) { wake, read, write, poll };
 vat: *Vat,
 gpa: std.mem.Allocator,
 connections: []Connection,
+/// Each connection's `write_batch_max` record frames, by session.
+records: []Vat.RecordBuffer,
 event_fd: linux.fd_t,
 /// Where the eventfd read lands.
 wake_count: u64 = 0,
@@ -85,11 +87,12 @@ const Connection = struct {
     polling: bool = false,
     /// The watch saw the peer hang up, which the vat was told.
     hung_up: bool = false,
-    /// Entries of the write in flight, the frames of its records, and an
-    /// iovec for each entry's frame: see `Vat.records_limit`.
+    /// Entries of the write in flight, and an iovec for each entry's frame:
+    /// see `Vat.records_limit`. The frames of its records are in the
+    /// driver's `records`, off the connection, so a step over every
+    /// connection stays small.
     write_entries: [Vat.write_batch_max]u32 = undefined,
     write_count: u32 = 0,
-    records: [Vat.write_batch_max]Vat.RecordBuffer = undefined,
     iovecs: [Vat.write_batch_max]posix.iovec_const = undefined,
     /// The first iovec not yet fully written.
     iovec_at: u32 = 0,
@@ -104,6 +107,9 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
     const connections = try gpa.alloc(Connection, vat.options.sessions_max);
     errdefer gpa.free(connections);
     @memset(connections, .{});
+    const records_count = @as(usize, vat.options.sessions_max) * Vat.write_batch_max;
+    const records = try gpa.alloc(Vat.RecordBuffer, records_count);
+    errdefer gpa.free(records);
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
@@ -114,6 +120,7 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
         .vat = vat,
         .gpa = gpa,
         .connections = connections,
+        .records = records,
         .event_fd = @intCast(rc),
     };
     vat.wake = .{ .ctx = driver, .function = wake };
@@ -131,6 +138,7 @@ pub fn deinit(driver: *UringDriver) void {
     driver.vat.wake = null;
     _ = linux.close(driver.event_fd);
     driver.gpa.free(driver.connections);
+    driver.gpa.free(driver.records);
     driver.* = undefined;
 }
 
@@ -405,7 +413,8 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
         const entry = buffer[0];
         const at = c.write_count;
         c.write_entries[at] = entry;
-        const frame = vat.handle_frame(session, entry, &c.records[at]);
+        const records = driver.records[@as(usize, session) * Vat.write_batch_max ..];
+        const frame = vat.handle_frame(session, entry, &records[at]);
         c.iovecs[at] = .{ .base = frame.ptr, .len = frame.len };
         c.write_count += 1;
     }
