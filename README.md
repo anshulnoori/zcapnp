@@ -169,10 +169,13 @@ one binary WebSocket message, as capnp's `WebSocketMessageStream` sends it,
 in either role. With `.tls`, the connection runs over TLS 1.2 or 1.3, as
 kj's `TlsContext` wraps a stream, but only as the client: Zig's std library
 has no TLS server, so terminate TLS in front of a Zig server. Both together
-give WebSocket over TLS. `UringDriver.attach_over` runs the handshakes in
-the task that calls it, so a server calls it from a task per accepted
-connection, or one slow client's handshake holds back the accepts after it.
-The loop then decrypts and unframes what it reads into message buffers.
+give WebSocket over TLS. On either driver, `attach_over` runs the
+handshakes in the task that calls it and returns once they end, so what the
+transport points to need stay valid only until then, and a failed handshake
+returns `error.Disconnected` and leaves the stream to the caller. A server
+therefore attaches each accepted connection from a task of its own, or one
+slow client's handshake holds back the accepts after it. The io_uring loop
+then decrypts and unframes what it reads into message buffers.
 
 ```zig
 _ = try rpc.IoDriver.attach_over(&vat, io, &group, stream, .{

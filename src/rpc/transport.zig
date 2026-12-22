@@ -22,11 +22,9 @@ const net_out_bytes = 64 * 1024;
 /// What a connection runs over its socket, as the C++ reference offers:
 /// TLS as kj's `TlsContext` wraps a stream, and WebSocket as capnp's
 /// `WebSocketMessageStream` frames messages. Both may be set, for
-/// WebSocket over TLS. Each layer's handshake runs before the
-/// connection serves calls. What `Transport` points to must stay valid
-/// until the handshakes end: on io_uring, until `attach_over` returns;
-/// on `std.Io`, which runs them in the connection's task, until the
-/// connection ends.
+/// WebSocket over TLS. Each layer's handshake runs in `attach_over`,
+/// before it returns, on either driver: what `Transport` points to must
+/// stay valid only until then.
 pub const Transport = struct {
     /// TLS 1.2 or 1.3, as its client (`std.crypto.tls.Client`). The std
     /// library has no TLS server.

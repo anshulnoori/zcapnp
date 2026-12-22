@@ -69,10 +69,13 @@ pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Er
     return attach_over(vat, io, group, stream, .{});
 }
 
-/// `attach`, over the layers of `transport`, whose handshakes run in the
-/// connection's task: what `transport` points to must stay valid until
-/// the connection ends. A failed handshake ends the connection as a peer
-/// that hangs up does.
+/// `attach`, over the layers of `transport`, whose handshakes run first,
+/// in the calling task, before it returns: what `transport` points to
+/// need stay valid only until then. A failed handshake returns
+/// `error.Disconnected`, and the stream stays the caller's. A server
+/// should call it from a task of its own for each connection it accepts:
+/// called from its accept loop, a slow or hostile client's handshake
+/// would hold back every accept after it.
 pub fn attach_over(
     vat: *Vat,
     io: Io,
@@ -105,20 +108,53 @@ fn attach_session(
 ) rpc.Error!u16 {
     rpc.no_delay(stream);
     vat.sessions[session].stream = stream;
+    // Fails at once once the vat is closed.
     vat.post(io, .{ .open = session }) catch |err| {
         vat.session_free.putOneUncancelable(io, session) catch {};
         return err;
     };
-    group.concurrent(io, connection, .{ vat, io, session, stream, transport }) catch {
-        vat.post_uncancelable(io, .{ .disconnected = session });
-        // The stream goes back to the caller: `shutdown` must not hang it
-        // up. This waits for the actor to close the outbox.
-        vat.stream_forget(session);
-        drain(vat, io, session);
-        vat.post_uncancelable(io, .{ .closed = session });
+    var handoff: Handoff = .{};
+    group.concurrent(io, connection, .{ vat, io, session, stream, &handoff }) catch {
+        end_unattached(vat, io, session);
         return error.Overloaded;
     };
+    // The connection's task holds the link, which its streams point into,
+    // for as long as it runs; the handshakes run here, on it.
+    handoff.ready.waitUncancelable(io);
+    const opening = handoff.opening;
+    const opened = opening.link.open(io, stream, transport);
+    const canceled = if (opened) |_| false else |err| opening.link.canceled(err);
+    opening.ok = if (opened) |_| true else |_| false;
+    // From here on, the connection's task may be gone.
+    opening.done.set(io);
+    opened catch {
+        end_unattached(vat, io, session);
+        return if (canceled) error.Canceled else error.Disconnected;
+    };
     return session;
+}
+
+/// Hands the connection's link to the attaching task.
+const Handoff = struct {
+    ready: Io.Event = .unset,
+    opening: *Opening = undefined,
+};
+
+/// A connection's link while the attaching task runs its handshakes.
+const Opening = struct {
+    link: Link,
+    ok: bool = false,
+    done: Io.Event = .unset,
+};
+
+/// Ends a session whose connection never served it. The stream goes back
+/// to the caller: `shutdown` must not hang it up. This waits for the actor
+/// to close the outbox.
+fn end_unattached(vat: *Vat, io: Io, session: u16) void {
+    vat.post_uncancelable(io, .{ .disconnected = session });
+    vat.stream_forget(session);
+    drain(vat, io, session);
+    vat.post_uncancelable(io, .{ .closed = session });
 }
 
 fn connection(
@@ -126,27 +162,35 @@ fn connection(
     io: Io,
     session: u16,
     stream: Io.net.Stream,
-    transport: Transport,
+    handoff: *Handoff,
 ) void {
-    var link: Link = undefined;
-    const opened = if (link.open(io, stream, transport)) |_| true else |_| false;
-    const args = .{ vat, io, session, &link };
-    var writer = if (opened) io.concurrent(write_loop, args) catch null else null;
-    if (writer == null) {
+    var opening: Opening = .{ .link = undefined };
+    handoff.opening = &opening;
+    handoff.ready.set(io);
+    // The attaching task uses the link until it is done: canceled, this
+    // ends its handshake by ending the stream.
+    opening.done.wait(io) catch {
+        stream.shutdown(io, .both) catch {};
+        opening.done.waitUncancelable(io);
+    };
+    if (!opening.ok) return;
+    const link = &opening.link;
+    const args = .{ vat, io, session, link };
+    var writer = io.concurrent(write_loop, args) catch {
         vat.post_uncancelable(io, .{ .disconnected = session });
         drain(vat, io, session);
         vat.stream_forget(session);
         stream.close(io);
         vat.post_uncancelable(io, .{ .closed = session });
         return;
-    }
+    };
     // Canceled: a writer blocked on a peer that does not read would never
     // end, so the connection ends here.
-    read_loop(vat, io, session, &link) catch stream.shutdown(io, .both) catch {};
+    read_loop(vat, io, session, link) catch stream.shutdown(io, .both) catch {};
     // The actor closes the outbox once it handled what was read, and the
     // writer stops after draining it.
     vat.post_uncancelable(io, .{ .read_ended = session });
-    writer.?.await(io);
+    writer.await(io);
     vat.stream_forget(session);
     stream.close(io);
     vat.post_uncancelable(io, .{ .closed = session });

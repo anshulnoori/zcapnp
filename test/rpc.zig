@@ -12892,6 +12892,110 @@ test "a vat over WebSocket refuses a text message" {
     for (ws_drivers) |driver| try test_ws_refuses_text(driver);
 }
 
+// What a transport points to need stay valid only until `attach_over`
+// returns: its handshakes ran by then.
+fn test_transport_freed_after_attach(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var pair: Pair = undefined;
+    pair.actors = .init;
+    pair.connections = .init;
+    var server_options = Pair.options;
+    server_options.bootstrap = rpc.Server.of(TestInterface, &impl);
+    try pair.server.start(io, driver, server_options, &pair.actors);
+    try pair.client.start(io, driver, Pair.options, &pair.actors);
+    defer pair.deinit(io);
+    const a, const b = try loopback(io);
+    const server: rpc.Transport = .{ .websocket = .server };
+    const args = .{ &pair.server, io, &pair.connections, b, server };
+    var accepted = try io.concurrent(Node.attach_over, args);
+    var host = "localhost".*;
+    var path = "/rpc".*;
+    const ws_client: rpc.Transport.WebSocket = .{ .client = .{ .host = &host, .path = &path } };
+    const client: rpc.Transport = .{ .websocket = ws_client };
+    pair.client_session = pair.client.attach_over(io, &pair.connections, a, client) catch |err| {
+        _ = accepted.cancel(io) catch {};
+        return err;
+    };
+    // As if freed: a handshake still to run would send neither.
+    @memset(&host, '\n');
+    @memset(&path, '\n');
+    pair.server_session = try accepted.await(io);
+    const cap = try pair.bootstrap(io, TestInterface);
+    defer cap.raw.release(io);
+    try expect_foo(io, cap);
+}
+
+test "a transport need stay valid only until attach_over returns" {
+    for (ws_drivers) |driver| try test_transport_freed_after_attach(driver);
+}
+
+// A failed handshake returns an error, and the stream stays the caller's,
+// open: on both drivers.
+fn test_failed_handshake_leaves_the_stream(driver: Driver) !void {
+    const io = testing.io;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    var node: Node = undefined;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    defer b.close(io);
+    var buffer: [64]u8 = undefined;
+    var w = a.writer(io, &buffer);
+    try w.interface.writeAll("NOT AN UPGRADE\r\n\r\n");
+    try w.interface.flush();
+    const server: rpc.Transport = .{ .websocket = .server };
+    try testing.expectError(error.Disconnected, node.attach_over(io, &connections, b, server));
+    // Still open: what the caller writes on it arrives.
+    var bw = b.writer(io, &buffer);
+    try bw.interface.writeAll("still open");
+    try bw.interface.flush();
+    var read_buffer: [64]u8 = undefined;
+    var r = a.reader(io, &read_buffer);
+    try testing.expectEqualStrings("still open", try r.interface.take(10));
+}
+
+test "a failed handshake returns an error and leaves the stream open" {
+    for (ws_drivers) |driver| try test_failed_handshake_leaves_the_stream(driver);
+}
+
+test "a std.Io attach canceled in its handshake fails Canceled and leaves the stream" {
+    const io = testing.io;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    var node: Node = undefined;
+    try node.start(io, .websocket, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    defer b.close(io);
+    // The peer sends no request: the handshake waits until canceled.
+    const server: rpc.Transport = .{ .websocket = .server };
+    var attaching = try io.concurrent(Node.attach_over, .{ &node, io, &connections, b, server });
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expectError(error.Canceled, attaching.cancel(io));
+    var buffer: [64]u8 = undefined;
+    var bw = b.writer(io, &buffer);
+    try bw.interface.writeAll("still open");
+    try bw.interface.flush();
+    var read_buffer: [64]u8 = undefined;
+    var r = a.reader(io, &read_buffer);
+    try testing.expectEqualStrings("still open", try r.interface.take(10));
+}
+
 test "masking matches a byte at a time at every offset and length" {
     const mask: [4]u8 = .{ 0x37, 0xfa, 0x21, 0x3d };
     var bytes: [100]u8 = undefined;
