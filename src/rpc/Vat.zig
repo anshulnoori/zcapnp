@@ -3002,6 +3002,8 @@ pub const CallContext = struct {
     ) Error!RawRequest {
         const vat = self.vat;
         if (target.is_null()) return error.NullCapability;
+        // A client of another vat names none of this vat's nodes.
+        if (target.vat != vat) return error.InvalidCapability;
         const index = vat.try_take_big() orelse return error.Overloaded;
         const request: RawRequest = .{ .vat = vat, .slot = index, .actor = true };
         try request_init(request, vat.io, target, interface_id, method_id);
@@ -3073,6 +3075,11 @@ pub const RawDeferred = struct {
         assert(!request.actor);
         // The handle ends its call once: see `finish`.
         if (self.ctx.promise.index == none) return request.discard(io);
+        // Its slot is another vat's, which this vat's actor cannot run.
+        if (request.vat != self.ctx.vat) {
+            request.discard(io);
+            return self.finish(io, .init(.failed, "tail call to a capability of another vat"));
+        }
         defer self.ctx.promise.index = none;
         assert(self.ctx.results_slot == none);
         self.drop_pipeline(io);

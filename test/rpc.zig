@@ -9229,3 +9229,56 @@ fn test_stream_failure_stays_remote(driver: Driver) !void {
 test "a peer's stream failure does not break a local server it resolves to" {
     for (drivers) |driver| try test_stream_failure_stays_remote(driver);
 }
+
+/// Ends each call with a tail call to `target`, a client of another vat:
+/// at once, or from a task through `Deferred.tail_call`.
+const CrossVatTail = struct {
+    io: Io,
+    target: TestInterface.Client,
+    deferred: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+    failure: ?anyerror = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *CrossVatTail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        const request = call.tail_request(self.target.raw, TestInterface.Methods.foo) catch |err| {
+            self.failure = err;
+            self.deferred = call.defer_return();
+            return;
+        };
+        call.tail_call(request);
+    }
+};
+
+// A tail call goes to this vat's own nodes: one to a client of another vat
+// in the same program fails instead of reaching an unrelated capability.
+fn test_cross_vat_tail_call(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const x = try chain.add(io, driver, null);
+    const y = try chain.add(io, driver, null);
+    var far: DeferFoo = .{ .hold = false };
+    const target: TestInterface.Client = .{ .raw = try y.local_client(io, rpc.Server.of(TestInterface, &far)) };
+    defer target.raw.release(io);
+    var near: DeferFoo = .{ .hold = false };
+    const unrelated = try x.local_client(io, rpc.Server.of(TestInterface, &near));
+    defer unrelated.release(io);
+    var impl: CrossVatTail = .{ .io = io, .target = target };
+    const client: TestInterface.Client = .{ .raw = try x.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    _ = try x.sync(io);
+    try testing.expectEqual(error.InvalidCapability, impl.failure.?);
+    // The deferred call tail-calls from a task.
+    const request = try target.foo(io);
+    impl.deferred.?.tail_call(io, request);
+    try testing.expectError(error.Failed, promise.wait(io));
+    _ = try x.sync(io);
+    try testing.expectEqual(0, (try y.sync(io)).slots);
+}
+
+test "a tail call to a client of another vat fails" {
+    for (drivers) |driver| try test_cross_vat_tail_call(driver);
+}
