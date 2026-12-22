@@ -12815,8 +12815,10 @@ fn test_ws_fragments_and_ping(driver: Driver) !void {
     var in: Io.Reader = .fixed(payload);
     var reply = try capnp.read_message(testing.allocator, &in, .{});
     defer reply.deinit();
-    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
-    try testing.expectEqual(0, ret.get_answer_id());
+    // A message unmasked wrong would be refused, with an `Abort`.
+    const root = try reply.get_root(rpc.wire.Message);
+    try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+    try testing.expectEqual(0, (try root.get_return()).get_answer_id());
     // The whole message is the frame: nothing follows it.
     try testing.expectEqual(0, in.bufferedLen());
 
@@ -13311,13 +13313,55 @@ fn test_ws_waits_for_a_slot(driver: Driver) !void {
     // Wakes the actor, as a command that frees a slot would.
     _ = try vat.sync(io);
 
+    try expect_ws_return(&peer, 0);
+}
+
+/// The vat's next frame is a `Return` for `answer`.
+fn expect_ws_return(peer: *WsPeer, answer: u32) !void {
     const opcode, const payload = try peer.next();
     try testing.expectEqual(ws.Opcode.binary, opcode);
     var in: Io.Reader = .fixed(payload);
     var reply = try capnp.read_message(testing.allocator, &in, .{});
     defer reply.deinit();
-    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
-    try testing.expectEqual(0, ret.get_answer_id());
+    const root = try reply.get_root(rpc.wire.Message);
+    try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+    try testing.expectEqual(answer, (try root.get_return()).get_answer_id());
+}
+
+/// A frame's payload read in parts is unmasked from where each part
+/// starts in it.
+fn test_ws_payload_read_in_parts(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    var bytes: Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try capnp.write_message(&bytes.writer, &msg);
+    const payload = bytes.written();
+    assert(payload.len < 126);
+    const mask: [4]u8 = .{ 1, 2, 3, 4 };
+    var frame: [2 + 4 + 125]u8 = undefined;
+    frame[0..6].* = .{ 0x82, 0x80 | @as(u8, @intCast(payload.len)), 1, 2, 3, 4 };
+    for (frame[6..][0..payload.len], payload, 0..) |*f, b, i| f.* = b ^ mask[i % 4];
+    // The payload's first part ends 5 bytes in, off the mask's period.
+    const split = 6 + 5;
+    var w = peer.stream.writer(io, &.{});
+    try w.interface.writeAll(frame[0..split]);
+    _ = try peer.node.vat.sync(io);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try w.interface.writeAll(frame[split .. 6 + payload.len]);
+    try expect_ws_return(&peer, 0);
+}
+
+test "a vat over WebSocket unmasks a payload read in parts" {
+    for (ws_drivers) |driver| try test_ws_payload_read_in_parts(driver);
 }
 
 /// Sends `msg` as one masked binary frame.
