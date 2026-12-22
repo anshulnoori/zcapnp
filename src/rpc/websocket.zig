@@ -154,7 +154,19 @@ pub fn read_header(in: *Io.Reader, role: Role) FrameError!Header {
 
 /// Unmasks (or masks) `bytes`, which start `offset` bytes into a payload.
 pub fn apply_mask(bytes: []u8, mask: [4]u8, offset: u64) void {
-    for (bytes, 0..) |*b, i| b.* ^= mask[@intCast((offset + i) % 4)];
+    // The mask as it lines up with `bytes[0]`, repeated across a vector.
+    const shift: u2 = @truncate(offset);
+    const lined: [4]u8 = .{ mask[shift], mask[shift +% 1], mask[shift +% 2], mask[shift +% 3] };
+    const lanes = 32;
+    const V = @Vector(lanes, u8);
+    const words: @Vector(lanes / 4, u32) = @splat(@bitCast(lined));
+    const wide: V = @bitCast(words);
+    var i: usize = 0;
+    while (i + lanes <= bytes.len) : (i += lanes) {
+        const chunk: *[lanes]u8 = bytes[i..][0..lanes];
+        chunk.* = @as(V, chunk.*) ^ wide;
+    }
+    for (bytes[i..], i..) |*b, j| b.* ^= lined[j % 4];
 }
 
 /// Writes one whole frame. A client masks it with `mask`; a server passes

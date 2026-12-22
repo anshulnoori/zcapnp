@@ -12659,3 +12659,17 @@ test "a vat over WebSocket reads a fragmented message and answers a ping" {
 test "a vat over WebSocket refuses a text message" {
     for (ws_drivers) |driver| try test_ws_refuses_text(driver);
 }
+
+test "masking matches a byte at a time at every offset and length" {
+    const mask: [4]u8 = .{ 0x37, 0xfa, 0x21, 0x3d };
+    var bytes: [100]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i *% 7);
+    for (0..4) |offset| for (0..bytes.len) |len| {
+        var got = bytes;
+        ws.apply_mask(got[0..len], mask, offset);
+        for (got[0..len], bytes[0..len], 0..) |g, b, i| {
+            try testing.expectEqual(b ^ mask[(offset + i) % 4], g);
+        }
+        try testing.expectEqualSlices(u8, bytes[len..], got[len..]);
+    };
+}
