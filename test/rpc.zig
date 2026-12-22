@@ -11972,3 +11972,40 @@ test "a promise dropped twice is dropped once" {
         try testing.expectEqual(before.promises + 1, (try vat.sync(io)).promises);
     }
 }
+
+/// Writes results, defers, keeps the handle, and fails.
+const WriteDeferFail = struct {
+    stale: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *WriteDeferFail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        try (try call.results()).set_x("before");
+        self.stale = call.defer_return();
+        return error.Failed;
+    }
+};
+
+test "results written before defer_return are freed once when the method then fails" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var impl: WriteDeferFail = .{};
+        const client: TestInterface.Client = .{
+            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+        };
+        defer client.raw.release(io);
+        const before = try vat.sync(io);
+        var promise = try send_now(try client.foo(io), io);
+        try testing.expectError(error.Failed, promise.wait(io));
+        promise.deinit(io);
+        // The failure ended the call; the handle still holds the results,
+        // and its later end frees them, once.
+        try testing.expectEqual(before.slots + 1, (try vat.sync(io)).slots);
+        var stale = impl.stale.?;
+        stale.finish(io);
+        try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
+    }
+}

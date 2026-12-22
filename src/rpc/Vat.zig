@@ -3319,6 +3319,9 @@ pub const CallContext = struct {
         var ctx = self.*;
         ctx.pipeline_slot = none;
         ctx.pipeline_set = false;
+        // Results written so far are the handle's: a method that fails
+        // after this must not free them too.
+        self.results_slot = none;
         return .{ .ctx = ctx };
     }
 
@@ -3760,10 +3763,13 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
             vat.deferred_lock.lockUncancelable(vat.io);
             const held = vat.promises[p_index].deferred_held.swap(0, .acq_rel);
             vat.deferred_lock.unlock(vat.io);
+            assert(held == 0 or held == held_tag(ctx.promise));
+            assert(ctx.results_slot == none);
             if (held == 0) {
                 if (ctx.stream) vat.stream_serve(at, p_index);
                 return vat.promise_unref(p_index);
             }
+            assert(vat.deferred > 0);
             vat.deferred -= 1;
             vat.promise_unref(p_index);
         }
