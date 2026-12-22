@@ -8958,3 +8958,63 @@ test "a server method posts while the inbox is full" {
     try testing.expectEqual(2, held.count);
     try held.finish_all(io);
 }
+
+/// Sends a call from its release hook once the vat's inbox is full, as a
+/// server may say goodbye.
+const GoodbyeFoo = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    target: TestInterface.Client,
+    full: std.atomic.Value(bool) = .init(false),
+    sent: std.atomic.Value(bool) = .init(false),
+
+    pub const partial = true;
+
+    pub fn release(self: *GoodbyeFoo) void {
+        const inbox = &self.vat.inbox.type_erased;
+        while (@atomicLoad(usize, &inbox.len, .acquire) < inbox.buffer.len) {
+            self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        self.full.store(true, .release);
+        const request = self.target.foo(self.io) catch return;
+        var promise = request.send(self.io) catch return request.deinit(self.io);
+        promise.deinit(self.io);
+        self.sent.store(true, .release);
+    }
+};
+
+fn fill_inbox_for_hook(io: Io, vat: *rpc.Vat, impl: *const GoodbyeFoo) Io.Cancelable!void {
+    while (!impl.full.load(.acquire)) vat.post(io, .dropped) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+}
+
+// A release hook runs on the actor, as a server method does: a call it
+// sends while the inbox is full waits on the actor instead of for room.
+test "a release hook sends while the inbox is full" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var held: DeferFoo = .{};
+    const target: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &held)) };
+    defer target.raw.release(io);
+    var impl: GoodbyeFoo = .{ .io = io, .vat = &node.vat, .target = target };
+    const client = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl));
+    var filler = try io.concurrent(fill_inbox_for_hook, .{ io, &node.vat, &impl });
+    defer filler.cancel(io) catch {};
+    client.release(io);
+    for (0..5000) |_| {
+        if (impl.sent.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.HookWaits;
+    _ = try node.vat.sync(io);
+    try testing.expectEqual(1, held.count);
+    try held.finish_all(io);
+}

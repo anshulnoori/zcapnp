@@ -2122,7 +2122,13 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
     switch (e.kind) {
         .free => unreachable,
         .broken => {},
-        .local => |server| if (server.vtable.release) |release| release(server.ptr),
+        .local => |server| if (server.vtable.release) |release| {
+            // The hook runs on the actor, as a server method does.
+            const outer = method_vat;
+            method_vat = vat;
+            release(server.ptr);
+            method_vat = outer;
+        },
         .import => |imp| vat.import_drop(imp),
         .pipeline => |pl| {
             vat.pipeline_unlink(index);

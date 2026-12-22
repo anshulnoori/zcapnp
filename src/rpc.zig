@@ -131,7 +131,8 @@ pub fn new_promise(comptime C: type, vat: *Vat) Error!struct { client: C, resolv
 }
 
 /// What generated server code implements: one function that dispatches a
-/// call, and an optional hook run when the last reference goes away.
+/// call, and an optional hook run when the last reference goes away. The
+/// hook runs on the vat's actor, under the rules of a server method.
 pub const Server = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
