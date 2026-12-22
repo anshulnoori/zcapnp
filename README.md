@@ -170,8 +170,9 @@ in either role. With `.tls`, the connection runs over TLS 1.2 or 1.3, as
 kj's `TlsContext` wraps a stream, but only as the client: Zig's std library
 has no TLS server, so terminate TLS in front of a Zig server. Both together
 give WebSocket over TLS. `UringDriver.attach_over` runs the handshakes in
-the task that calls it, then the loop decrypts and unframes what it reads
-into message buffers.
+the task that calls it, so a server calls it from a task per accepted
+connection, or one slow client's handshake holds back the accepts after it.
+The loop then decrypts and unframes what it reads into message buffers.
 
 ```zig
 _ = try rpc.IoDriver.attach_over(&vat, io, &group, stream, .{

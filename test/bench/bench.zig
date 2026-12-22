@@ -158,6 +158,13 @@ const Node = struct {
         };
     }
 
+    fn attach_or_close(node: *Node, io: Io, stream: Io.net.Stream) void {
+        _ = node.attach(io, stream) catch |err| {
+            std.debug.print("refused a connection: {t}\n", .{err});
+            stream.close(io);
+        };
+    }
+
     fn stop(node: *Node, io: Io) void {
         if (builtin.os.tag == .linux and node.driver == .uring) node.uring.shutdown(io);
         node.connections.cancel(io);
@@ -205,7 +212,10 @@ fn serve(io: Io, address: Address, driver: Driver, options: rpc.Options) !void {
     // A server: it runs until the process is killed.
     while (true) {
         const stream = try listener.accept(io);
-        _ = node.attach(io, stream) catch stream.close(io);
+        // Its own task: on io_uring the handshakes run in the attaching
+        // task, and a slow one must not hold back the next accept.
+        node.connections.concurrent(io, Node.attach_or_close, .{ &node, io, stream }) catch
+            stream.close(io);
     }
 }
 

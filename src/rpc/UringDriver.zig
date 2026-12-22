@@ -195,7 +195,9 @@ pub fn attach(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16
 /// `attach`, over the layers of `transport`, whose handshakes run first,
 /// in the calling task, before the loop serves the connection. A failed
 /// handshake returns `error.Disconnected`, and the stream stays the
-/// caller's.
+/// caller's. A server should call it from a task of its own for each
+/// connection it accepts: called from its accept loop, a slow or hostile
+/// client's handshake would hold back every accept after it.
 pub fn attach_over(
     driver: *UringDriver,
     io: Io,
