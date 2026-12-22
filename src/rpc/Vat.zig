@@ -2522,13 +2522,16 @@ fn stream_room(vat: *Vat, at: u32) bool {
 }
 
 /// A stream call, promise `index`, runs on node `at`'s local server: later
-/// calls to the node wait until it ends.
+/// calls to the node wait until it ends. It holds the node until then: its
+/// params hold it too, but go before `stream_ended` runs, and may be the
+/// last holder once the capability's holders let go.
 fn stream_serve(vat: *Vat, at: u32, index: u32) void {
     const e = &vat.clients[at];
     assert(e.kind == .local);
     assert(!e.stream.busy);
     const p = &vat.promises[index];
     assert(p.stream.role == .none);
+    _ = vat.client_dup_index(at);
     e.stream.busy = true;
     p.stream.role = .server;
     p.stream.node = .{ .index = at, .generation = e.generation };
@@ -2546,11 +2549,9 @@ fn stream_ended(vat: *Vat, index: u32) void {
     p.stream.node = .{};
     switch (role) {
         .none => unreachable,
-        // The call's params held the node, and may have been its last
-        // holder.
         .server => {
             const e = &vat.clients[node.index];
-            if (e.generation != node.generation or e.kind == .free) return;
+            assert(e.generation == node.generation);
             assert(e.stream.busy);
             e.stream.busy = false;
             if (p.failed and e.stream.failed == none) {
@@ -2558,6 +2559,8 @@ fn stream_ended(vat: *Vat, index: u32) void {
                 e.stream.failed = index;
             }
             vat.redeliver_uncanceled(&e.queued);
+            // The reference `stream_serve` took.
+            vat.client_unref_index(node.index);
         },
         .window => {
             // The window is where the node leads now.

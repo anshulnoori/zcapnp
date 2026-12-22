@@ -8808,3 +8808,27 @@ test "a session's queues do not grow with the vat's slots" {
     const per_session = (counter.peak - vat.bytes_buffer.len) / sessions;
     try testing.expect(per_session < 2 * 1024 * 1024);
 }
+
+// A stream call running on a local server holds the server through its
+// params: it may be the last holder when the call ends.
+fn test_stream_call_outlives_its_capability(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var impl: TestStreamingImpl = .{};
+    const cap: Streaming.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(Streaming, &impl)) };
+    var p = try stream_i(io, cap, 5);
+    defer p.deinit(io);
+    try wait_running(io, vat, &impl);
+    cap.raw.release(io);
+    _ = try vat.sync(io);
+    impl.fulfill(io);
+    _ = try p.wait(io);
+    try testing.expectEqual(5, impl.i_sum);
+    try testing.expectEqual(0, (try vat.sync(io)).clients);
+}
+
+test "a stream call outlives the capability it was sent on" {
+    for (drivers) |driver| try test_stream_call_outlives_its_capability(driver);
+}
