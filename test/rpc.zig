@@ -9566,6 +9566,86 @@ fn test_embargo_import_cycle(driver: Driver) !void {
     try testing.expectEqualStrings("capability resolves to itself", reason);
 }
 
+/// Sends `echo` as `question`, on answer `promised`'s first field or on the
+/// bootstrap, passing promise `cap` if given.
+fn echo_call(io: Io, r: *RawMoreStuff, question: u32, promised: ?u32, cap: ?u32) !void {
+    try r.call(io, .{
+        .question = question,
+        .target = 0,
+        .promised = promised,
+        .promised_field = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = if (cap) |c| &.{.{ .sender_promise = c }} else &.{},
+    });
+}
+
+/// Reads up to the vat's `Disembargo` for import `target` and returns its id.
+fn disembargo_for(r: *RawMoreStuff, target: u32) !u32 {
+    while (true) {
+        var m = (try r.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() != .disembargo) continue;
+        const d = try root.get_disembargo();
+        const t_ = try d.get_target();
+        if (t_.which() != .imported_cap or t_.get_imported_cap() != target) continue;
+        return d.get_context().get_sender_loopback();
+    }
+}
+
+// Round 5 r5-11 F1: `deliver` looked for a call's own result only in its
+// promise's list, which is empty while nothing is pipelined on it yet. A
+// call whose wait came back to it through an embargo that forwards to a
+// pipeline on it then queued, and the next `Resolve` walking that wait
+// reached `unreachable`. The call now fails.
+test "a call whose wait leads back to it through an embargo fails" {
+    for (drivers) |driver| try test_embargo_wait_cycle(driver);
+}
+
+fn test_embargo_wait_cycle(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    // The vat echoes promises E4 (4), E2 (2) and E (40) back.
+    try echo_call(io, &r, 2, null, 4);
+    try echo_call(io, &r, 4, null, 2);
+    try echo_call(io, &r, 6, null, 40);
+    _ = try r.raw.sync(io, 0);
+    try r.raw.send_resolve(io, 4, .{ .receiver_hosted = r.bootstrap });
+    _ = try r.raw.sync(io, 0);
+    const d4 = try disembargo_for(&r, 4);
+    // Z (7) echoes E, behind E4's embargo; X (8) waits on Z's pipeline.
+    try echo_call(io, &r, 7, 2, 40);
+    try echo_call(io, &r, 8, 7, null);
+    _ = try r.raw.sync(io, 0);
+    try r.raw.send_resolve(io, 2, .{ .receiver_answer = 8 });
+    _ = try r.raw.sync(io, 0);
+    const d2 = try disembargo_for(&r, 2);
+    // c (9), behind E2's embargo, passes promise G (50); E resolves to
+    // c's pipeline.
+    try echo_call(io, &r, 9, 4, 50);
+    _ = try r.raw.sync(io, 0);
+    try r.raw.send_resolve(io, 40, .{ .receiver_answer = 9 });
+    _ = try r.raw.sync(io, 0);
+    // Z returns E, so X waits behind E; then c moves onto X's pipeline.
+    try r.raw.send_disembargo(io, .{ .receiver_loopback = .{ .target = r.bootstrap, .id = d4 } });
+    _ = try r.raw.sync(io, 0);
+    try r.raw.send_disembargo(io, .{ .receiver_loopback = .{ .target = r.bootstrap, .id = d2 } });
+    _ = try r.raw.sync(io, 0);
+    // A link that walks X's wait.
+    try r.raw.send_resolve(io, 50, .{ .receiver_answer = 8 });
+    _ = try r.raw.sync(io, 0);
+    var reply = try r.raw.next_return(9);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+    const reason = try (try ret.get_exception()).get_reason();
+    try testing.expectEqualStrings("call waits for its own result", reason);
+    try expect_freed_on_disconnect(io, &r);
+}
+
 /// Calls `target` once, waits until the inbox is full, and calls it again.
 const OrderedFullInboxFoo = struct {
     io: Io,

@@ -3535,10 +3535,9 @@ fn deliver(vat: *Vat, index: u32) void {
 fn waits_on_itself(vat: *Vat, index: u32, pipe: u32) bool {
     assert(index < vat.slots.len);
     const own = vat.slots[index].promise.index;
-    if (pipe == own) return true;
-    const own_list = &vat.promises[own].queued;
-    // A new call is often waited on by nothing: no walk then.
-    return !own_list.is_empty() and vat.call_waits_in(pipe, own_list, none);
+    // The walk may come back to `own` through a node that forwards to a
+    // pipeline on it, while nothing waits in `own`'s list yet.
+    return vat.call_waits_in(pipe, &vat.promises[own].queued, none, own);
 }
 
 /// A free probe, if there is one now. Any task.
@@ -4919,8 +4918,8 @@ fn follow(vat: *Vat, index: u32, stop: u32, past_embargoes: bool) u32 {
 /// leads to a server, a peer, or a promise not yet resolved, so a cycle
 /// needs a new wait that leads back to its own start. This is the one
 /// place a forward is made, and it refuses one that would. `deliver`
-/// refuses a call that would wait on its own result, and a promise
-/// resolves through `link` too.
+/// refuses a call whose wait would lead back to it, through calls,
+/// embargoes and forwards, and a promise resolves through `link` too.
 fn link(vat: *Vat, index: u32, target: u32) bool {
     if (vat.leads_to(target, index) or vat.waits_for(target, index)) {
         vat.client_unref_index(target);
@@ -4938,15 +4937,17 @@ fn link(vat: *Vat, index: u32, target: u32) bool {
 /// waiting on its own result.
 fn waits_for(vat: *Vat, from: u32, index: u32) bool {
     const p = vat.pipeline_promise(from) orelse return false;
-    return vat.call_waits_in(p, &vat.clients[index].queued, index);
+    return vat.call_waits_in(p, &vat.clients[index].queued, index, none);
 }
 
 /// Whether the unsent call of promise `start` waits in `list`: in it, or
 /// behind calls and embargoes that do, or at a node that forwards to node
-/// `node`, which is about to forward too.
-fn call_waits_in(vat: *Vat, start: u32, list: *const List, node: u32) bool {
+/// `node`, which is about to forward too, or for promise `own`, whose call
+/// is being delivered.
+fn call_waits_in(vat: *Vat, start: u32, list: *const List, node: u32, own: u32) bool {
     var p = start;
     for (0..vat.promises.len + vat.clients.len) |_| {
+        if (p == own) return true;
         const queue = vat.promises[p].queue orelse return false;
         if (queue == list) return true;
         // Redelivered soon, it waits for nothing yet: see `redeliver_list`.
