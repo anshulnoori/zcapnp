@@ -9679,6 +9679,56 @@ fn test_self_caller(driver: Driver) !void {
     try outcome;
 }
 
+/// Resolves one promise more times than `later` holds, then answers.
+const ResolveAgain = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    target: TestInterface.Client,
+
+    pub const partial = true;
+
+    pub fn foo(self: *ResolveAgain, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        const p = try rpc.new_promise(TestInterface.Client, self.vat);
+        defer p.client.raw.release(self.io);
+        for (0..self.vat.later.len + 1) |_| p.resolver.resolve(self.io, self.target.raw);
+        try (try call.results()).set_x("done");
+    }
+};
+
+// Round 5 R5T-1: a `Resolver` used again does nothing, but from a server
+// method each use took a place in `later`, whose bound counts one per
+// promise: the assertion that guards it failed, and without it the ring
+// overwrote commands. A use after the first now posts nothing.
+test "a server method may use a resolver again" {
+    for (drivers) |driver| try test_resolve_again(driver);
+}
+
+fn test_resolve_again(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var target_impl: SelfCaller = .{ .io = io, .again = .init(false) };
+    const target: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &target_impl)),
+    };
+    defer target.raw.release(io);
+    var impl: ResolveAgain = .{ .io = io, .vat = &node.vat, .target = target };
+    const client: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+    };
+    defer client.raw.release(io);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    const response = try promise.wait(io);
+    try testing.expectEqualStrings("done", try (try response.results()).get_x());
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {

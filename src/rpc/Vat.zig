@@ -537,6 +537,9 @@ const ClientEntry = struct {
     /// Whether a call went out through this client while it was a promise,
     /// which makes its resolution wait for an embargo.
     received_call: bool = false,
+    /// A server method posted this promise's resolution to `later`: see
+    /// `promise_resolve`. Actor only.
+    resolve_posted: bool = false,
     /// Calls to it wait until the peer on `session` reflects the
     /// `Disembargo` named by this node's index. A node resolves once, so it
     /// waits for one embargo at most.
@@ -2245,6 +2248,7 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     e.kind = kind;
     e.refs.store(1, .monotonic);
     e.received_call = false;
+    e.resolve_posted = false;
     e.queued = .{};
     e.stream = .{};
     e.pipeline_prev = none;
@@ -2380,6 +2384,16 @@ pub fn promise_client(vat: *Vat) Error!Client {
 /// reference and one to `to`. A null `to` breaks the promise. Any task.
 pub fn promise_resolve(vat: *Vat, io: Io, node: Client, to: Client) void {
     assert(node.vat == vat);
+    if (vat.in_method()) {
+        // On the actor, a resolver used again posts nothing, so `later`
+        // holds one resolution per node, as its bound counts.
+        const e = &vat.clients[node.index];
+        if (e.generation != node.generation or e.kind != .promise or e.resolve_posted) {
+            if (!to.is_null()) vat.client_release(io, to);
+            return;
+        }
+        e.resolve_posted = true;
+    }
     vat.post_uncancelable(io, .{ .resolve = .{ .node = node, .to = to } });
 }
 
