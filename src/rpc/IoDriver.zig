@@ -248,7 +248,9 @@ fn read_held(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!bool {
 /// Reads ahead into the reader's buffer until it is full, the read is
 /// canceled, or the connection ends, which it reports to the vat: see
 /// `Vat.hung_up`. The reader reads what it buffered once the vat lets
-/// it go on.
+/// it go on. A WebSocket close it buffers is not looked for: the peer's
+/// end shows once it hangs up, as RFC 6455 has it do after the close,
+/// where C++, whose RPC stops receiving at its flow limit, sees neither.
 fn watch_end(vat: *Vat, io: Io, session: u16, link: *Link) void {
     const r = link.in;
     while (!link.in_full()) {

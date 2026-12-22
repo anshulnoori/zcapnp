@@ -459,6 +459,8 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     // Held back, the loop reads nothing that would show the peer hung up,
     // and that may be all that ends the wait. Over TLS it reads on, while
     // its buffer has room, as the peer may end TLS and keep the socket.
+    // A WebSocket close is not looked for: as on std.Io, the peer's end
+    // shows once it hangs up, which RFC 6455 has it do after the close.
     if (c.state == .open and !driver.vat.read_allowed(session) and !c.polling and
         !c.read_ended and !c.hung_up)
     {
