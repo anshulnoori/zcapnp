@@ -3490,20 +3490,29 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
     var at_result = result;
     var at_failure = failure;
     for (0..vat.promises.len) |_| {
-        // Linked, `up` holds `at`, so neither is freed here.
+        // Linked, `up` holds `at`. Completing `at` can drop every other
+        // reference to `up`, and a new promise could take its index: it is
+        // held until its turn is over.
         const up = vat.promises[at].tail_of;
+        if (up != none) vat.promise_ref(up);
         vat.complete_one(at, at_result, at_failure);
-        if (up == none or vat.promises[up].state != .pending) return;
-        const p = &vat.promises[at];
-        assert(p.state == .done);
-        if (p.failed) {
-            at_result = none;
-            at_failure = p.failure;
-        } else {
-            at_result = p.result;
-            at_failure = null;
-            if (at_result != none) vat.slots[at_result].refs += 1;
+        const goes_on = up != none and vat.promises[up].state == .pending;
+        if (goes_on) {
+            const p = &vat.promises[at];
+            assert(p.state == .done);
+            if (p.failed) {
+                at_result = none;
+                at_failure = p.failure;
+            } else {
+                at_result = p.result;
+                at_failure = null;
+                if (at_result != none) vat.slots[at_result].refs += 1;
+            }
         }
+        // The reference the round before took, when `at` was its `up`.
+        if (at != index) vat.promise_unref(at);
+        if (up == none) return;
+        if (!goes_on) return vat.promise_unref(up);
         at = up;
     }
     unreachable;

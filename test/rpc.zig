@@ -2262,6 +2262,7 @@ const Raw = struct {
                     pa.set_question_id(a.question);
                     (try pa.init_transform(1)).get(0).set_get_pointer_field(a.field);
                 },
+                .receiver_hosted => |id| d.set_receiver_hosted(id),
             }
         }
         try raw.send_message(io, &msg);
@@ -2437,6 +2438,7 @@ const CallSpec = struct {
         receiver_answer: u32,
         /// Pointer field `field` of the results of one of its answers.
         receiver_answer_field: struct { question: u32, field: u16 },
+        receiver_hosted: u32,
     } = &.{},
     yourself: bool = false,
     /// Targets this question's results instead of `target`: their pointer
@@ -7669,4 +7671,84 @@ test "set_capability zeroes what it replaces" {
     try p.set_capability(local);
     defer for (table.items()) |c| c.release(io);
     for (mb.segment(0)) |b| try testing.expect(b != 0xaa);
+}
+
+fn send_take_from_other(raw: *Raw, io: Io, question: u32, other: u32) !void {
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    ret.set_take_from_other_question(other);
+    try raw.send_message(io, &msg);
+}
+
+fn test_linked_question_reused(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 3;
+    // 3 per question, answers 3 + 3, local 6: 15 promises.
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    r.impl.echo_mode = .tail;
+    const p = &r.raw;
+    const vat = &p.node.vat;
+    // O: results sent to `yourself`, deferred; its results hold the bootstrap.
+    try r.call(io, .{ .question = 1, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.never_return.id, .caps = &.{.{ .receiver_hosted = r.bootstrap }}, .yourself = true });
+    _ = try p.sync(io, 1);
+    // A: echo of this peer's capability 5, a tail call to it: question Q.
+    try r.call(io, .{ .question = 2, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.echo.id, .caps = &.{.{ .sender_hosted = 5 }}, .yourself = true });
+    const q = try p.next_call();
+    // Fill the promises: each echo's tail call stays, as a finished
+    // question this peer never answers, or as a call waiting for one.
+    for (0..8) |j| {
+        const id: u32 = @intCast(10 + j);
+        try r.call(io, .{ .question = id, .target = 0, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.echo.id, .caps = &.{.{ .sender_hosted = 5 }}, .yourself = true });
+        _ = try p.sync(io, 1);
+        try p.send_finish(io, id, false);
+        _ = try p.sync(io, 1);
+    }
+    for ([_]u32{ 40, 41 }) |id| {
+        try p.send_bootstrap(io, id);
+        _ = try p.sync(io, 1);
+    }
+    // W1, queued on O: its capability is a pipeline on A, which is Q.
+    try r.call(io, .{ .question = 30, .target = 0, .promised = 1, .interface_id = t.TestCallOrder.type_id, .method_id = t.TestCallOrder.Methods.get_call_sequence.id, .caps = &.{.{ .receiver_answer = 2 }} });
+    _ = try p.sync(io, 1);
+    // A goes: W1's capability is all that holds Q.
+    try p.send_finish(io, 2, false);
+    _ = try p.sync(io, 1);
+    // W2, queued on O behind W1: an echo of the bootstrap, a tail call.
+    try r.call(io, .{ .question = 31, .target = 0, .promised = 1, .interface_id = MoreStuff.type_id, .method_id = MoreStuff.Methods.echo.id, .caps = &.{.{ .receiver_hosted = r.bootstrap }} });
+    _ = try p.sync(io, 1);
+    // Q takes O's results: Q's tail is O.
+    try send_take_from_other(p, io, q, 1);
+    try testing.expectEqual(vat.promises.len, (try p.sync(io, 1)).promises);
+    // O ends: W1 runs and frees Q, W2's tail call takes Q's index.
+    r.impl.never.?.finish(io);
+    r.impl.never = null;
+    _ = try p.sync(io, 0);
+    // W2's echo tail-calls the bootstrap's echo with no capability, which
+    // fails: W2 must return an exception, not O's results.
+    var w2 = try p.next_return(31);
+    defer w2.deinit();
+    const w2_ret = try (try w2.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(.exception, w2_ret.which());
+    p.stream.shutdown(io, .both) catch {};
+    for (0..5000) |_| {
+        if ((try vat.sync(io)).sessions == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.SessionStays;
+    try r.impl.tasks.await(io);
+    const end = try vat.sync(io);
+    try testing.expectEqual(0, end.promises);
+}
+
+// A question that `takeFromOtherQuestion` linked to an answer is held only
+// by pipelines on it. Completing the answer redelivers calls that can drop
+// them, and a later call's tail call can take the question's index: that
+// new promise must not get the answer's results.
+test "completing a linked answer does not complete a promise reusing its question" {
+    for (drivers) |driver| try test_linked_question_reused(driver);
 }
