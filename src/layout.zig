@@ -1465,17 +1465,16 @@ pub fn canonicalize(allocator: Allocator, src: PointerReader) Error![]align(8) u
     if (src.msg) |m| m.traversal_remaining_words = remaining;
     const size_words = size + 1;
     if (size_words > max_segment_words) return error.MessageTooLarge;
-    var mb = BuilderArena.init(allocator);
+    // Built in place: canonical objects never exceed their source, so one
+    // segment of the source's total size holds them all.
+    const out = try allocator.alignedAlloc(u8, .@"8", @intCast(size_words * word_bytes));
+    errdefer allocator.free(out);
+    var mb = BuilderArena.init_buffer(allocator, out);
     defer mb.deinit();
-    mb.next_size = @intCast(size_words);
     try (try mb.root_pointer()).copy(src, true);
-    // Canonical objects never exceed their source, so one segment of the
-    // source's total size holds them all.
     assert(mb.segment_count() == 1);
-    assert(seg_words(mb.segment(0)) <= size_words);
-    const out = try allocator.alignedAlloc(u8, .@"8", mb.segment(0).len);
-    @memcpy(out, mb.segment(0));
-    return out;
+    assert(mb.segment(0).ptr == out.ptr);
+    return allocator.realloc(out, mb.segment(0).len);
 }
 
 /// Copies an element's data and moves its pointers into a larger element.
