@@ -9766,3 +9766,50 @@ test "a failed attach racing a shutdown leaves the stream to its caller" {
         try testing.expectError(error.Overloaded, result);
     }
 }
+
+fn test_attach_or_refuse(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    try node.start(io, driver, options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const a, const b = try loopback(io);
+    _ = try node.attach(io, &connections, b);
+    // An idle peer holds the one session: the next is refused at once.
+    const c, const d = try loopback(io);
+    defer c.close(io);
+    const refused = switch (driver) {
+        .io => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, d),
+        .uring => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, d) else unreachable,
+    };
+    try testing.expectError(error.Overloaded, refused);
+    d.close(io);
+    // Once the idle peer goes, its session is free again.
+    a.close(io);
+    for (0..5000) |_| {
+        const e, const f = try loopback(io);
+        defer e.close(io);
+        const attached = switch (driver) {
+            .io => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, f),
+            .uring => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, f) else unreachable,
+        };
+        if (attached) |_| return else |err| {
+            try testing.expectEqual(error.Overloaded, err);
+            f.close(io);
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.SessionNeverFreed;
+}
+
+test "attach_or_refuse refuses while every session is open" {
+    for (drivers) |driver| try test_attach_or_refuse(driver);
+}

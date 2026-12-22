@@ -45,10 +45,26 @@ pub fn shutdown(vat: *Vat, io: Io) void {
 
 /// Serves the peer on `stream` until the connection ends, in a task of
 /// `group`. Returns the session, for `Vat.bootstrap`. The stream is closed
-/// when the connection ends; after an error it is the caller's.
+/// when the connection ends; after an error it is the caller's. Waits
+/// for a free session while `sessions_max` are open.
 pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Error!u16 {
+    return attach_session(vat, io, group, stream, try vat.session_take(io));
+}
+
+/// As `attach`, but fails `Overloaded` at once while `sessions_max` are
+/// open, so idle peers cannot hold up an accept loop.
+pub fn attach_or_refuse(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Error!u16 {
+    return attach_session(vat, io, group, stream, try vat.session_try_take(io));
+}
+
+fn attach_session(
+    vat: *Vat,
+    io: Io,
+    group: *Io.Group,
+    stream: Io.net.Stream,
+    session: u16,
+) rpc.Error!u16 {
     rpc.no_delay(stream);
-    const session = try vat.session_take(io);
     vat.sessions[session].stream = stream;
     vat.post(io, .{ .open = session }) catch |err| {
         vat.session_free.putOneUncancelable(io, session) catch unreachable;

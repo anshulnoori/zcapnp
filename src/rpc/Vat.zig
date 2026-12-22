@@ -34,7 +34,9 @@ pub const Options = struct {
     /// 16 KiB, a multiple of 8. A peer that sends a larger one is aborted;
     /// a larger outgoing message fails with `error.MessageTooLarge`.
     message_bytes_max: u32 = 256 * 1024,
-    /// Connections open at once.
+    /// Connections open at once. A driver's `attach` waits for one past
+    /// it, so idle peers can hold every session: a server that accepts
+    /// untrusted peers should use `attach_or_refuse` and close the stream.
     sessions_max: u16 = 4,
     /// Calls in flight on one connection, in each direction. More calls
     /// this vat makes wait their turn. A peer's call counts until its
@@ -1061,7 +1063,6 @@ fn probes_local_max(o: Options) u32 {
     return index_count((@as(u64, o.sessions_max) + 1) * o.calls_max);
 }
 
-/// Probes of the whole vat: the local ones, and `reflections_max`.
 /// A peer's disembargoes waiting to be reflected, over all sessions. Each
 /// waits behind an embargo on an answer this vat forwarded to a far peer,
 /// which has `calls_max` such embargoes: one peer's paths may wait behind
@@ -1075,6 +1076,7 @@ fn reflections_per_session_max(o: Options) u32 {
     return @max(o.calls_max, reflections_max(o) - o.calls_max);
 }
 
+/// Probes of the whole vat: the local ones, and `reflections_max`.
 fn probes_count(o: Options) u32 {
     return index_count(@as(u64, probes_local_max(o)) + reflections_max(o));
 }
@@ -5124,9 +5126,19 @@ fn send_resolve(vat: *Vat, session: u16, id: u32) void {
 // ---------------------------------------------------------------------------
 // Sessions
 
-/// Takes a free session for a new connection. Any task. Post `.open` next.
+/// Takes a free session for a new connection, waiting while
+/// `sessions_max` are open. Any task. Post `.open` next.
 pub fn session_take(vat: *Vat, io: Io) Error!u16 {
     return vat.session_free.getOne(io) catch |err| map_queue_error(err);
+}
+
+/// As `session_take`, but fails `Overloaded` while `sessions_max` are open.
+pub fn session_try_take(vat: *Vat, io: Io) Error!u16 {
+    var buffer: [1]u16 = undefined;
+    const n = vat.session_free.getUncancelable(io, &buffer, 0) catch |err| {
+        return map_queue_error(err);
+    };
+    return if (n == 1) buffer[0] else error.Overloaded;
 }
 
 fn open_session(vat: *Vat, session: u16) void {

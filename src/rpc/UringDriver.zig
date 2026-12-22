@@ -143,11 +143,21 @@ fn wake(ctx: *anyopaque) void {
 
 /// Serves the peer on `stream` from now on. Any task. The driver closes the
 /// stream when the connection ends. Returns the session, for
-/// `Vat.bootstrap`.
+/// `Vat.bootstrap`. After an error the stream is the caller's. Waits for a
+/// free session while `sessions_max` are open.
 pub fn attach(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16 {
+    return driver.attach_session(io, stream, try driver.vat.session_take(io));
+}
+
+/// As `attach`, but fails `Overloaded` at once while `sessions_max` are
+/// open, so idle peers cannot hold up an accept loop.
+pub fn attach_or_refuse(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16 {
+    return driver.attach_session(io, stream, try driver.vat.session_try_take(io));
+}
+
+fn attach_session(driver: *UringDriver, io: Io, stream: Io.net.Stream, session: u16) rpc.Error!u16 {
     const vat = driver.vat;
     rpc.no_delay(stream);
-    const session = try vat.session_take(io);
     const c = &driver.connections[session];
     // The session was free, so the loop reads only the entry's state until
     // it applies `.open`, which the inbox orders after this write. Until

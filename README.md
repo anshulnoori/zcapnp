@@ -174,7 +174,8 @@ An RPC peer is held to more: a frame over `message_bytes_max` (256 KiB) or
 grow has a fixed bound: calls in flight each way (`calls_max`, 16),
 capabilities each way (`caps_max`, 256), caps per message
 (`caps_per_message_max`, 64), pipeline path length (8), and disembargoes
-waiting to be reflected (`calls_max`). The vat sizes its tables, message
+waiting to be reflected (`calls_max`, or more when other connections
+leave theirs unused). The vat sizes its tables, message
 slots, and queues from these and `sessions_max`. A message that breaks the
 protocol gets `Abort`, as in C++.
 
@@ -195,6 +196,13 @@ down ends a stall, and so does the peer going: the io_uring driver polls a
 held connection for it, and the std.Io driver reads ahead to see it while
 what the peer sent after the held call fits its 16 KiB read buffer. A
 larger `calls_max` makes a stall unlikely.
+
+A vat serves `sessions_max` connections at once (4 by default), and C++
+has no such limit. A driver's `attach` waits for a free session, so a
+server whose accept loop calls it stops accepting while that many peers
+stay connected, even idle ones. `attach_or_refuse` fails with
+`error.Overloaded` instead, and the server closes the stream; a server
+for untrusted peers should use it, and size `sessions_max` for them.
 
 ## Testing
 
