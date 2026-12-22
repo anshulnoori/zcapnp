@@ -12892,7 +12892,8 @@ const TlsVatPeer = struct {
         }
     };
 
-    fn init(peer: *TlsVatPeer, io: Io, driver: Driver, bootstrap: rpc.Server) !void {
+    /// Over WebSocket too when `websocket` is set, as its server.
+    fn init(peer: *TlsVatPeer, io: Io, driver: Driver, bootstrap: rpc.Server, websocket: bool) !void {
         peer.actors = .init;
         peer.connections = .init;
         var options = Pair.options;
@@ -12916,10 +12917,11 @@ const TlsVatPeer = struct {
             .end = 0,
         };
         // The handshakes run together: the client's in the attaching task.
-        var accepted = try io.concurrent(handshake, .{ peer, io });
-        const transport: rpc.IoDriver.Transport = .{
+        var accepted = try io.concurrent(handshake, .{ peer, io, websocket });
+        var transport: rpc.IoDriver.Transport = .{
             .tls = .{ .host = .no_verification, .ca = .no_verification },
         };
+        if (websocket) transport.websocket = .{ .client = .{ .host = "localhost" } };
         _ = switch (driver) {
             .io => rpc.IoDriver.attach_over(&peer.node.vat, io, &peer.connections, b, transport),
             .uring => if (builtin.os.tag == .linux)
@@ -12943,7 +12945,7 @@ const TlsVatPeer = struct {
         peer.out.deinit();
     }
 
-    fn handshake(peer: *TlsVatPeer, io: Io) !void {
+    fn handshake(peer: *TlsVatPeer, io: Io, websocket: bool) !void {
         const r = &peer.net_in.interface;
         var transcript: Sha256 = .init(.{});
         const head = try r.takeArray(5);
@@ -13029,6 +13031,10 @@ const TlsVatPeer = struct {
         for (0..2) |_| {
             const h = try r.takeArray(5);
             try r.discardAll(std.mem.readInt(u16, h[3..5], .big));
+        }
+        if (websocket) {
+            try ws.accept(&peer.in, &peer.out.writer);
+            try peer.flush(io, false);
         }
     }
 
@@ -13139,7 +13145,7 @@ fn test_tls_messages_before_close_notify(driver: Driver) !void {
     var count: Counter = .init(0);
     var impl: TestInterfaceImpl = .{ .call_count = &count };
     var peer: TlsVatPeer = undefined;
-    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl), false);
     defer peer.deinit(io);
     // One more than the vat takes in a turn, in one write with the end.
     const sent = Pair.options.calls_max + 1;
@@ -13158,6 +13164,30 @@ fn test_tls_messages_before_close_notify(driver: Driver) !void {
         try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
         try testing.expectEqual(question, (try root.get_return()).get_answer_id());
     }
+}
+
+/// A WebSocket frame cut short by the end of TLS ends the connection,
+/// though the peer keeps its socket open: nothing more can come.
+fn test_wss_ends_mid_frame(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: TlsVatPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl), true);
+    defer peer.deinit(io);
+    // The first byte of a binary frame's header.
+    try peer.out.writer.writeByte(0x82);
+    try peer.flush(io, true);
+    const vat = &peer.node.vat;
+    for (0..settle_rounds_max) |_| {
+        if ((try vat.sync(io)).sessions == 0) return;
+        try settle_pause(io);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a vat over WebSocket over TLS ends when TLS ends mid-frame" {
+    for (drivers) |driver| try test_wss_ends_mid_frame(driver);
 }
 
 test "a vat over TLS reads every message before a close_notify" {

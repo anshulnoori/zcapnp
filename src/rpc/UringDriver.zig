@@ -814,11 +814,13 @@ fn decode(driver: *UringDriver, c: *Connection, layer: *Layer, session: u16) voi
         } orelse break;
         link.in.toss(used);
     }
-    // The peer's TLS ended, and every message it sent before: a whole one
-    // held back for the next turn has left the buffer, but not the vat.
-    if (c.state == .open and !c.read_ended and !c.held_back and
-        link.in == &link.tls.reader and link.tls.received_close_notify and
-        link.in.bufferedLen() == 0)
+    // The peer's TLS ended, and every whole message it sent before went to
+    // the vat: what is left, a frame cut short, can never be whole. The
+    // loop stopped for want of bytes, not for a message held back for the
+    // next turn, which has left the buffer but not reached the vat.
+    if (c.state == .open and !c.read_ended and !c.held_back and !c.starved and
+        vat.read_allowed(session) and link.in == &link.tls.reader and
+        link.tls.received_close_notify)
     {
         driver.ended(c, session);
     }
