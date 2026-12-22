@@ -7752,3 +7752,61 @@ fn test_linked_question_reused(driver: Driver) !void {
 test "completing a linked answer does not complete a promise reusing its question" {
     for (drivers) |driver| try test_linked_question_reused(driver);
 }
+
+/// Calls wait for a free question, and sending each one frees the question
+/// the next one takes: the actor sends them in one loop, not one nested in
+/// the other.
+fn test_waiting_calls_free_in_a_loop(driver: Driver) !void {
+    // The vat's actor runs with a small stack, which one frame per waiting
+    // call would overflow.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const n = 500;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = n + 2;
+    options.message_bytes_max = 16 * 1024;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    r.impl.echo_mode = .tail;
+    // Echoes 1 .. n+2, each a tail call back here as question R_q, which
+    // returns resultsSentElsewhere: they hold every question of the vat.
+    for (1..n + 3) |q| {
+        try r.call(io, .{
+            .question = @intCast(q),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 5 }},
+        });
+        try send_results_sent_elsewhere(&r.raw, io, try r.raw.next_call());
+    }
+    _ = try r.raw.sync(io, 0);
+    // W_k, on echo 1 and so on R_1, carries a pipeline on echo k+1, so on
+    // R_{k+1}. Each waits for a question.
+    for (1..n + 1) |k| {
+        try r.call(io, .{
+            .question = @intCast(100000 + k),
+            .target = 0,
+            .promised = 1,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .receiver_answer_field = .{ .question = @intCast(k + 1), .field = 0 } }},
+        });
+    }
+    // Echoes 2 .. n+1 go: W_k's capability is all that holds R_{k+1}.
+    for (2..n + 2) |q| try r.raw.send_finish(io, @intCast(q), false);
+    _ = try r.raw.sync(io, 0);
+    // Echo n+2 goes and frees R_{n+2}: W_1 takes it, and sending W_1
+    // frees R_2 for W_2, and so on.
+    try r.raw.send_finish(io, n + 2, false);
+    _ = try r.raw.sync(io, 0);
+    // Every W_k reaches this peer.
+    for (0..n) |_| _ = try r.raw.next_call();
+}
+
+test "waiting calls that each free the next one's question go in a loop" {
+    for (drivers) |driver| try test_waiting_calls_free_in_a_loop(driver);
+}

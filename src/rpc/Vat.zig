@@ -703,6 +703,9 @@ const Session = struct {
     /// Calls waiting for a free question, in order, and the disembargoes
     /// that must not overtake them.
     waiting: Ring,
+    /// Whether `send_calls_waiting` runs for this session: a call it sends
+    /// can settle another question, which must not nest another loop.
+    sending_waiting: bool = false,
     /// The peer's questions this vat answers, by id, until their `Finish`:
     /// `calls_max` of its own, and more from the vat's shared ones: see
     /// `answers_shared_max`.
@@ -3331,6 +3334,11 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
 /// and the records queued behind them.
 fn send_calls_waiting(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
+    // The loop running further up sends the calls this settle freed: a
+    // peer can chain each send freeing the next call's question.
+    if (s.sending_waiting) return;
+    s.sending_waiting = true;
+    defer s.sending_waiting = false;
     while (s.state == .open) {
         const next = s.waiting.peek() orelse return;
         if (next.* == .slot and s.questions == vat.options.calls_max) return;
