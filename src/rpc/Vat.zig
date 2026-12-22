@@ -48,7 +48,7 @@ pub const Options = struct {
     /// `Finish`: each connection keeps `calls_max` answers, in flight or
     /// returned, of its own, and more from a pool of `sessions_max *
     /// calls_max` that all connections share. A call past both is answered
-    /// `overloaded`. Also the promise resolutions waiting for a loopback.
+    /// `overloaded`.
     /// A tail call redirected to the peer (`sendResultsTo.yourself`) counts
     /// among this vat's calls until the peer finishes the answer it ends,
     /// which C++ does not cap: a peer holding `calls_max` such results
@@ -723,7 +723,7 @@ const Session = struct {
     /// which is the export id.
     exports: std.AutoArrayHashMapUnmanaged(u32, Export) = .empty,
     /// Nodes waiting for an embargo on the peer.
-    embargoes: u16 = 0,
+    embargoes: u32 = 0,
     /// Of those, the ones on answers another peer had this vat forward:
     /// see `embargo_forwarded`. They have a share of their own, so that
     /// peer cannot fill this one's.
@@ -1082,7 +1082,7 @@ fn index_count(count: u64) u32 {
 /// which aborts.
 fn records_per_session(o: Options) u32 {
     const c: u32 = o.calls_max;
-    return 5 * c + 2 * @as(u32, o.caps_max) + 4 + answers_per_session_max(o);
+    return 4 * c + 2 * @as(u32, o.caps_max) + nodes_per_session(o) + 4 + answers_per_session_max(o);
 }
 
 /// Entries a session's outbox and waiting list can hold: records are
@@ -4620,7 +4620,9 @@ fn pass_received_call(vat: *Vat, index: u32) void {
 fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: WireTarget) bool {
     const s = &vat.sessions[session];
     if (s.state != .open) return false;
-    if (s.embargoes == vat.options.calls_max) {
+    // One per promise import or pipeline that resolved back: bounded by
+    // the nodes the peer may make, as `rpc.c++` bounds them by nothing.
+    if (s.embargoes == nodes_per_session(vat.options)) {
         vat.abort_later(session, .init(.overloaded, "too many embargoes"));
         return false;
     }

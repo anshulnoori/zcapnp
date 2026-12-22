@@ -8142,3 +8142,49 @@ fn test_overloaded_call_releases_params(driver: Driver) !void {
 test "a call refused as overloaded releases its params' capabilities" {
     for (drivers) |driver| try test_overloaded_call_releases_params(driver);
 }
+
+/// More of the peer's promises than `calls_max` resolve back to this vat,
+/// each after it echoed them: each embargoes, as in `rpc.c++`, which sets
+/// no limit, and none aborts the connection.
+fn test_embargoes_past_calls_max(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 2;
+    // The answers the session may keep, but for the bootstrap's.
+    const n = rpc.Vat.answers_per_session_max(options) - 1;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    // The vat echoes each promise, so it was written into a message, and
+    // keeps it in the unfinished answer.
+    for (0..n) |k| {
+        try r.call(io, .{
+            .question = @intCast(1 + k),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_promise = @intCast(100 + k) }},
+        });
+        var ret = try r.raw.next_return(@intCast(1 + k));
+        ret.deinit();
+    }
+    for (0..n) |k| try r.raw.send_resolve(io, @intCast(100 + k), .{ .receiver_hosted = r.bootstrap });
+    try r.raw.send_bootstrap(io, 9999);
+    var disembargoes: u32 = 0;
+    while (true) {
+        var m = (try r.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .disembargo => disembargoes += 1,
+            .abort => return error.Aborted,
+            .@"return" => if ((try root.get_return()).get_answer_id() == 9999) break,
+            else => {},
+        }
+    }
+    try testing.expectEqual(n, disembargoes);
+}
+
+test "more promises resolving back than calls_max embargo" {
+    for (drivers) |driver| try test_embargoes_past_calls_max(driver);
+}
