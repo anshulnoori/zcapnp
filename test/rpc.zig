@@ -6977,8 +6977,12 @@ fn test_release_after_waiting_calls(driver: Driver, local: bool) !void {
         .interface_id = MoreStuff.type_id,
         .method_id = MoreStuff.Methods.call_held.id,
     });
-    // Its task's `foo` call is queued: one promise for the answer, one for foo.
-    while ((try settle_raw(io, &a.raw.node.vat, a.raw.frames_sent + b.frames_sent, options.calls_max + 1)).promises < before.promises + 2) try settle_pause(io);
+    // Its task's `foo` call is queued: one promise for the answer, one for
+    // foo. The task makes foo's promise before it posts the call, so wait
+    // for the call too, or the Resolve below could reach the vat first.
+    const vat = &a.raw.node.vat;
+    while ((try settle_raw(io, vat, a.raw.frames_sent + b.frames_sent, options.calls_max + 1)).promises < before.promises + 2 or
+        vat.sessions[a.raw.session].waiting.head == std.math.maxInt(u32)) try settle_pause(io);
     // A resolves 7 to its own export 8.
     try a.raw.send_resolve(io, 7, if (local) .{ .receiver_hosted = a.bootstrap } else .{ .sender_hosted = 8 });
     _ = try settle_raw(io, &a.raw.node.vat, a.raw.frames_sent + b.frames_sent, options.calls_max + 1);
