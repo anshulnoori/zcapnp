@@ -733,8 +733,8 @@ pub const BuilderArena = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Uses `buffer` as the first segment, so small messages allocate only
-    /// the segment list. `buffer` must be at least one word.
+    /// Uses `buffer` as the first segment, so small messages allocate
+    /// nothing. `buffer` must be at least one word.
     pub fn init_buffer(allocator: Allocator, buffer: []align(word_bytes) u8) BuilderArena {
         assert(buffer.len >= word_bytes);
         return .{ .allocator = allocator, .first_buffer = buffer };
@@ -890,7 +890,8 @@ pub const MessageBuilder = struct {
     }
 
     /// Uses `buffer` as the first segment, so small messages allocate only
-    /// the state and the segment list. `buffer` must be at least one word.
+    /// the state. `buffer` must be at least one word and outlive the
+    /// builder: moving the builder does not move it.
     pub fn init_buffer(
         allocator: Allocator,
         buffer: []align(word_bytes) u8,

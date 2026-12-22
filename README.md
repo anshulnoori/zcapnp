@@ -62,7 +62,8 @@ their number.
 const capnp = @import("capnp");
 const ani = @import("schema");
 
-// Write. The builder's state is on the heap, so it may move.
+// Write. The builder's state is on the heap, so it may move; a buffer
+// given to `init_buffer` must outlive it.
 var mb = try capnp.MessageBuilder.init(allocator);
 defer mb.deinit();
 const req = try mb.init_root(ani.Request);

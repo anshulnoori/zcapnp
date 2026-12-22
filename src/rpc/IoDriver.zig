@@ -1,6 +1,8 @@
 //! Runs a vat on any `std.Io`: the actor in one task, and for each
 //! connection a reader task and a writer task. It needs `io.concurrent`,
-//! because reading frames and handling calls must overlap.
+//! because reading frames and handling calls must overlap. A server
+//! method is known by a thread-local flag, so the `std.Io` must run each
+//! task on its own thread while a method runs, as `std.Io.Threaded` does.
 
 const std = @import("std");
 const assert = std.debug.assert;
