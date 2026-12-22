@@ -390,33 +390,6 @@ pub const SlotStack = struct {
     }
 };
 
-/// An actor-only FIFO of entries in a fixed buffer.
-const Ring = struct {
-    items: []Entry,
-    head: u32 = 0,
-    count: u32 = 0,
-
-    fn push(ring: *Ring, entry: Entry) void {
-        assert(ring.count < ring.items.len);
-        const at = (ring.head + ring.count) % ring.items.len;
-        ring.items[at] = entry;
-        ring.count += 1;
-    }
-
-    fn peek(ring: *const Ring) ?*const Entry {
-        if (ring.count == 0) return null;
-        return &ring.items[ring.head];
-    }
-
-    fn pop(ring: *Ring) Entry {
-        assert(ring.count > 0);
-        const entry = ring.items[ring.head];
-        ring.head = @intCast((ring.head + 1) % ring.items.len);
-        ring.count -= 1;
-        return entry;
-    }
-};
-
 /// An intrusive FIFO of slots, linked through `Slot.next`.
 const List = struct {
     head: u32 = none,
@@ -704,8 +677,16 @@ const Session = struct {
     /// Questions the peer has not settled: see `Question.settled`.
     questions: u16 = 0,
     /// Calls waiting for a free question, in order, and the records that
-    /// must not overtake them: see `queue_record_ordered`.
-    waiting: Ring,
+    /// must not overtake them: see `queue_record_ordered`. A node below
+    /// `slots.len` is a call's slot, linked through `Slot.next`; above, it
+    /// is `waiting_records[node - slots.len]`, linked through
+    /// `waiting_next`.
+    waiting: List = .{},
+    /// The records in `waiting`, in order, from `waiting_records_head`.
+    waiting_records: []Record,
+    waiting_next: []u32,
+    waiting_records_head: u32 = 0,
+    waiting_records_count: u32 = 0,
     /// Whether `send_calls_waiting` runs for this session: a call it sends
     /// can settle another question, which must not nest another loop.
     sending_waiting: bool = false,
@@ -735,12 +716,20 @@ const Session = struct {
     /// What the driver writes, in order, as handles: a slot's index, or
     /// `slots.len` plus a record's place in `records`. A handle is four
     /// bytes, where an `Entry` is up to 160, and the queue copies each
-    /// under the lock the driver's writer contends for.
+    /// under the lock the driver's writer contends for. It holds every
+    /// slot once and every record in use: see `outbox_count`.
     outbox: Io.Queue(u32),
     outbox_buffer: []u32,
-    /// Records the outbox names, reused in turn: see `records_count`.
+    /// Records the outbox names, reused in turn: one is in use from its
+    /// put until its driver is done with it (`records_written`), and at
+    /// most `records_limit` and an `Abort` are.
     records: []Record,
     records_next: u32 = 0,
+    /// Records put in the outbox, and of those, the ones its driver is
+    /// done with, in order. Both wrap. The driver adds to `records_done`
+    /// once a batch, on a line of its own, as the actor writes the rest.
+    records_put: u32 = 0,
+    records_done: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     /// Why the session aborts once the actor finishes what it is doing:
     /// a record found no room, or the peer broke the protocol where the
     /// actor could not stop.
@@ -1085,23 +1074,20 @@ fn records_per_session(o: Options) u32 {
     return 4 * c + 2 * @as(u32, o.caps_max) + nodes_per_session(o) + 4 + answers_per_session_max(o);
 }
 
-/// Entries a session's outbox and waiting list can hold: records are
-/// admitted only while both together hold fewer than the slots plus
-/// `records_per_session`, every slot is in at most one of them once, and
-/// an abort needs no room.
-fn queue_count(vat: *const Vat) u32 {
-    return index_count(2 * @as(u64, vat.slots.len) + records_per_session(vat.options) + 1);
-}
-
 /// Most handles a driver takes from an outbox before it is done with them.
 pub const write_batch_max = 64;
 
-/// Records each session keeps for its outbox's handles. A record is
-/// reused once this many more went in after it: by then its driver is done
-/// with it, since it holds at most `write_batch_max` handles it took, and
-/// the rest after it are still in the outbox, which holds `queue_count`.
-fn records_count(vat: *const Vat) u32 {
-    return index_count(@as(u64, vat.queue_count()) + write_batch_max);
+/// Records a session may have in use or waiting: `records_per_session`,
+/// and those its driver took and is not done with. Records are admitted
+/// only below it, and an `Abort` needs no room.
+fn records_limit(o: Options) u32 {
+    return records_per_session(o) + write_batch_max;
+}
+
+/// Handles a session's outbox can hold: each slot at most once, every
+/// record in use, and an `Abort`.
+fn outbox_count(vat: *const Vat) u32 {
+    return index_count(@as(u64, vat.slots.len) + records_limit(vat.options) + 1);
 }
 
 /// Bytes of the segment table before a built message's one segment.
@@ -1217,10 +1203,11 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
 fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
     const o = vat.options;
     s.* = .{
-        .waiting = .{ .items = try a.alloc(Entry, vat.queue_count() - 1) },
+        .waiting_records = try a.alloc(Record, records_limit(o)),
+        .waiting_next = try a.alloc(u32, records_limit(o)),
         .outbox = undefined,
-        .outbox_buffer = try a.alloc(u32, vat.queue_count()),
-        .records = try a.alloc(Record, vat.records_count()),
+        .outbox_buffer = try a.alloc(u32, vat.outbox_count()),
+        .records = try a.alloc(Record, records_limit(o) + 1),
     };
     try s.answers.ensureTotalCapacityContext(a, answers_per_session_max(o), vat.ids);
     try s.imports.ensureTotalCapacityContext(a, o.caps_max, vat.ids);
@@ -1237,10 +1224,14 @@ fn reset_session(s: *Session) void {
     s.embargoes = 0;
     s.embargoes_forwarded = 0;
     s.nodes = 0;
-    s.waiting = .{ .items = s.waiting.items };
+    assert(s.waiting.is_empty());
+    s.waiting_records_head = 0;
+    assert(s.waiting_records_count == 0);
     s.questions = 0;
     s.outbox = .init(s.outbox_buffer);
     s.records_next = 0;
+    s.records_put = 0;
+    s.records_done.store(0, .monotonic);
     s.abort = null;
     s.stream = null;
     assert(s.parked.is_empty());
@@ -1610,14 +1601,18 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
 /// Queues an entry for the driver. False once the driver closed the outbox:
 /// the connection is gone.
 fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
-    // The bound `queue_count` computes: a full outbox would block the actor.
+    // The bound `outbox_count` computes: a full outbox would block the
+    // actor.
     assert(vat.queue_len(&s.outbox) < s.outbox_buffer.len);
     const out: u32 = switch (entry) {
         .slot => |index| index,
         .record => |record| blk: {
+            // The oldest record in use is `records_next` less this many.
+            assert(s.records_put -% s.records_done.load(.acquire) < s.records.len);
             const at = s.records_next;
             s.records[at] = record;
             s.records_next = (at + 1) % @as(u32, @intCast(s.records.len));
+            s.records_put +%= 1;
             break :blk @intCast(vat.slots.len + at);
         },
     };
@@ -1642,6 +1637,14 @@ pub fn handle_slot(vat: *const Vat, out: u32) ?u32 {
     return if (out < vat.slots.len) out else null;
 }
 
+/// The driver is done with `handles`, the next it took from the outbox,
+/// written or not: the records among them are free for reuse.
+pub fn records_written(vat: *Vat, session: u16, handles: []const u32) void {
+    var count: u32 = 0;
+    for (handles) |out| count += @intFromBool(out >= vat.slots.len);
+    if (count > 0) _ = vat.sessions[session].records_done.fetchAdd(count, .release);
+}
+
 /// Queues a record for `session`. When the peer has left too many unread,
 /// the record is dropped and the session aborts once the actor finishes
 /// what it is doing, so no handler sees its session end midway.
@@ -1655,18 +1658,62 @@ fn queue_record(vat: *Vat, session: u16, record: Record) void {
 /// for a record that must not overtake them.
 fn queue_record_ordered(vat: *Vat, session: u16, record: Record) void {
     const s = &vat.sessions[session];
-    if (s.waiting.count == 0) return vat.queue_record(session, record);
+    if (s.waiting.is_empty()) return vat.queue_record(session, record);
     if (!vat.record_admitted(session)) return;
-    s.waiting.push(.{ .record = record });
+    const len: u32 = @intCast(s.waiting_records.len);
+    assert(s.waiting_records_count < len);
+    const k = (s.waiting_records_head + s.waiting_records_count) % len;
+    s.waiting_records[k] = record;
+    s.waiting_next[k] = none;
+    s.waiting_records_count += 1;
+    vat.waiting_push(s, @intCast(vat.slots.len + k));
+}
+
+/// The link after node `node` of a session's `waiting`.
+fn waiting_next_of(vat: *Vat, s: *Session, node: u32) *u32 {
+    if (node < vat.slots.len) return &vat.slots[node].next;
+    return &s.waiting_next[node - vat.slots.len];
+}
+
+fn waiting_push(vat: *Vat, s: *Session, node: u32) void {
+    assert(vat.waiting_next_of(s, node).* == none);
+    if (s.waiting.tail == none) {
+        s.waiting.head = node;
+    } else {
+        vat.waiting_next_of(s, s.waiting.tail).* = node;
+    }
+    s.waiting.tail = node;
+}
+
+/// Takes the first node of a session's `waiting`: a call's slot, or
+/// `slots.len` for the first waiting record, which the caller takes.
+fn waiting_pop(vat: *Vat, s: *Session) u32 {
+    const node = s.waiting.head;
+    assert(node != none);
+    const next = vat.waiting_next_of(s, node);
+    s.waiting.head = next.*;
+    if (s.waiting.head == none) s.waiting.tail = none;
+    next.* = none;
+    return node;
+}
+
+/// Takes the first waiting record, once `waiting_pop` took its node.
+fn waiting_record_pop(vat: *Vat, s: *Session, node: u32) Record {
+    assert(node - vat.slots.len == s.waiting_records_head);
+    assert(s.waiting_records_count > 0);
+    const record = s.waiting_records[s.waiting_records_head];
+    s.waiting_records_head = (s.waiting_records_head + 1) % @as(u32, @intCast(s.waiting_records.len));
+    s.waiting_records_count -= 1;
+    return record;
 }
 
 /// Whether a call waiting for a question on `session` targets import `id`.
 fn waiting_names(vat: *Vat, session: u16, id: u32) bool {
-    const w = &vat.sessions[session].waiting;
-    for (0..w.count) |k| {
-        const e = w.items[(w.head + k) % w.items.len];
-        if (e != .slot) continue;
-        const target = vat.slots[e.slot].wire_target;
+    const s = &vat.sessions[session];
+    var node = s.waiting.head;
+    while (node != none) : (node = vat.waiting_next_of(s, node).*) {
+        if (node >= vat.slots.len) continue;
+        const target = vat.slots[node].wire_target;
         if (target == .imported and target.imported == id) return true;
     }
     return false;
@@ -1675,8 +1722,8 @@ fn waiting_names(vat: *Vat, session: u16, id: u32) bool {
 fn record_admitted(vat: *Vat, session: u16) bool {
     const s = &vat.sessions[session];
     if (s.state != .open or s.abort != null) return false;
-    const queued = vat.queue_len(&s.outbox) + s.waiting.count;
-    if (queued < vat.slots.len + records_per_session(vat.options)) return true;
+    const used = s.records_put -% s.records_done.load(.acquire);
+    if (used + s.waiting_records_count < records_limit(vat.options)) return true;
     vat.abort_later(session, .init(.overloaded, "too many unwritten messages"));
     return false;
 }
@@ -3385,10 +3432,10 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
     if (s.state != .open) return vat.fail_call(index, .init(.disconnected, "connection closed"));
     const slot = &vat.slots[index];
     slot.wire_target = target;
-    if (s.waiting.count > 0 or s.questions == vat.options.calls_max) {
+    if (!s.waiting.is_empty() or s.questions == vat.options.calls_max) {
         // A call on a question's results holds no reference to it, which
         // would keep its turn: its `Finish` waits behind the call instead.
-        return s.waiting.push(.{ .slot = index });
+        return vat.waiting_push(s, index);
     }
     vat.send_call_now(session, index);
 }
@@ -3403,12 +3450,15 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
     s.sending_waiting = true;
     defer s.sending_waiting = false;
     while (s.state == .open) {
-        const next = s.waiting.peek() orelse return;
-        if (next.* == .slot and s.questions == vat.options.calls_max) return;
-        switch (s.waiting.pop()) {
-            .slot => |index| vat.send_call_now(session, index),
+        const next = s.waiting.head;
+        if (next == none) return;
+        if (next < vat.slots.len and s.questions == vat.options.calls_max) return;
+        const node = vat.waiting_pop(s);
+        if (node < vat.slots.len) {
+            vat.send_call_now(session, node);
+        } else {
             // Admitted when it was queued, so it has room now too.
-            .record => |record| _ = vat.outbox_put(s, .{ .record = record }),
+            _ = vat.outbox_put(s, .{ .record = vat.waiting_record_pop(s, node) });
         }
     }
 }
@@ -4924,7 +4974,7 @@ fn open_session(vat: *Vat, session: u16) void {
 fn abort_session(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
-    // Admitted always: `queue_count` keeps room for it.
+    // Admitted always: `records` and `outbox_count` keep room for it.
     _ = vat.outbox_put(s, .{ .record = .{ .abort = failure } });
     vat.teardown(session, .init(.disconnected, failure.reason()));
 }
@@ -4954,10 +5004,12 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
             vat.complete(@intCast(i), none, failure);
         }
     }
-    while (s.waiting.count > 0) {
-        switch (s.waiting.pop()) {
-            .slot => |index| vat.fail_call(index, failure),
-            .record => {},
+    while (!s.waiting.is_empty()) {
+        const node = vat.waiting_pop(s);
+        if (node < vat.slots.len) {
+            vat.fail_call(node, failure);
+        } else {
+            _ = vat.waiting_record_pop(s, node);
         }
     }
     // Each answer leaves the map before it is released: releasing one can

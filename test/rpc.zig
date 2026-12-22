@@ -8754,3 +8754,57 @@ fn wait_foo_done(io: Io, promise: *rpc.Promise(TestInterface.Methods.foo), done:
     _ = promise.wait(io) catch |err| if (err == error.Canceled) return error.Canceled;
     done.store(true, .release);
 }
+
+/// Counts the bytes an allocator has out, at most.
+const PeakCounter = struct {
+    child: std.mem.Allocator,
+    bytes: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *PeakCounter) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *PeakCounter = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, a, ra) orelse return null;
+        self.bytes += len;
+        self.peak = @max(self.peak, self.bytes);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *PeakCounter = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(m, a, n, ra)) return false;
+        self.bytes = self.bytes - m.len + n;
+        self.peak = @max(self.peak, self.bytes);
+        return true;
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *PeakCounter = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+        self.bytes -= m.len;
+    }
+};
+
+// A session's queues are sized from its own bounds, not from every slot of
+// the vat, which grew the vat as sessions_max squared: 6.5 MiB a session
+// at 64 sessions, and 6.8 GB in all at 256.
+test "a session's queues do not grow with the vat's slots" {
+    const sessions = 64;
+    var counter: PeakCounter = .{ .child = std.heap.page_allocator };
+    var vat: rpc.Vat = undefined;
+    try vat.init(counter.allocator(), testing.io, .{
+        .sessions_max = sessions,
+        .message_bytes_max = 16 * 1024,
+    });
+    defer vat.deinit();
+    const per_session = (counter.peak - vat.bytes_buffer.len) / sessions;
+    try testing.expect(per_session < 2 * 1024 * 1024);
+}

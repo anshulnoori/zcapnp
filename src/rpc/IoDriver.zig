@@ -164,7 +164,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
     var buffer: [16 * 1024]u8 = undefined;
     var writer = stream.writer(io, &buffer);
     const outbox = &vat.sessions[session].outbox;
-    // The handles it holds: see `Vat.records_count`.
+    // The handles it holds: see `Vat.records_limit`.
     var batch: [Vat.write_batch_max]u32 = undefined;
     // The writer copies or sends what it is given before it returns, so
     // one buffer serves every record.
@@ -183,6 +183,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
             failed = true;
         };
         for (batch[0..n]) |handle| written(vat, io, handle);
+        vat.records_written(session, batch[0..n]);
         // A failed write ends the connection, and the session with it: a
         // reader held back would not see the end.
         if (failed and !ended) {
@@ -202,6 +203,7 @@ fn drain(vat: *Vat, io: Io, session: u16) void {
     while (true) {
         const n = outbox.getUncancelable(io, &batch, 1) catch return;
         for (batch[0..n]) |handle| written(vat, io, handle);
+        vat.records_written(session, batch[0..n]);
     }
 }
 

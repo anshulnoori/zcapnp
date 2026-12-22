@@ -84,7 +84,7 @@ const Connection = struct {
     /// Watching for the peer to hang up while reading is held back.
     polling: bool = false,
     /// Entries of the write in flight, the frames of its records, and an
-    /// iovec for each entry's frame: see `Vat.records_count`.
+    /// iovec for each entry's frame: see `Vat.records_limit`.
     write_entries: [Vat.write_batch_max]u32 = undefined,
     write_count: u32 = 0,
     records: [Vat.write_batch_max]Vat.RecordBuffer = undefined,
@@ -389,7 +389,7 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
     }
     if (c.write_count == 0) return false;
     if (c.write_failed) {
-        driver.write_done(c);
+        driver.write_done(c, session);
         return true;
     }
     try driver.submit_write(ring, c, session);
@@ -421,7 +421,7 @@ fn complete(driver: *UringDriver, cqe: linux.io_uring_cqe) void {
             const c = &driver.connections[session];
             assert(c.writing);
             c.writing = false;
-            driver.written(c, cqe.res);
+            driver.written(c, session, cqe.res);
         },
         .poll => driver.polled(&driver.connections[session], session, cqe.res),
     }
@@ -429,10 +429,10 @@ fn complete(driver: *UringDriver, cqe: linux.io_uring_cqe) void {
 
 /// Bytes of a write went out. Resubmits the rest next turn, by leaving the
 /// batch in place, or returns the batch's slots to the vat.
-fn written(driver: *UringDriver, c: *Connection, res: i32) void {
+fn written(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     if (res <= 0) {
         c.write_failed = true;
-        return driver.write_done(c);
+        return driver.write_done(c, session);
     }
     var left: usize = @intCast(res);
     while (left > 0) {
@@ -448,14 +448,15 @@ fn written(driver: *UringDriver, c: *Connection, res: i32) void {
         }
     }
     // A short write leaves the batch in place: `step` submits the rest.
-    if (c.iovec_at == c.write_count) driver.write_done(c);
+    if (c.iovec_at == c.write_count) driver.write_done(c, session);
 }
 
-fn write_done(driver: *UringDriver, c: *Connection) void {
+fn write_done(driver: *UringDriver, c: *Connection, session: u16) void {
     const vat = driver.vat;
     for (c.write_entries[0..c.write_count]) |handle| {
         if (vat.handle_slot(handle)) |slot| vat.apply(.{ .written = slot });
     }
+    vat.records_written(session, c.write_entries[0..c.write_count]);
     c.write_count = 0;
     c.iovec_at = 0;
     if (c.write_failed) {
