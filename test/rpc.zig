@@ -9171,6 +9171,53 @@ test "a server method posts while the inbox is full" {
     _ = try held.finish_all(io);
 }
 
+/// Ends its call with a tail call to a pipeline on its own result, made
+/// in the method.
+const OwnPipelineTail = struct {
+    vat: *rpc.Vat,
+    pipe: rpc.Client = .{},
+
+    fn server(self: *OwnPipelineTail) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *OwnPipelineTail = @ptrCast(@alignCast(ptr));
+        self.pipe = try self.vat.pipeline_client(self.vat.io, ctx.promise, .{});
+        ctx.tail_call(try ctx.tail_request(self.pipe, 1, 0));
+    }
+};
+
+// Gemini M3: a pipeline client a method makes is linked by a command the
+// actor applies after the method's tail call goes out. The tail call to it
+// queued on the method's own promise and never settled. It now links
+// first, and fails as a call that waits for its own result.
+test "a tail call to a pipeline the method made on its own result fails" {
+    for (drivers) |driver| try test_tail_to_own_pipeline_made_in_method(driver);
+}
+
+fn test_tail_to_own_pipeline_made_in_method(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: OwnPipelineTail = .{ .vat = &node.vat };
+    const cap = try node.vat.local_client(io, impl.server());
+    defer cap.release(io);
+    var promise: struct { raw: rpc.Vat.RawPromise } = .{
+        .raw = try (try node.vat.request_start(io, cap, 1, 0)).send(io),
+    };
+    defer promise.raw.deinit(io);
+    defer impl.pipe.release(io);
+    try wait_bounded(io, &promise);
+    try testing.expectError(error.Failed, promise.raw.wait(io));
+}
+
 /// A `-> stream` method that ends its first call with a tail call to
 /// `backend`, and returns at once from later ones.
 const StreamTailProxy = struct {

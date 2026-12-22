@@ -2339,7 +2339,16 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
 fn link_posted(vat: *Vat, c: Client) void {
     const e = &vat.clients[c.index];
     if (e.generation != c.generation or e.kind != .pipeline) return;
+    // `deliver` linked it already.
+    if (vat.pipeline_linked(c.index)) return;
     vat.pipeline_link(c.index);
+}
+
+/// Whether pipeline `index` is on its promise's list.
+fn pipeline_linked(vat: *Vat, index: u32) bool {
+    const e = &vat.clients[index];
+    assert(e.kind == .pipeline);
+    return e.pipeline_prev != none or vat.promises[e.kind.pipeline.promise].pipelines == index;
 }
 
 /// A client for a server in this vat. Any task.
@@ -3441,6 +3450,13 @@ fn deliver(vat: *Vat, index: u32) void {
             return vat.send_call(imp.session, index, .{ .imported = imp.id });
         },
         .pipeline => |pl| {
+            // A tail call a method made runs before the method's posted
+            // `.link`: link the pipeline now, which may move it to the
+            // tail call's or resolve it, so that calls queue where it is.
+            if (!vat.pipeline_linked(at)) {
+                vat.pipeline_link(at);
+                return vat.deliver(index);
+            }
             const p = &vat.promises[pl.promise];
             // Pipelines resolve as their promise completes.
             assert(p.state != .done and p.pipeline == none);
