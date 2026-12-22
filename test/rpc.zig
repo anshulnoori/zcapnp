@@ -9351,3 +9351,111 @@ fn test_non_reading_peer_keeps_its_share(driver: Driver) !void {
 test "a peer that never reads takes only its share of the slots" {
     for (drivers) |driver| try test_non_reading_peer_keeps_its_share(driver);
 }
+
+/// A client with many calls waiting for a question, which drops each
+/// response as it comes, so each returned question's `Finish` waits behind
+/// the calls still waiting. Every message here is one a well-behaved peer
+/// causes, and the peer reads everything.
+fn test_waiting_finishes(driver: Driver, options: rpc.Options, calls: u32) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    var server: Node = undefined;
+    var client: Node = undefined;
+    var server_options = options;
+    server_options.bootstrap = rpc.Server.of(TestInterface, &impl);
+    try server.start(io, driver, server_options, &actors);
+    try client.start(io, driver, options, &actors);
+    defer {
+        server.stop(io);
+        client.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        server.deinit();
+        client.deinit();
+    }
+    const a, const b = try loopback(io);
+    _ = try server.attach(io, &connections, b);
+    const session = try client.attach(io, &connections, a);
+    const cap: TestInterface.Client = .{ .raw = try client.vat.bootstrap(io, session) };
+    defer cap.raw.release(io);
+    try expect_foo(io, cap);
+
+    var promises: std.ArrayList(rpc.Promise(TestInterface.Methods.foo)) = .empty;
+    defer promises.deinit(testing.allocator);
+    defer for (promises.items) |*p| p.deinit(io);
+    for (0..calls) |_| {
+        var request = try cap.foo(io);
+        // A failed call's `Return` carries an exception, which needs a
+        // `Finish`, as results with capabilities do.
+        (try request.params()).set_i(0);
+        try promises.append(testing.allocator, try request.send(io));
+    }
+    var failed: u32 = 0;
+    var first: ?anyerror = null;
+    while (promises.items.len > 0) {
+        var p = promises.orderedRemove(0);
+        defer p.deinit(io);
+        _ = p.wait(io) catch |err| {
+            if (err == error.Failed) continue;
+            failed += 1;
+            if (first == null) first = err;
+            continue;
+        };
+        return error.CallSucceeded;
+    }
+    if (failed > 0) return first.?;
+}
+
+test "a returned question's Finish does not wait behind unrelated calls" {
+    // The default options: 80 answers a session, 224 promises.
+    for (drivers) |driver| try test_waiting_finishes(driver, .{}, 200);
+}
+
+/// As above, against a peer that, as C++ does, keeps any number of
+/// answers: the `Finish`es that wait behind the vat's waiting calls pass
+/// `records_limit`, and the vat aborts its own connection to a peer that
+/// reads everything. Options: one capability, many sessions.
+fn test_waiting_finishes_raw(driver: Driver, calls: u32) !void {
+    const io = testing.io;
+    const options: rpc.Options = .{
+        .sessions_max = 8,
+        .calls_max = 16,
+        .caps_max = 1,
+        .message_bytes_max = 16 * 1024,
+    };
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var held = try r.raw.next_return(1);
+    held.deinit();
+    try r.raw.send_finish(io, 1, false);
+    _ = try r.raw.sync(io, 0);
+    const ms: MoreStuff.Client = .{ .raw = r.impl.held };
+    r.impl.held = .{};
+    defer ms.raw.release(io);
+    var promises: std.ArrayList(rpc.Promise(MoreStuff.Methods.echo)) = .empty;
+    defer promises.deinit(testing.allocator);
+    defer for (promises.items) |*p| p.deinit(io);
+    for (0..calls) |_| try promises.append(testing.allocator, try (try ms.echo(io)).send(io));
+    while (promises.items.len > 0) {
+        const q = try r.raw.next_call();
+        try r.raw.send_return_caps(io, &r.minter, q, &.{});
+        var p = promises.orderedRemove(0);
+        defer p.deinit(io);
+        _ = try p.wait(io);
+    }
+}
+
+test "Finishes behind waiting calls do not abort a peer that keeps answers" {
+    for (drivers) |driver| try test_waiting_finishes_raw(driver, 380);
+}

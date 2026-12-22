@@ -1783,14 +1783,23 @@ fn waiting_record_pop(vat: *Vat, s: *Session, node: u32) Record {
     return record;
 }
 
-/// Whether a call waiting for a question on `session` targets import `id`.
-fn waiting_names(vat: *Vat, session: u16, id: u32) bool {
+/// Whether a call or disembargo waiting on `session` targets import or
+/// question `id`, by `kind`.
+fn waiting_names(vat: *Vat, session: u16, kind: std.meta.Tag(WireTarget), id: u32) bool {
     const s = &vat.sessions[session];
     var node = s.waiting.head;
     while (node != none) : (node = vat.waiting_next_of(s, node).*) {
-        if (node >= vat.slots.len) continue;
-        const target = vat.slots[node].wire_target;
-        if (target == .imported and target.imported == id) return true;
+        const target = if (node < vat.slots.len)
+            vat.slots[node].wire_target
+        else switch (s.waiting_records[node - vat.slots.len]) {
+            .disembargo => |d| d.target,
+            else => continue,
+        };
+        if (target != kind) continue;
+        switch (target) {
+            .imported => |i| if (i == id) return true,
+            .promised => |pa| if (pa.question == id) return true,
+        }
     }
     return false;
 }
@@ -3942,15 +3951,16 @@ fn send_finish(vat: *Vat, index: u32) void {
     if (q.finished) return;
     q.finished = true;
     const finish: Record = .{ .finish = .{ .question = index, .release = !q.returned } };
-    if (q.returned) {
-        // Behind calls still waiting for a question that name this one:
-        // its pipelines resolved, so they no longer hold it.
+    if (q.returned and vat.waiting_names(q.session, .promised, index)) {
+        // Behind the calls and disembargoes still waiting that name this
+        // question: its pipelines resolved, so they no longer hold it.
         vat.queue_record_ordered(q.session, finish);
     } else {
         // Before the `Return`, a waiting call that names this question
         // holds its pipeline, so it holds the question too and none waits.
         // The peer may answer only after this `Finish`, and only that
-        // `Return` frees a question for the calls waiting.
+        // `Return` frees a question for the calls waiting. A returned one
+        // that nothing waiting names need not wait behind other calls.
         vat.queue_record(q.session, finish);
     }
     if (q.returned) vat.question_settled(index);
@@ -4562,7 +4572,7 @@ fn import_drop(vat: *Vat, imp: Import) void {
     // Behind calls still waiting for a question that name the import: a
     // Release no call waits on goes at once, as in C++.
     const release: Record = .{ .release = .{ .id = imp.id, .count = imp.remote_refs } };
-    if (vat.waiting_names(imp.session, imp.id)) {
+    if (vat.waiting_names(imp.session, .imported, imp.id)) {
         vat.queue_record_ordered(imp.session, release);
     } else {
         vat.queue_record(imp.session, release);
