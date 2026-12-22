@@ -13255,3 +13255,118 @@ const TlsProxy = struct {
         proxy.plain.close(io);
     }
 };
+
+/// A `TestInterface` whose first `foo` calls wait until the test finishes
+/// them.
+const HoldingFoo = struct {
+    held: [2]rpc.Deferred(TestInterface.Methods.foo) = undefined,
+    count: u32 = 0,
+
+    pub const partial = true;
+
+    pub fn foo(self: *HoldingFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        if (self.count < self.held.len) {
+            self.held[self.count] = call.defer_return();
+            self.count += 1;
+            return;
+        }
+        try (try call.results()).set_x("foo");
+    }
+};
+
+fn write_foo(w: *Io.Writer, question: u32, target: u32) !void {
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+    call.set_question_id(question);
+    call.set_interface_id(TestInterface.Methods.foo.interface_id);
+    call.set_method_id(TestInterface.Methods.foo.id);
+    (try call.init_target()).set_imported_cap(target);
+    _ = try call.init_params();
+    try capnp.write_message(w, &msg);
+}
+
+// A peer that hangs up without TLS's close_notify after the vat's reader
+// was held back, and its watch for the peer's end canceled, still gets the
+// replies to all it sent, then the `Abort`: as a peer that half-closes in
+// the clear.
+fn test_tls_truncated_after_held_read(driver: Driver) !void {
+    const io = testing.io;
+    var impl: HoldingFoo = .{};
+    var options = Pair.options;
+    options.calls_max = impl.held.len;
+    options.bootstrap = rpc.Server.of(TestInterface, &impl);
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    var node: Node = undefined;
+    try node.start(io, driver, options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const a, const b = try loopback(io);
+    const c, const d = try loopback(io);
+    defer d.close(io);
+    var proxy: TlsProxy = undefined;
+    proxy.init(io, b, c, .truncate);
+    try connections.concurrent(io, TlsProxy.run, .{ &proxy, io, &connections });
+    _ = try node.attach_over(io, &connections, a, TlsPeer.transport);
+
+    var read_buffer: [4096]u8 = undefined;
+    var reader = d.reader(io, &read_buffer);
+    var write_buffer: [4096]u8 = undefined;
+    var writer = d.writer(io, &write_buffer);
+    var bootstrap: capnp.MessageBuilder = try .init(testing.allocator);
+    defer bootstrap.deinit();
+    (try (try bootstrap.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try capnp.write_message(&writer.interface, &bootstrap);
+    try writer.interface.flush();
+    var reply = try capnp.read_message(testing.allocator, &reader.interface, .{});
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    const target = (try (try ret.get_results()).get_cap_table()).get(0).get_sender_hosted();
+    reply.deinit();
+
+    // The calls held fill `calls_max`, so the next waits. The reader, held
+    // back at the call after it, watches the connection.
+    const calls = impl.held.len + 2;
+    for (1..calls) |question| try write_foo(&writer.interface, @intCast(question), target);
+    try writer.interface.flush();
+    _ = try settle_raw(io, &node.vat, calls, impl.held.len);
+    try write_foo(&writer.interface, calls, target);
+    try writer.interface.flush();
+    // Until the watch waits for more.
+    try io.sleep(.fromMilliseconds(50), .awake);
+    for (&impl.held) |*held| {
+        try (try held.results(io)).set_x("foo");
+        held.finish(io);
+    }
+    var returns: u32 = 0;
+    var aborts: u32 = 0;
+    while (returns < calls) try count_reply(&reader.interface, &returns, &aborts);
+    // One more call, then the end, which the proxy passes on without a
+    // close_notify.
+    try write_foo(&writer.interface, 1 + calls, target);
+    try writer.interface.flush();
+    try d.shutdown(io, .send);
+    while (count_reply(&reader.interface, &returns, &aborts)) |_| {} else |_| {}
+    try testing.expectEqual(calls + 1, returns);
+    try testing.expectEqual(1, aborts);
+}
+
+/// Reads the next message, counting it if a `Return` or an `Abort`.
+fn count_reply(r: *Io.Reader, returns: *u32, aborts: *u32) !void {
+    var m = try capnp.read_message(testing.allocator, r, .{});
+    defer m.deinit();
+    switch ((try m.get_root(rpc.wire.Message)).which()) {
+        .@"return" => returns.* += 1,
+        .abort => aborts.* += 1,
+        else => {},
+    }
+}
+
+test "a TLS peer that hangs up without close_notify gets its replies and the Abort" {
+    const tls_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .tls, .uring_tls } else &.{.tls};
+    for (tls_drivers) |driver| try test_tls_truncated_after_held_read(driver);
+}

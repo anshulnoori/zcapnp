@@ -193,6 +193,9 @@ fn read_held(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!bool {
         return err;
     };
     _ = watch.cancel(io);
+    // The canceled watch left its cause behind, which no later read
+    // clears: a later failure, such as TLS's, would seem a cancelation.
+    link.net_in.err = null;
     return go;
 }
 
@@ -202,8 +205,6 @@ fn read_held(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!bool {
 /// it go on.
 fn watch_end(vat: *Vat, io: Io, session: u16, link: *Link) void {
     const r = link.in;
-    // A watch canceled before left its cause behind.
-    link.net_in.err = null;
     while (!link.in_full()) {
         r.fillMore() catch |err| {
             if (link.canceled(err)) return;
