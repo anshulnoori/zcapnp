@@ -12247,3 +12247,50 @@ test "an impl with methods named release and partial is served" {
     const server = rpc.Server.of(TestInterface, &impl);
     try testing.expect(server.vtable.release == null);
 }
+
+/// A promise the vat exports to two sessions resolves: each must hear of
+/// it, not only the first `export_resolved` finds.
+fn test_resolve_to_two_sessions(driver: Driver) !void {
+    const io = testing.io;
+    var a: RawMoreStuff = undefined;
+    var options = Pair.options;
+    options.sessions_max = 3;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 7 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+    const c = try a.second(io);
+    defer a.second_end(io, c);
+    const bootstrap_b = try b.bootstrap_export(io);
+    _ = try get_held_promise(b, io, &a.minter, bootstrap_b, 1);
+    const bootstrap_c = try c.bootstrap_export(io);
+    _ = try get_held_promise(c, io, &a.minter, bootstrap_c, 1);
+    try a.raw.send_resolve(io, 7, .{ .sender_hosted = 8 });
+    var rb = try b.next_kind(.resolve);
+    rb.deinit();
+    // B heard, so the actor ran `export_resolved` for every session, and
+    // C's Resolve went out before the probe Bootstrap reaches the vat.
+    try c.send_bootstrap(io, 5);
+    while (true) {
+        var m = (try c.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .resolve) break;
+        if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == 5) {
+            return error.SecondSessionNeverHeardResolve;
+        }
+    }
+}
+
+test "a promise exported to two sessions resolves for both" {
+    for (drivers) |driver| try test_resolve_to_two_sessions(driver);
+}
