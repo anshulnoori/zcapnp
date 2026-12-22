@@ -251,14 +251,17 @@ pub fn write_frame(
     };
     header[len..][0..4].* = m;
     try out.writeAll(header[0 .. len + 4]);
-    // Masked through the writer's buffer, so the payload is copied once.
+    // Masked through the writer's buffer, so the payload is copied once,
+    // or through a chunk here for a writer without one.
+    var chunk: [256]u8 = undefined;
+    const buffered = out.buffer.len > 0;
     var done: usize = 0;
     while (done < payload.len) {
-        const dest = try out.writableSliceGreedy(1);
+        const dest = if (buffered) try out.writableSliceGreedy(1) else &chunk;
         const n = @min(dest.len, payload.len - done);
         @memcpy(dest[0..n], payload[done..][0..n]);
         apply_mask(dest[0..n], m, done);
-        out.advance(n);
+        if (buffered) out.advance(n) else try out.writeAll(dest[0..n]);
         done += n;
     }
 }

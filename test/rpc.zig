@@ -12450,6 +12450,22 @@ test "a masked frame reads back as written, at each length encoding" {
     }
 }
 
+test "a masked frame goes through a writer without a buffer" {
+    const mask: [4]u8 = .{ 0x37, 0xfa, 0x21, 0x3d };
+    var payload: [1000]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 31);
+    var bytes: [ws.header_bytes_max + payload.len]u8 = undefined;
+    var sink: Io.Writer = .fixed(&bytes);
+    var unbuffered: Io.Writer.Hashed(std.hash.Crc32) = .initHasher(&sink, .init(), &.{});
+    try ws.write_frame(&unbuffered.writer, .binary, &payload, mask);
+    var in: Io.Reader = .fixed(sink.buffered());
+    const header = try ws.read_header(&in, .server);
+    try testing.expectEqual(@as(u64, payload.len), header.len);
+    const got = try in.take(payload.len);
+    ws.apply_mask(got, header.mask.?, 0);
+    try testing.expectEqualSlices(u8, &payload, got);
+}
+
 test "RFC 6455's unmasked and masked Hello frames" {
     var in: Io.Reader = .fixed(&.{ 0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f });
     const plain = try ws.read_header(&in, .client);
