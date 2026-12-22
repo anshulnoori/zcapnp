@@ -1318,6 +1318,8 @@ pub const PointerBuilder = struct {
                 }
                 const data_words = @divExact(size.data_bytes, word_bytes);
                 const lb = try self.init_struct_list(src.len, @intCast(data_words), size.ptr_count);
+                // Empty structs have nothing to copy, however many.
+                if (data_words == 0 and size.ptr_count == 0) return;
                 for (0..src.len) |i| {
                     const e: u32 = @intCast(i);
                     try copy_element(lb.get_struct(e), src.element(e), size, canonical);
