@@ -227,6 +227,9 @@ pub const Record = union(enum) {
             take_from_other: u32,
         },
         no_finish_needed: bool = false,
+        /// The call was refused before its params' capabilities were read:
+        /// the caller drops them itself, as no `Release` for them comes.
+        release_param_caps: bool = false,
     },
     release: struct { id: u32, count: u32 },
     resolve: struct { id: u32, to: union(enum) { cap: Descriptor, failure: Failure } },
@@ -248,7 +251,7 @@ pub const Record = union(enum) {
             .@"return" => |r| {
                 const ret = try m.init_return();
                 ret.set_answer_id(r.id);
-                ret.set_release_param_caps(false);
+                ret.set_release_param_caps(r.release_param_caps);
                 ret.set_no_finish_needed(r.no_finish_needed);
                 switch (r.result) {
                     .empty => _ = try ret.init_results(),
@@ -3899,6 +3902,7 @@ fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
         .id = id,
         .result = .{ .failure = .init(.overloaded, "too many calls in flight") },
         .no_finish_needed = true,
+        .release_param_caps = true,
     } });
 }
 

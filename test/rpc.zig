@@ -8103,3 +8103,42 @@ fn test_failed_stream_finishes(driver: Driver) !void {
 test "a failed stream call's question finishes at once" {
     for (drivers) |driver| try test_failed_stream_finishes(driver);
 }
+
+/// A call refused as overloaded never had its capabilities read: its
+/// `Return` releases them, as no `Release` for them will come.
+fn test_overloaded_call_releases_params(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    // Answers kept unfinished fill the session's share and the pool.
+    const keep = Pair.options.calls_max * (1 + @as(u32, Pair.options.sessions_max));
+    for (0..keep) |i| {
+        try r.call(io, .{
+            .question = @intCast(10 + i),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 1 }},
+        });
+        var ret = try r.raw.next_return(@intCast(10 + i));
+        ret.deinit();
+    }
+    try r.call(io, .{
+        .question = 5000,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var m = try r.raw.next_return(5000);
+    defer m.deinit();
+    const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(.exception, ret.which());
+    try testing.expectEqual(rpc.wire.Exception.Type.overloaded, (try ret.get_exception()).get_type());
+    try testing.expect(ret.get_release_param_caps());
+}
+
+test "a call refused as overloaded releases its params' capabilities" {
+    for (drivers) |driver| try test_overloaded_call_releases_params(driver);
+}
