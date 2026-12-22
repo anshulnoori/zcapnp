@@ -13,6 +13,12 @@ const read_buffer_bytes = @import("IoDriver.zig").read_buffer_bytes;
 /// Bytes a writer buffers.
 const write_buffer_bytes = 16 * 1024;
 
+/// Bytes the socket's writer buffers: TLS encrypts only into room for a
+/// whole record, so with room for one it would write one full record and
+/// one runt at a time, each pair a write of its own. Masked WebSocket
+/// payloads go through it too.
+const net_out_bytes = 64 * 1024;
+
 /// What a connection runs over its socket, as the C++ reference offers:
 /// TLS as kj's `TlsContext` wraps a stream, and WebSocket as capnp's
 /// `WebSocketMessageStream` frames messages. Both may be set, for
@@ -59,7 +65,7 @@ pub const Link = struct {
     /// to answer a ping.
     write_lock: Io.Mutex,
     net_in_buffer: [TlsClient.min_buffer_len]u8,
-    net_out_buffer: [TlsClient.min_buffer_len]u8,
+    net_out_buffer: [net_out_bytes]u8,
     /// Room for what is read ahead and one more record: TLS decrypts a
     /// record only into room for all of it.
     tls_in_buffer: [read_buffer_bytes + TlsClient.min_buffer_len]u8,
@@ -68,6 +74,8 @@ pub const Link = struct {
     comptime {
         // The head `websocket.accept` peeks leaves TLS room for a record.
         assert(websocket.head_bytes_max <= read_buffer_bytes);
+        // Room for several records, which TLS writes only whole.
+        assert(net_out_bytes >= 3 * TlsClient.min_buffer_len);
     }
 
     /// Runs the transport's handshakes.
