@@ -12579,6 +12579,18 @@ test "a WebSocket handshake over TLS's reader refuses a long head instead of ove
     try testing.expectError(error.HandshakeFailed, ws.accept(&in.interface, &out.writer));
 }
 
+test "a client refuses an answer whose head goes on past head_bytes_max" {
+    const key = ws.client_key("the sample nonce".*);
+    var answer: Io.Writer.Allocating = .init(testing.allocator);
+    defer answer.deinit();
+    try answer.writer.writeAll("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n");
+    // Short lines, each within the bound of a line.
+    while (answer.written().len <= ws.head_bytes_max) try answer.writer.writeAll("X: y\r\n");
+    try answer.writer.writeAll("Sec-WebSocket-Accept: " ++ ws.accept_key(&key) ++ "\r\n\r\n");
+    var in: Io.Reader = .fixed(answer.written());
+    try testing.expectError(error.HandshakeFailed, ws.read_response(&in, key));
+}
+
 test "a client writes no request for a host or path that would break its lines" {
     const key = ws.client_key(@splat(0));
     const cases = [_]struct { []const u8, []const u8 }{

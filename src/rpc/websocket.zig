@@ -33,9 +33,9 @@ pub const header_bytes_max = 2 + 8 + 4;
 
 const accept_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// The most bytes of the HTTP head `accept` reads, which it peeks whole:
-/// at most what TLS's reader leaves free of its buffer, past room for a
-/// record (see `transport.Link`).
+/// The most bytes of an HTTP head a handshake reads. `accept` peeks it
+/// whole: at most what TLS's reader leaves free of its buffer, past room
+/// for a record (see `transport.Link`).
 pub const head_bytes_max = 16 * 1024;
 
 /// The most bytes of a line of the head `read_response` reads.
@@ -91,10 +91,11 @@ fn token(bytes: []const u8) bool {
 /// Reads the server's answer to the request that sent `key`. As C++'s
 /// client, it needs status 101, and `Upgrade` and `Sec-WebSocket-Accept`
 /// each once: C++ joins a repeated header's values, which then match
-/// nothing.
+/// nothing. A head past `head_bytes_max` is refused.
 pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
     var buffer: [line_bytes_max]u8 = undefined;
-    const status = try take_line(in, &buffer);
+    var left: usize = head_bytes_max;
+    const status = try take_line(in, &buffer, &left);
     const code = "HTTP/1.1 101";
     if (!std.mem.startsWith(u8, status, code)) return error.HandshakeFailed;
     if (status.len > code.len and status[code.len] != ' ') return error.HandshakeFailed;
@@ -102,7 +103,7 @@ pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
     var accepted: ?bool = null;
     var upgraded: ?bool = null;
     while (true) {
-        const line = try take_line(in, &buffer);
+        const line = try take_line(in, &buffer, &left);
         if (line.len == 0) break;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.HandshakeFailed;
         const name = line[0..colon];
@@ -150,10 +151,15 @@ pub fn accept(in: *Io.Reader, out: *Io.Writer) HandshakeError!void {
 
 /// One line of an HTTP head, without its line ending, copied into
 /// `buffer`: a line is not peeked whole, as TLS's reader must keep room
-/// for a record.
-fn take_line(in: *Io.Reader, buffer: *[line_bytes_max]u8) HandshakeError![]const u8 {
+/// for a record. Takes the line's bytes from the head's `left`.
+fn take_line(
+    in: *Io.Reader,
+    buffer: *[line_bytes_max]u8,
+    left: *usize,
+) HandshakeError![]const u8 {
     var line: Io.Writer = .fixed(buffer);
-    const n = in.streamDelimiterLimit(&line, '\n', .limited(buffer.len)) catch |err| switch (err) {
+    const limit: Io.Limit = .limited(@min(buffer.len, left.*));
+    const n = in.streamDelimiterLimit(&line, '\n', limit) catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
         error.WriteFailed, error.StreamTooLong => return error.HandshakeFailed,
     };
@@ -162,6 +168,7 @@ fn take_line(in: *Io.Reader, buffer: *[line_bytes_max]u8) HandshakeError![]const
         error.EndOfStream => return error.HandshakeFailed,
     };
     assert(end == '\n');
+    left.* -= n + 1;
     return std.mem.trimEnd(u8, buffer[0..n], "\r");
 }
 
