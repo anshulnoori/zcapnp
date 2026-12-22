@@ -111,6 +111,16 @@ pub fn accept(in: *Io.Reader, out: *Io.Writer) HandshakeError!void {
         .websocket => |key| key orelse return error.HandshakeFailed,
         .other, .none => return error.HandshakeFailed,
     };
+    // As C++'s server, which takes only version 13.
+    var version: ?[]const u8 = null;
+    var headers = request.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "sec-websocket-version")) {
+            if (version != null) return error.HandshakeFailed;
+            version = header.value;
+        }
+    }
+    if (!std.mem.eql(u8, version orelse "", "13")) return error.HandshakeFailed;
     _ = request.respondWebSocket(.{ .key = key }) catch |err| switch (err) {
         error.WriteFailed => return error.WriteFailed,
         else => return error.HandshakeFailed,

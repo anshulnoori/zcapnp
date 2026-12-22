@@ -12512,6 +12512,22 @@ test "a client refuses an answer of another status or with a header twice, as C+
     try ws.read_response(&in, key);
 }
 
+test "a server refuses an upgrade to another WebSocket version, as C++" {
+    const head = "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    const requests = [_][]const u8{
+        head ++ "\r\n",
+        head ++ "Sec-WebSocket-Version: 8\r\n\r\n",
+        head ++ "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    };
+    for (requests) |request| {
+        var in: Io.Reader = .fixed(request);
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectError(error.HandshakeFailed, ws.accept(&in, &out.writer));
+    }
+}
+
 test "calls run over WebSocket" {
     // Tests of a `Pair` alone, which `Driver.websocket` joins over
     // WebSocket.
