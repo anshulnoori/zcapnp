@@ -7976,18 +7976,27 @@ fn test_refused_frame_after_bootstrap(driver: Driver, too_many_segments: bool) !
     }
     try w.interface.writeAll(&header);
     try w.interface.flush();
-    try expect_return_then_abort(&raw, 1);
+    // As rpc.c++ does, the `Abort` says the message was refused.
+    try expect_return_then_abort(&raw, 1, .failed);
 }
 
-fn expect_return_then_abort(raw: *Raw, returns_expected: u32) !void {
+fn expect_return_then_abort(
+    raw: *Raw,
+    returns_expected: u32,
+    abort_type: rpc.wire.Exception.Type,
+) !void {
     var returns: u32 = 0;
     var aborts: u32 = 0;
     while (try raw.next()) |m| {
         var reply = m;
         defer reply.deinit();
-        switch ((try reply.get_root(rpc.wire.Message)).which()) {
+        const root = try reply.get_root(rpc.wire.Message);
+        switch (root.which()) {
             .@"return" => returns += 1,
-            .abort => aborts += 1,
+            .abort => {
+                aborts += 1;
+                try testing.expectEqual(abort_type, (try root.get_abort()).get_type());
+            },
             else => {},
         }
     }
@@ -8018,7 +8027,7 @@ fn test_half_close_while_held(driver: Driver) !void {
     try wait_running(io, &raw.node.vat, &impl);
     while ((try raw.node.vat.sync(io)).parked == 0) try io.sleep(.fromMilliseconds(1), .awake);
     try raw.stream.shutdown(io, .send);
-    try expect_return_then_abort(&raw, 0);
+    try expect_return_then_abort(&raw, 0, .disconnected);
 }
 
 test "a refused frame or a hang-up while held sends the replies and Abort first" {
@@ -8059,7 +8068,7 @@ fn test_half_close_after_held(driver: Driver) !void {
     }
     while (question <= 19) : (question += 1) try send_foo(&raw, io, &minter, question, target);
     try raw.stream.shutdown(io, .send);
-    try expect_return_then_abort(&raw, 12);
+    try expect_return_then_abort(&raw, 12, .disconnected);
 }
 
 fn send_foo(raw: *Raw, io: Io, minter: *Minter, question: u32, target: u32) !void {

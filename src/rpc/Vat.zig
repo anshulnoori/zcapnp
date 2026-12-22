@@ -892,6 +892,9 @@ pub const Command = union(enum) {
     /// The driver reads no more from the peer: its stream ended or failed.
     /// See `input_ended`.
     read_ended: u16,
+    /// The peer sent a frame the vat refuses to read: see `frame_bytes`.
+    /// The driver reads no more, and stops writing once the `Abort` is out.
+    refused: u16,
     /// The driver is done with the session: every slot it wrote is back.
     closed: u16,
     /// Stop: closes every outbox, so writers end, and then the inbox.
@@ -1452,6 +1455,11 @@ pub fn apply(vat: *Vat, command: Command) void {
         .disconnected => |session| vat.end_session(session, .init(.disconnected, "disconnected")),
         .hung_up => |session| vat.hung_up(session),
         .read_ended => |session| vat.input_ended(session),
+        // As in `rpc.c++`, which fails a message over its size limit.
+        .refused => |session| vat.end_session(session, .init(
+            .failed,
+            "message too large or with too many segments",
+        )),
         .closed => |session| vat.free_session(session),
         .shutdown => vat.shutdown(),
         .sync => |barrier| vat.count_usage(barrier),

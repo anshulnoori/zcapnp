@@ -586,7 +586,7 @@ fn refuse(driver: *UringDriver, c: *Connection, session: u16) void {
     driver.release_read_slot(c);
     c.read_ended = true;
     // As after a failed read: the outbox, the `Abort` last, goes out first.
-    driver.vat.apply(.{ .disconnected = session });
+    driver.vat.apply(.{ .refused = session });
 }
 
 fn release_read_slot(driver: *UringDriver, c: *Connection) void {

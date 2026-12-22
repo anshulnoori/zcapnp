@@ -118,6 +118,7 @@ fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancelab
             // `reader.err` may be left from a canceled watch: only a failed
             // read sets it for this one.
             if (err == error.ReadFailed and reader.err.? == error.Canceled) return error.Canceled;
+            if (err == error.Refused) vat.post_uncancelable(io, .{ .refused = session });
             return;
         };
         vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch |err| {
