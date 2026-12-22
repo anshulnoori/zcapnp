@@ -473,6 +473,8 @@ pub const Slot = struct {
     /// Whether `reader` is set. Once it is, only copies of it are read, so
     /// tasks reading results never race the actor.
     reader_ready: bool = false,
+    /// The session whose outbox holds the slot until `.written`, or none.
+    out_session: u16 = no_owner,
 };
 
 /// Something that waits for a capability to resolve, routed like a call:
@@ -713,6 +715,8 @@ const Session = struct {
     reflections: u16 = 0,
     /// Nodes its messages made: see `nodes_per_session`.
     nodes: u32 = 0,
+    /// Slots queued in `outbox` and not yet written: see `slots_unwritten_max`.
+    slots_unwritten: u32 = 0,
     /// What the driver writes, in order, as handles: a slot's index, or
     /// `slots.len` plus a record's place in `records`. A handle is four
     /// bytes, where an `Entry` is up to 160, and the queue copies each
@@ -1246,6 +1250,8 @@ fn reset_session(s: *Session) void {
     s.records_next = 0;
     s.records_put = 0;
     s.records_done.store(0, .monotonic);
+    // Its driver returned every slot it was given.
+    assert(s.slots_unwritten == 0);
     s.abort = null;
     s.stream = null;
     assert(s.parked.is_empty());
@@ -1583,6 +1589,10 @@ fn slot_written(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.writing);
     slot.writing = false;
+    if (slot.out_session != no_owner) {
+        vat.sessions[slot.out_session].slots_unwritten -= 1;
+        slot.out_session = no_owner;
+    }
     if (slot.refs == 0) vat.slot_free(index);
 }
 
@@ -1641,11 +1651,27 @@ pub fn slot_bytes(vat: *Vat, index: u32) []align(word_bytes) u8 {
 fn send_slot(vat: *Vat, session: u16, index: u32) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
+    // A peer that does not read would hold every slot of the vat.
+    if (s.slots_unwritten >= slots_unwritten_max(vat.options)) {
+        return vat.abort_later(session, .init(.overloaded, "too many unwritten messages"));
+    }
     vat.slot_seal(index);
     const slot = &vat.slots[index];
     assert(!slot.writing);
     slot.writing = true;
-    if (!vat.outbox_put(s, .{ .slot = index })) slot.writing = false;
+    if (!vat.outbox_put(s, .{ .slot = index })) {
+        slot.writing = false;
+        return;
+    }
+    s.slots_unwritten += 1;
+    slot.out_session = session;
+}
+
+/// Slots one session may have waiting to be written: its share of
+/// `slots_count`. A peer that sends faster than it reads past it aborts,
+/// as for records, so it never holds the slots other sessions need.
+fn slots_unwritten_max(o: Options) u32 {
+    return 6 * @as(u32, o.calls_max) + read_ahead_max(o) + 2;
 }
 
 /// Queues an entry for the driver. False once the driver closed the outbox:

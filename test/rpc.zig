@@ -9282,3 +9282,72 @@ fn test_cross_vat_tail_call(driver: Driver) !void {
 test "a tail call to a client of another vat fails" {
     for (drivers) |driver| try test_cross_vat_tail_call(driver);
 }
+
+/// Sends `Bootstrap` and `Finish` pairs as fast as it can, reading nothing.
+const PairFlooder = struct {
+    stream: Io.net.Stream,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *PairFlooder, io: Io) Io.Cancelable!void {
+        var buffer: [4096]u8 = undefined;
+        var w = self.stream.writer(io, &buffer);
+        var b_msg = capnp.MessageBuilder.init(testing.allocator) catch return;
+        defer b_msg.deinit();
+        const b = (b_msg.init_root(rpc.wire.Message) catch return).init_bootstrap() catch return;
+        var f_msg = capnp.MessageBuilder.init(testing.allocator) catch return;
+        defer f_msg.deinit();
+        const f = (f_msg.init_root(rpc.wire.Message) catch return).init_finish() catch return;
+        var id: u32 = 0;
+        while (!self.stop.load(.acquire)) : (id += 1) {
+            b.set_question_id(id);
+            capnp.write_message(&w.interface, &b_msg) catch return;
+            f.set_question_id(id);
+            capnp.write_message(&w.interface, &f_msg) catch return;
+            if (id % 8 == 7) w.interface.flush() catch return;
+        }
+    }
+};
+
+// A peer that sends without reading takes at most its share of the vat's
+// slots, and is aborted past it: the slots its replies hold are not free
+// until written, and other peers need them.
+fn test_non_reading_peer_keeps_its_share(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), Pair.options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    // It stays connected until the end; `raw` closes it unless replaced.
+    const attacker = raw.stream;
+    defer if (raw.stream.socket.handle != attacker.socket.handle) attacker.close(io);
+    const receive_bytes: c_int = 4096;
+    try std.posix.setsockopt(attacker.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&receive_bytes));
+    var flooder: PairFlooder = .{ .stream = attacker };
+    var task = try io.concurrent(PairFlooder.run, .{ &flooder, io });
+    // Until the replies hold every slot they can: they stop growing.
+    var held: u32 = 0;
+    var steady: u32 = 0;
+    for (0..5000) |_| {
+        try io.sleep(.fromMilliseconds(1), .awake);
+        const u = try vat.sync(io);
+        steady = if (u.slots == held) steady + 1 else 0;
+        held = u.slots;
+        if (steady == 300 or held + 4 >= vat.slots.len) break;
+    }
+    flooder.stop.store(true, .release);
+    task.cancel(io) catch {};
+    try testing.expect(held < vat.slots.len / 2);
+    try raw.connect(io);
+    try raw.send_bootstrap(io, 0);
+    var reply = (try raw.next()) orelse return error.Closed;
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(.results, ret.which());
+    try raw.send_finish(io, 0, false);
+}
+
+test "a peer that never reads takes only its share of the slots" {
+    for (drivers) |driver| try test_non_reading_peer_keeps_its_share(driver);
+}
