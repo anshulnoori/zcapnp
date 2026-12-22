@@ -3557,40 +3557,45 @@ fn deliver(vat: *Vat, index: u32) void {
             e.received_call = true;
             return vat.send_call(imp.session, index, .{ .imported = imp.id });
         },
-        .pipeline => |pl| {
-            // A tail call a method made runs before the method's posted
-            // `.link`: link the pipeline now, which may move it to the
-            // tail call's or resolve it, so that calls queue where it is.
-            if (!vat.pipeline_linked(at)) {
-                vat.pipeline_link(at);
-                return vat.deliver(index);
+        .pipeline => vat.deliver_pipeline(index, at),
+    }
+}
+
+/// `deliver` for a call to pipeline node `at`.
+fn deliver_pipeline(vat: *Vat, index: u32, at: u32) void {
+    const e = &vat.clients[at];
+    const pl = e.kind.pipeline;
+    // A tail call a method made runs before the method's posted
+    // `.link`: link the pipeline now, which may move it to the
+    // tail call's or resolve it, so that calls queue where it is.
+    if (!vat.pipeline_linked(at)) {
+        vat.pipeline_link(at);
+        return vat.deliver(index);
+    }
+    const p = &vat.promises[pl.promise];
+    // Pipelines resolve as their promise completes.
+    assert(p.state != .done and p.pipeline == none);
+    switch (p.route) {
+        .question => |q| {
+            if (!vat.stream_send(at, index)) return;
+            e.received_call = true;
+            p.route.question.pipelined = true;
+            const target: WireTarget = .{ .promised = .{
+                .question = pl.promise,
+                .ops = pl.ops,
+            } };
+            return vat.send_call(q.session, index, target);
+        },
+        .none, .local => {
+            // A call that would wait for its own result, such as a
+            // tail call to a pipeline on the call it ends, never
+            // runs: it fails, as a peer's call on its own answer
+            // does.
+            if (vat.waits_on_itself(index, pl.promise)) {
+                const failure: Failure = .init(.failed, "call waits for its own result");
+                return vat.fail_call(index, failure);
             }
-            const p = &vat.promises[pl.promise];
-            // Pipelines resolve as their promise completes.
-            assert(p.state != .done and p.pipeline == none);
-            switch (p.route) {
-                .question => |q| {
-                    if (!vat.stream_send(at, index)) return;
-                    e.received_call = true;
-                    p.route.question.pipelined = true;
-                    const target: WireTarget = .{ .promised = .{
-                        .question = pl.promise,
-                        .ops = pl.ops,
-                    } };
-                    return vat.send_call(q.session, index, target);
-                },
-                .none, .local => {
-                    // A call that would wait for its own result, such as a
-                    // tail call to a pipeline on the call it ends, never
-                    // runs: it fails, as a peer's call on its own answer
-                    // does.
-                    if (vat.waits_on_itself(index, pl.promise)) {
-                        const failure: Failure = .init(.failed, "call waits for its own result");
-                        return vat.fail_call(index, failure);
-                    }
-                    return vat.list_push(&p.queued, index);
-                },
-            }
+            return vat.list_push(&p.queued, index);
         },
     }
 }
