@@ -7810,3 +7810,48 @@ fn test_waiting_calls_free_in_a_loop(driver: Driver) !void {
 test "waiting calls that each free the next one's question go in a loop" {
     for (drivers) |driver| try test_waiting_calls_free_in_a_loop(driver);
 }
+
+/// Defers every `foo` call it gets.
+const DeferFoo = struct {
+    held: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *DeferFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.held = call.defer_return();
+    }
+};
+
+/// A call to a local server that the vat applies after its shutdown, as a
+/// call a task posted just before it is, fails: nothing would apply the
+/// server's end of it.
+fn test_local_call_after_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    node.driver = driver;
+    try node.vat.init(testing.allocator, io, Pair.options);
+    if (driver == .uring) if (builtin.os.tag == .linux) try node.uring.init(&node.vat, testing.allocator) else unreachable;
+    defer node.deinit();
+    var impl: DeferFoo = .{};
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    // The actor has not started: it applies the shutdown, then the call.
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&node.vat, io),
+        .uring => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
+    }
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    var actors: Io.Group = .init;
+    switch (driver) {
+        .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .uring => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
+    }
+    try actors.await(io);
+    try testing.expect(impl.held == null);
+    try testing.expectError(error.Disconnected, promise.wait(io));
+}
+
+test "a local call applied after shutdown fails" {
+    for (drivers) |driver| try test_local_call_after_shutdown(driver);
+}

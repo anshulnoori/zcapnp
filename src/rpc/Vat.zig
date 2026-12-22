@@ -3012,6 +3012,9 @@ fn deliver(vat: *Vat, index: u32) void {
         .promise => return vat.list_push(&e.queued, index),
         .broken => |f| return vat.fail_call(index, f),
         .local => |server| {
+            // After `shutdown`, nothing would apply the end of a deferred
+            // call: a call a task posted just before it fails.
+            if (vat.stopping) return vat.fail_call(index, .init(.disconnected, "vat shut down"));
             if (e.stream.failed != none) {
                 return vat.fail_call(index, vat.promises[e.stream.failed].failure);
             }
