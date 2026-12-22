@@ -1183,12 +1183,15 @@ const header_room = 8;
 /// from `gpa`, and freed by `deinit`; nothing is allocated later. Fails
 /// with `OutOfMemory` for options that need more than `u32` indexes name.
 pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
-    assert(options.message_bytes_max >= 16 * 1024);
-    assert(options.message_bytes_max % word_bytes == 0);
-    assert(options.sessions_max > 0 and options.sessions_max < orphan_owner);
-    assert(options.calls_max > 0 and options.caps_max > 0);
-    // A bootstrap's results carry one.
-    assert(options.caps_per_message_max > 0);
+    // Checked in every build mode: a vat with `calls_max = 0` would accept
+    // calls it can never answer.
+    const valid = options.message_bytes_max >= 16 * 1024 and
+        options.message_bytes_max % word_bytes == 0 and
+        options.sessions_max > 0 and options.sessions_max < orphan_owner and
+        options.calls_max > 0 and options.caps_max > 0 and
+        // A bootstrap's results carry one.
+        options.caps_per_message_max > 0;
+    if (!valid) @panic("rpc.Options out of range: see Vat.Options");
     if (!options_fit(options)) return error.OutOfMemory;
     vat.* = .{
         .allocator = gpa,
