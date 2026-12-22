@@ -7955,19 +7955,17 @@ test "a failed io_uring write ends its session with every slot held" {
         vat.slots_free.put(io, slot);
         try held.append(testing.allocator, try vat.request_start(io, local, 0, 0));
     }
+    // The peer resets the connection as it closes, so the first write
+    // fails, however late it runs.
     const peer, const stream = try loopback(io);
+    const reset: std.os.linux.linger = .{ .onoff = 1, .linger = 0 };
+    try std.posix.setsockopt(peer.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&reset));
     peer.close(io);
     var connections: Io.Group = .init;
     defer connections.cancel(io);
     const session = try node.attach(io, &connections, stream);
-    // The first write reaches the closed peer, which resets the
-    // connection: the second fails.
-    const first = try vat.bootstrap(io, session);
-    defer first.release(io);
-    _ = try vat.sync(io);
-    try io.sleep(.fromMilliseconds(50), .awake);
-    const second = try vat.bootstrap(io, session);
-    defer second.release(io);
+    const bootstrap = try vat.bootstrap(io, session);
+    defer bootstrap.release(io);
     for (0..500) |_| {
         if ((try vat.sync(io)).sessions == 0) break;
         try io.sleep(.fromMilliseconds(10), .awake);
