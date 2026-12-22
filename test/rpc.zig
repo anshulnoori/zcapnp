@@ -9168,3 +9168,64 @@ test "a stream request that fails to send is freed" {
         try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.SlotsLeft;
 }
+
+// A stream call a peer failed through its promise fails later stream calls
+// through that promise, but not the vat's own server it resolves to, which
+// every caller shares, as C++ keeps a flow controller per connection.
+fn test_stream_failure_stays_remote(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var sink: DeferFoo = .{ .hold = false };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &sink), options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const vat = &raw.node.vat;
+    // The vat's bootstrap, as the peer imports it.
+    const boot = try raw.bootstrap_export(io);
+    // Before: a call to the vat's bootstrap works.
+    try raw.send_call(io, &minter, .{ .question = 40, .target = boot, .interface_id = TestInterface.type_id, .method_id = TestInterface.Methods.foo.id });
+    {
+        var m = try raw.next_return(40);
+        defer m.deinit();
+        const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.results, ret.which());
+        try raw.send_finish(io, 40, false);
+    }
+    // The vat bootstraps the peer, which answers with its promise 5.
+    const client: Streaming.Client = .{ .raw = try vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_promise = 5 });
+    _ = try raw.sync(io, 0);
+    // A stream call through the promise; the peer fails it.
+    var request = try client.do_stream_i(io);
+    (try request.params()).set_i(1);
+    try request.send_stream(io);
+    const q = try raw.next_call();
+    try send_return_exception(&raw, io, q);
+    _ = try raw.sync(io, 0);
+    // The peer resolves its promise to the vat's own bootstrap.
+    try raw.send_resolve(io, 5, .{ .receiver_hosted = boot });
+    _ = try raw.sync(io, 0);
+    // After: any call to the vat's bootstrap fails, here from the network.
+    try raw.send_call(io, &minter, .{ .question = 41, .target = boot, .interface_id = TestInterface.type_id, .method_id = TestInterface.Methods.foo.id });
+    var m = try raw.next_return(41);
+    defer m.deinit();
+    const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(.results, ret.which());
+    // And from local code, through the vat's bootstrap node itself.
+    const index = vat.bootstrap_client;
+    const local: TestInterface.Client = .{ .raw = .{ .vat = vat, .index = index, .generation = vat.clients[index].generation } };
+    var p = try (try local.raw.dup().request(io, TestInterface.Methods.foo)).send(io);
+    defer p.deinit(io);
+    local.raw.release(io);
+    _ = try p.wait(io);
+    try raw.send_finish(io, 41, false);
+}
+
+test "a peer's stream failure does not break a local server it resolves to" {
+    for (drivers) |driver| try test_stream_failure_stays_remote(driver);
+}

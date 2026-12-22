@@ -2640,7 +2640,10 @@ fn stream_ended(vat: *Vat, index: u32) void {
             w.bytes -= p.stream.bytes;
             w.calls -= 1;
             if (p.stream.blocked) vat.stream_unblock(end, index);
-            const keep = p.failed and w.failed == none;
+            // A local server's failure fails every call to it: a peer's
+            // stays with the window it came through, as `rpc.c++` keeps a
+            // flow controller per connection.
+            const keep = p.failed and w.failed == none and vat.clients[end].kind != .local;
             if (keep) {
                 vat.promise_ref(index);
                 w.failed = index;
@@ -2720,7 +2723,8 @@ fn stream_adopt(vat: *Vat, from: u32, target: u32) void {
         }
         v.blocked.tail = w.blocked.tail;
     }
-    if (v.failed == none) {
+    // As in `stream_ended`, a window's failure does not reach a local server.
+    if (v.failed == none and vat.clients[end].kind != .local) {
         v.failed = w.failed;
     } else if (w.failed != none) {
         vat.promise_unref(w.failed);
