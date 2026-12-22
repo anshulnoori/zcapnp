@@ -21,8 +21,19 @@ const TestInterface = t.TestInterface;
 
 /// What runs a vat in a test: the `std.Io` driver, or the io_uring one.
 /// `websocket` and `uring_websocket` are those drivers with a `Pair`'s
-/// connection over WebSocket, which tests of a `Pair` alone run on too.
-const Driver = enum { io, uring, websocket, uring_websocket };
+/// connection over WebSocket, which tests of a `Pair` alone run on too;
+/// the `tls` and `wss` ones, over TLS and WebSocket over TLS, through a
+/// `TlsProxy` to a server that speaks the protocol and WebSocket in the
+/// clear.
+const Driver = enum { io, uring, websocket, uring_websocket, tls, uring_tls, wss, uring_wss };
+
+/// Whether the io_uring driver runs a vat of `driver`.
+fn on_uring(driver: Driver) bool {
+    return switch (driver) {
+        .io, .websocket, .tls, .wss => false,
+        .uring, .uring_websocket, .uring_tls, .uring_wss => true,
+    };
+}
 
 /// Every test runs once on each driver, with both vats on the same one.
 const drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .io, .uring } else &.{.io};
@@ -38,8 +49,8 @@ const Node = struct {
         try node.vat.init(testing.allocator, io, options);
         errdefer node.vat.deinit();
         switch (driver) {
-            .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
-            .uring, .uring_websocket => if (builtin.os.tag == .linux) {
+            .io, .websocket, .tls, .wss => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+            .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) {
                 try node.uring.init(&node.vat, testing.allocator);
                 errdefer node.uring.deinit();
                 try actors.concurrent(io, run_uring, .{&node.uring});
@@ -54,9 +65,8 @@ const Node = struct {
     fn attach(node: *Node, io: Io, connections: *Io.Group, stream: Io.net.Stream) !u16 {
         return switch (node.driver) {
             .io => rpc.IoDriver.attach(&node.vat, io, connections, stream),
-            .websocket => unreachable,
             .uring => if (builtin.os.tag == .linux) node.uring.attach(io, stream) else unreachable,
-            .uring_websocket => unreachable,
+            .websocket, .uring_websocket, .tls, .uring_tls, .wss, .uring_wss => unreachable,
         };
     }
 
@@ -65,11 +75,11 @@ const Node = struct {
         io: Io,
         connections: *Io.Group,
         stream: Io.net.Stream,
-        transport: rpc.IoDriver.Transport,
+        transport: rpc.Transport,
     ) !u16 {
         return switch (node.driver) {
-            .websocket => rpc.IoDriver.attach_over(&node.vat, io, connections, stream, transport),
-            .uring_websocket => if (builtin.os.tag == .linux) node.uring.attach_over(io, stream, transport) else unreachable,
+            .websocket, .tls, .wss => rpc.IoDriver.attach_over(&node.vat, io, connections, stream, transport),
+            .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) node.uring.attach_over(io, stream, transport) else unreachable,
             .io, .uring => unreachable,
         };
     }
@@ -77,11 +87,11 @@ const Node = struct {
     /// Ends what runs the vat. The uring loop must be told to stop; the
     /// `std.Io` actor stops when its group is canceled.
     fn stop(node: *Node, io: Io) void {
-        if (builtin.os.tag == .linux and (node.driver == .uring or node.driver == .uring_websocket)) node.uring.shutdown(io);
+        if (builtin.os.tag == .linux and on_uring(node.driver)) node.uring.shutdown(io);
     }
 
     fn deinit(node: *Node) void {
-        if (builtin.os.tag == .linux and (node.driver == .uring or node.driver == .uring_websocket)) node.uring.deinit();
+        if (builtin.os.tag == .linux and on_uring(node.driver)) node.uring.deinit();
         node.vat.deinit();
     }
 };
@@ -115,6 +125,8 @@ const Pair = struct {
     connections: Io.Group = .init,
     client_session: u16 = 0,
     server_session: u16 = 0,
+    /// Between the vats over TLS.
+    proxy: TlsProxy = undefined,
 
     /// Small enough that the uring driver can register every slot under
     /// the default 8 MiB memory-lock limit.
@@ -140,21 +152,38 @@ const Pair = struct {
         // Otherwise the actors run on after the test's frame is gone.
         errdefer pair.deinit(io);
         const a, const b = try loopback(io);
-        if (driver == .websocket or driver == .uring_websocket) {
-            const server: rpc.IoDriver.Transport = .{ .websocket = .server };
-            const client: rpc.IoDriver.Transport = .{ .websocket = .{ .client = .{ .host = "localhost" } } };
-            // On io_uring the handshakes run in the attaching task, so the
-            // server's runs alongside the client's.
-            var accepted = try io.concurrent(Node.attach_over, .{ &pair.server, io, &pair.connections, b, server });
-            pair.client_session = pair.client.attach_over(io, &pair.connections, a, client) catch |err| {
-                _ = accepted.cancel(io) catch {};
-                return err;
-            };
-            pair.server_session = try accepted.await(io);
-            return;
+        var server: rpc.Transport = .{ .websocket = .server };
+        var client: rpc.Transport = .{ .websocket = .{ .client = .{ .host = "localhost" } } };
+        var server_end = b;
+        switch (driver) {
+            .io, .uring => {
+                pair.server_session = try pair.server.attach(io, &pair.connections, b);
+                pair.client_session = try pair.client.attach(io, &pair.connections, a);
+                return;
+            },
+            .websocket, .uring_websocket => {},
+            .tls, .uring_tls, .wss, .uring_wss => {
+                // The client's TLS ends at the proxy, which carries what
+                // is inside to the server.
+                const c, const d = try loopback(io);
+                pair.proxy.init(io, b, c, .close_notify);
+                try pair.connections.concurrent(io, TlsProxy.run, .{ &pair.proxy, io, &pair.connections });
+                server_end = d;
+                client.tls = TlsPeer.tls_client;
+                if (driver == .tls or driver == .uring_tls) {
+                    server = .{};
+                    client.websocket = null;
+                }
+            },
         }
-        pair.server_session = try pair.server.attach(io, &pair.connections, b);
-        pair.client_session = try pair.client.attach(io, &pair.connections, a);
+        // On io_uring the handshakes run in the attaching task, so the
+        // server's runs alongside the client's.
+        var accepted = try io.concurrent(Node.attach_over, .{ &pair.server, io, &pair.connections, server_end, server });
+        pair.client_session = pair.client.attach_over(io, &pair.connections, a, client) catch |err| {
+            _ = accepted.cancel(io) catch {};
+            return err;
+        };
+        pair.server_session = try accepted.await(io);
     }
 
     fn deinit(pair: *Pair, io: Io) void {
@@ -4767,8 +4796,8 @@ fn test_callback_stall_ends_with_shutdown(driver: Driver) !void {
     defer r.deinit(io);
     try stall_on_callbacks(io, &r);
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&r.raw.node.vat, io),
-        .uring, .uring_websocket => r.raw.node.stop(io),
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&r.raw.node.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => r.raw.node.stop(io),
     }
     try r.raw.actors.await(io);
     try r.raw.connections.await(io);
@@ -4830,7 +4859,7 @@ fn test_violation_among_held_calls_aborts(driver: Driver) !void {
 /// Review follow-up 5: shutting a std.Io vat down ends its connections'
 /// writers, so its tasks finish without being canceled.
 fn test_shutdown_ends_writers(driver: Driver) !void {
-    if (driver != .io and driver != .websocket) return;
+    if (on_uring(driver)) return;
     const io = testing.io;
     var count: Counter = .init(0);
     var impl: TestInterfaceImpl = .{ .call_count = &count };
@@ -6175,8 +6204,8 @@ fn test_shutdown_ends_waits(driver: Driver) !void {
     defer promise.deinit(io);
     while ((try pair.server.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&pair.server.vat, io),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&pair.server.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
     }
     var done: std.atomic.Value(bool) = .init(false);
     var watcher = try io.concurrent(await_group, .{ io, &impl.tasks, &done });
@@ -6200,8 +6229,8 @@ fn test_send_after_shutdown(driver: Driver) !void {
     defer pair.deinit(io);
     defer impl.deinit();
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&pair.client.vat, io),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&pair.client.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
     }
     // Until the actor applied it.
     while (true) {
@@ -6879,8 +6908,8 @@ fn test_shutdown_fails_deferred_local_call(driver: Driver) !void {
     defer promise.deinit(io);
     while ((try pair.client.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&pair.client.vat, io),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&pair.client.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
     }
     var failed: std.atomic.Value(bool) = .init(false);
     var waiter = try io.concurrent(wait_flag, .{ io, &promise, &failed });
@@ -7709,8 +7738,8 @@ fn test_defer_then_fail(driver: Driver) !void {
     try testing.expectEqual(0, (try pair.server.vat.sync(io)).deferred);
     // The server vat shuts down while the client still holds the promise.
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&pair.server.vat, io),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&pair.server.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
     }
     try testing.expectEqual(1, impl.calls);
 }
@@ -7938,15 +7967,15 @@ fn test_local_call_after_shutdown(driver: Driver) !void {
     defer client.raw.release(io);
     // The actor has not started: it applies the shutdown, then the call.
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&node.vat, io),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&node.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
     }
     var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
-        .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
+        .io, .websocket, .tls, .wss => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
     }
     try actors.await(io);
     try testing.expectEqual(0, impl.count);
@@ -7973,8 +8002,8 @@ fn test_attach_racing_shutdown(driver: Driver) !void {
     defer connections.cancel(io);
     // The actor has not started: it applies the shutdown, then the open.
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&node.vat, io),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&node.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
     }
     const session = node.attach(io, &connections, b) catch |err| {
         // A driver that opens on the actor may refuse it at once.
@@ -7987,8 +8016,8 @@ fn test_attach_racing_shutdown(driver: Driver) !void {
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
-        .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
+        .io, .websocket, .tls, .wss => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
     }
     try actors.await(io);
     try wait_bounded(io, &promise);
@@ -8057,8 +8086,8 @@ fn test_local_promise_call_after_shutdown(driver: Driver) !void {
     if (driver == .uring) if (builtin.os.tag == .linux) try node.uring.init(&node.vat, testing.allocator) else unreachable;
     defer node.deinit();
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&node.vat, io),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&node.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
     }
     const p = try rpc.new_promise(TestInterface.Client, &node.vat);
     defer p.client.raw.release(io);
@@ -8066,8 +8095,8 @@ fn test_local_promise_call_after_shutdown(driver: Driver) !void {
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
-        .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
+        .io, .websocket, .tls, .wss => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
     }
     try actors.await(io);
     try testing.expectError(error.Disconnected, promise.wait(io));
@@ -10188,11 +10217,11 @@ fn test_shutdown_after_abort(driver: Driver) !void {
     }
     var done: std.atomic.Value(bool) = .init(false);
     const group = switch (driver) {
-        .io, .websocket => group: {
+        .io, .websocket, .tls, .wss => group: {
             rpc.IoDriver.shutdown(vat, io);
             break :group &raw.connections;
         },
-        .uring, .uring_websocket => group: {
+        .uring, .uring_websocket, .uring_tls, .uring_wss => group: {
             raw.node.stop(io);
             break :group &raw.actors;
         },
@@ -10235,8 +10264,8 @@ fn test_attach_after_shutdown(driver: Driver) !void {
     var first = try raw.next_return(0);
     first.deinit();
     switch (driver) {
-        .io, .websocket => rpc.IoDriver.shutdown(&raw.node.vat, io),
-        .uring, .uring_websocket => raw.node.stop(io),
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(&raw.node.vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => raw.node.stop(io),
     }
     // The peer sees the vat's end.
     while (try raw.next()) |m| {
@@ -10975,8 +11004,8 @@ fn test_attach_or_refuse(driver: Driver) !void {
     const c, const d = try loopback(io);
     defer c.close(io);
     const refused = switch (driver) {
-        .io, .websocket => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, d, .{}),
-        .uring, .uring_websocket => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, d, .{}) else unreachable,
+        .io, .websocket, .tls, .wss => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, d, .{}),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, d, .{}) else unreachable,
     };
     try testing.expectError(error.Overloaded, refused);
     d.close(io);
@@ -10986,8 +11015,8 @@ fn test_attach_or_refuse(driver: Driver) !void {
         const e, const f = try loopback(io);
         defer e.close(io);
         const attached = switch (driver) {
-            .io, .websocket => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, f, .{}),
-            .uring, .uring_websocket => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, f, .{}) else unreachable,
+            .io, .websocket, .tls, .wss => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, f, .{}),
+            .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, f, .{}) else unreachable,
         };
         if (attached) |_| return else |err| {
             try testing.expectEqual(error.Overloaded, err);
@@ -11776,8 +11805,8 @@ test "a deferred call's set_pipeline queued behind a shutdown is dropped" {
         while (!gate.in.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
         // The actor is in `foo`: these two queue in this order.
         switch (driver) {
-            .io, .websocket => rpc.IoDriver.shutdown(vat, io),
-            .uring, .uring_websocket => if (builtin.os.tag == .linux) chain.nodes[0].uring.shutdown(io) else unreachable,
+            .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(vat, io),
+            .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) chain.nodes[0].uring.shutdown(io) else unreachable,
         }
         d.set_pipeline(io);
         gate.go.store(true, .release);
@@ -12649,27 +12678,36 @@ test "a server refuses an upgrade to another WebSocket version, as C++" {
     }
 }
 
+/// Tests of a `Pair` alone, which the drivers of other transports join
+/// over them.
+const pair_tests = .{
+    test_basic,
+    test_pipelining,
+    test_large_messages,
+    test_release,
+    test_retainandrelease,
+    test_embargo,
+    test_embargo_error,
+    test_promise_resolve,
+    test_method_throws_exception,
+    test_dropping_capability_during_call,
+    test_tail_call_cancel,
+    test_cancel,
+    test_streaming_over_rpc,
+    test_streaming_survives_dropped_client,
+    test_shutdown_ends_writers,
+};
+
 test "calls run over WebSocket" {
-    // Tests of a `Pair` alone, which `Driver.websocket` joins over
-    // WebSocket.
-    const tests = .{
-        test_basic,
-        test_pipelining,
-        test_large_messages,
-        test_release,
-        test_retainandrelease,
-        test_embargo,
-        test_embargo_error,
-        test_promise_resolve,
-        test_method_throws_exception,
-        test_dropping_capability_during_call,
-        test_tail_call_cancel,
-        test_cancel,
-        test_streaming_over_rpc,
-        test_streaming_survives_dropped_client,
-        test_shutdown_ends_writers,
-    };
-    for (ws_drivers) |driver| inline for (tests) |run| try run(driver);
+    for (ws_drivers) |driver| inline for (pair_tests) |run| try run(driver);
+}
+
+test "calls run over TLS, and WebSocket over TLS" {
+    const tls_drivers: []const Driver = if (builtin.os.tag == .linux)
+        &.{ .tls, .wss, .uring_tls, .uring_wss }
+    else
+        &.{ .tls, .wss };
+    for (tls_drivers) |driver| inline for (pair_tests) |run| try run(driver);
 }
 
 /// A hand-driven WebSocket client of a vat's server end.
@@ -12867,3 +12905,353 @@ test "masking matches a byte at a time at every offset and length" {
         try testing.expectEqualSlices(u8, bytes[len..], got[len..]);
     };
 }
+
+// TLS, as kj's TlsContext serves it to a client.
+
+/// The server end of TLS 1.3, as much of one as the std library's client
+/// needs, which has no server: x25519, ChaCha20-Poly1305, and a
+/// self-signed P-256 certificate for localhost, which the client takes
+/// unchecked.
+const TlsPeer = struct {
+    stream: Io.net.Stream,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    /// What the client writes, and what this end writes, once the
+    /// handshake is done.
+    in: Keys,
+    out: Keys,
+    read_buffer: [tls.max_ciphertext_record_len]u8,
+    write_buffer: [tls.max_ciphertext_record_len]u8,
+    /// The two directions run in tasks of their own: each has its buffers.
+    opened: [tls.max_ciphertext_len]u8,
+    inner: [tls.max_ciphertext_len]u8,
+    sealed: [tls.max_ciphertext_len]u8,
+
+    const tls = std.crypto.tls;
+    const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+    const Hash = std.crypto.hash.sha2.Sha256;
+    const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+    const X25519 = std.crypto.dh.X25519;
+
+    /// What a client of this peer sets as its `Transport.tls`.
+    const tls_client: rpc.Transport.Tls = .{ .host = .no_verification, .ca = .no_verification };
+    const transport: rpc.Transport = .{ .tls = tls_client };
+
+    /// A self-signed certificate for localhost, until 2126, and its key.
+    const certificate = hex(
+        "308201963082013ba00302010202147e6bbe8f4dc97c4090064c55867d322f62459f06300a06082a" ++
+            "8648ce3d04030230143112301006035504030c096c6f63616c686f73743020170d32363132323230" ++
+            "39323133355a180f32313236313132383039323133355a30143112301006035504030c096c6f6361" ++
+            "6c686f73743059301306072a8648ce3d020106082a8648ce3d030107034200047343aaf9bab3d2c8" ++
+            "2a3b42ebf5401e38b20408534fbb7713b89dc93708fd8210570e29726a738ff5008d0351d616b345" ++
+            "74b283e99a5c4b8aade846517684a462a3693067301d0603551d0e041604140dd48311b12c7164f0" ++
+            "86e2e0920c5e964bf41f04301f0603551d230418301680140dd48311b12c7164f086e2e0920c5e96" ++
+            "4bf41f04300f0603551d130101ff040530030101ff30140603551d11040d300b82096c6f63616c68" ++
+            "6f7374300a06082a8648ce3d0403020349003046022100e70c17c7d27922019074e4af6170bbf0a2" ++
+            "458239b33469f22f2022c2ebfd1ca9022100fb91cb6215d5d2829d25806c24c08b3af7389a4fe1d2" ++
+            "3ead4140cae53a789823",
+    );
+    const secret_key = hex("05ee7b1c8a010e2bebf5fd780d3495bc882adbfef9e7e8e628adadb3cfbd4cc7");
+
+    fn hex(comptime digits: []const u8) [digits.len / 2]u8 {
+        comptime {
+            @setEvalBranchQuota(10 * digits.len);
+            var bytes: [digits.len / 2]u8 = undefined;
+            _ = std.fmt.hexToBytes(&bytes, digits) catch unreachable;
+            return bytes;
+        }
+    }
+
+    /// One direction's traffic keys, and the sequence number of its next
+    /// record.
+    const Keys = struct {
+        key: [Aead.key_length]u8,
+        iv: [Aead.nonce_length]u8,
+        sequence: u64 = 0,
+
+        fn init(secret: [Hash.digest_length]u8) Keys {
+            return .{
+                .key = tls.hkdfExpandLabel(Hkdf, secret, "key", "", Aead.key_length),
+                .iv = tls.hkdfExpandLabel(Hkdf, secret, "iv", "", Aead.nonce_length),
+            };
+        }
+
+        /// The next record's nonce.
+        fn next(keys: *Keys) [Aead.nonce_length]u8 {
+            var nonce = keys.iv;
+            var sequence: [8]u8 = undefined;
+            std.mem.writeInt(u64, &sequence, keys.sequence, .big);
+            for (nonce[nonce.len - 8 ..], sequence) |*b, s| b.* ^= s;
+            keys.sequence += 1;
+            return nonce;
+        }
+    };
+
+    fn init(peer: *TlsPeer, io: Io, stream: Io.net.Stream) void {
+        peer.stream = stream;
+        peer.reader = stream.reader(io, &peer.read_buffer);
+        peer.writer = stream.writer(io, &peer.write_buffer);
+    }
+
+    /// Runs the server's side of the handshake.
+    fn handshake(peer: *TlsPeer, io: Io) !void {
+        var transcript: Hash = .init(.{});
+        const r = &peer.reader.interface;
+        const header = (try r.takeArray(tls.record_header_len)).*;
+        if (header[0] != @backingInt(tls.ContentType.handshake)) return error.TlsUnexpectedMessage;
+        const hello = try r.take(std.mem.readInt(u16, header[3..5], .big));
+        transcript.update(hello);
+        // The client's session id and x25519 share are all this end needs.
+        var fields: Io.Reader = .fixed(hello);
+        try fields.discardAll(4 + 2 + 32);
+        var session_id: [32]u8 = undefined;
+        const session_id_len = try fields.takeByte();
+        try fields.readSliceAll(session_id[0..session_id_len]);
+        try fields.discardAll(try fields.takeInt(u16, .big));
+        try fields.discardAll(try fields.takeByte());
+        var extensions: Io.Reader = .fixed(try fields.take(try fields.takeInt(u16, .big)));
+        var client_share: ?[X25519.public_length]u8 = null;
+        while (extensions.bufferedLen() > 0) {
+            const kind = try extensions.takeInt(u16, .big);
+            const body = try extensions.take(try extensions.takeInt(u16, .big));
+            if (kind != @backingInt(tls.ExtensionType.key_share)) continue;
+            var shares: Io.Reader = .fixed(body[2..]);
+            while (shares.bufferedLen() > 0) {
+                const group = try shares.takeInt(u16, .big);
+                const key = try shares.take(try shares.takeInt(u16, .big));
+                if (group != @backingInt(tls.NamedGroup.x25519)) continue;
+                client_share = key[0..X25519.public_length].*;
+            }
+        }
+        var secret: [X25519.secret_length]u8 = undefined;
+        io.random(&secret);
+        const shared = try X25519.scalarmult(secret, client_share orelse return error.TlsIllegalParameter);
+
+        var random: [32]u8 = undefined;
+        io.random(&random);
+        var server_hello_bytes: [128]u8 = undefined;
+        var w: Io.Writer = .fixed(&server_hello_bytes);
+        try w.writeAll(&.{ @backingInt(tls.HandshakeType.server_hello), 0, 0, 0, 3, 3 });
+        try w.writeAll(&random);
+        try w.writeByte(session_id_len);
+        try w.writeAll(session_id[0..session_id_len]);
+        try w.writeInt(u16, @backingInt(tls.CipherSuite.CHACHA20_POLY1305_SHA256), .big);
+        try w.writeByte(0);
+        try w.writeInt(u16, 6 + 8 + X25519.public_length, .big);
+        try w.writeInt(u16, @backingInt(tls.ExtensionType.supported_versions), .big);
+        try w.writeInt(u16, 2, .big);
+        try w.writeInt(u16, @backingInt(tls.ProtocolVersion.tls_1_3), .big);
+        try w.writeInt(u16, @backingInt(tls.ExtensionType.key_share), .big);
+        try w.writeInt(u16, 4 + X25519.public_length, .big);
+        try w.writeInt(u16, @backingInt(tls.NamedGroup.x25519), .big);
+        try w.writeInt(u16, X25519.public_length, .big);
+        try w.writeAll(&X25519.recoverPublicKey(secret));
+        const server_hello = w.buffered();
+        std.mem.writeInt(u24, server_hello[1..4], @intCast(server_hello.len - 4), .big);
+        transcript.update(server_hello);
+        try peer.write_clear(.handshake, server_hello);
+        // The std client switches to the handshake's keys only here.
+        try peer.write_clear(.change_cipher_spec, &.{1});
+
+        const zeroes: [Hash.digest_length]u8 = @splat(0);
+        const empty = tls.emptyHash(Hash);
+        const early_secret = Hkdf.extract(&.{0}, &zeroes);
+        const early_derived = tls.hkdfExpandLabel(Hkdf, early_secret, "derived", &empty, Hash.digest_length);
+        const handshake_secret = Hkdf.extract(&early_derived, &shared);
+        const derived = tls.hkdfExpandLabel(Hkdf, handshake_secret, "derived", &empty, Hash.digest_length);
+        const master_secret = Hkdf.extract(&derived, &zeroes);
+        const hello_hash = transcript.peek();
+        const server_secret =
+            tls.hkdfExpandLabel(Hkdf, handshake_secret, "s hs traffic", &hello_hash, Hash.digest_length);
+        var keys: Keys = .init(server_secret);
+
+        const extensions_none = [_]u8{ @backingInt(tls.HandshakeType.encrypted_extensions), 0, 0, 2, 0, 0 };
+        transcript.update(&extensions_none);
+        try peer.write_sealed(&keys, .handshake, &extensions_none);
+
+        const certificate_message = .{@backingInt(tls.HandshakeType.certificate)} ++
+            tls.int(u24, 1 + 3 + 3 + certificate.len + 2) ++ .{0} ++
+            tls.int(u24, 3 + certificate.len + 2) ++ tls.int(u24, certificate.len) ++
+            certificate ++ tls.int(u16, 0);
+        transcript.update(&certificate_message);
+        try peer.write_sealed(&keys, .handshake, &certificate_message);
+
+        const pad: [64]u8 = @splat(' ');
+        const signed = pad ++ "TLS 1.3, server CertificateVerify\x00".* ++ transcript.peek();
+        const key_pair: Ecdsa.KeyPair = try .fromSecretKey(try .fromBytes(secret_key));
+        var der: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
+        const signature = (try key_pair.sign(&signed, null)).toDer(&der);
+        var verify_bytes: [8 + der.len]u8 = undefined;
+        var verify: Io.Writer = .fixed(&verify_bytes);
+        try verify.writeByte(@backingInt(tls.HandshakeType.certificate_verify));
+        try verify.writeInt(u24, @intCast(4 + signature.len), .big);
+        try verify.writeInt(u16, @backingInt(tls.SignatureScheme.ecdsa_secp256r1_sha256), .big);
+        try verify.writeInt(u16, @intCast(signature.len), .big);
+        try verify.writeAll(signature);
+        transcript.update(verify.buffered());
+        try peer.write_sealed(&keys, .handshake, verify.buffered());
+
+        const finished_key = tls.hkdfExpandLabel(Hkdf, server_secret, "finished", "", Hmac.key_length);
+        const finished = .{@backingInt(tls.HandshakeType.finished)} ++
+            tls.int(u24, Hmac.mac_length) ++ tls.hmac(Hmac, &transcript.peek(), finished_key);
+        transcript.update(&finished);
+        try peer.write_sealed(&keys, .handshake, &finished);
+        try peer.writer.interface.flush();
+
+        const traffic_hash = transcript.peek();
+        const c_ap = tls.hkdfExpandLabel(Hkdf, master_secret, "c ap traffic", &traffic_hash, Hash.digest_length);
+        const s_ap = tls.hkdfExpandLabel(Hkdf, master_secret, "s ap traffic", &traffic_hash, Hash.digest_length);
+        peer.in = .init(c_ap);
+        peer.out = .init(s_ap);
+        // The client's ChangeCipherSpec, then its Finished, which this end
+        // takes unchecked.
+        while (true) {
+            const record = (try r.takeArray(tls.record_header_len)).*;
+            try r.discardAll(std.mem.readInt(u16, record[3..5], .big));
+            if (record[0] == @backingInt(tls.ContentType.application_data)) break;
+        }
+    }
+
+    fn write_clear(peer: *TlsPeer, kind: tls.ContentType, bytes: []const u8) !void {
+        const w = &peer.writer.interface;
+        try w.writeAll(&(.{@backingInt(kind)} ++ tls.int(u16, 0x0303)));
+        try w.writeInt(u16, @intCast(bytes.len), .big);
+        try w.writeAll(bytes);
+    }
+
+    /// Writes `bytes` as one record of `kind`, encrypted with `keys`.
+    fn write_sealed(peer: *TlsPeer, keys: *Keys, kind: tls.ContentType, bytes: []const u8) !void {
+        assert(bytes.len <= tls.max_ciphertext_inner_record_len);
+        const inner = peer.inner[0 .. bytes.len + 1];
+        @memcpy(inner[0..bytes.len], bytes);
+        inner[bytes.len] = @backingInt(kind);
+        var header: [tls.record_header_len]u8 = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, 0 };
+        std.mem.writeInt(u16, header[3..5], @intCast(inner.len + Aead.tag_length), .big);
+        const sealed = peer.sealed[0..inner.len];
+        var tag: [Aead.tag_length]u8 = undefined;
+        Aead.encrypt(sealed, &tag, inner, &header, keys.next(), keys.key);
+        const w = &peer.writer.interface;
+        try w.writeAll(&header);
+        try w.writeAll(sealed);
+        try w.writeAll(&tag);
+    }
+
+    /// The next application data the client sent, or null after its
+    /// close_notify.
+    fn read(peer: *TlsPeer) !?[]const u8 {
+        const r = &peer.reader.interface;
+        while (true) {
+            const header = (try r.takeArray(tls.record_header_len)).*;
+            const record = try r.take(std.mem.readInt(u16, header[3..5], .big));
+            if (record.len < Aead.tag_length) return error.TlsRecordOverflow;
+            const n = record.len - Aead.tag_length;
+            const plain = peer.opened[0..n];
+            const tag = record[n..][0..Aead.tag_length].*;
+            try Aead.decrypt(plain, record[0..n], tag, &header, peer.in.next(), peer.in.key);
+            const inner = std.mem.trimEnd(u8, plain, "\x00");
+            if (inner.len == 0) return error.TlsDecodeError;
+            const content = inner[0 .. inner.len - 1];
+            switch (@as(tls.ContentType, @fromBackingInt(inner[inner.len - 1]))) {
+                .application_data => return content,
+                .alert => return if (std.mem.eql(u8, content, &tls.close_notify_alert)) null else error.TlsAlert,
+                else => {},
+            }
+        }
+    }
+
+    /// Sends `bytes` to the client.
+    fn write(peer: *TlsPeer, bytes: []const u8) !void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            const n = @min(rest.len, tls.max_ciphertext_inner_record_len);
+            try peer.write_sealed(&peer.out, .application_data, rest[0..n]);
+            rest = rest[n..];
+        }
+        try peer.writer.interface.flush();
+    }
+
+    fn close_notify(peer: *TlsPeer) !void {
+        try peer.write_sealed(&peer.out, .alert, &tls.close_notify_alert);
+        try peer.writer.interface.flush();
+    }
+};
+
+/// Ends a client's TLS, and carries what is inside to and from `plain`:
+/// what the client sends, until its close_notify or its hang-up, which
+/// end what goes to `plain`; and what `plain` sends, until its hang-up,
+/// which ends what goes to the client, after a close_notify unless
+/// `ending` is `.truncate`.
+const TlsProxy = struct {
+    peer: TlsPeer,
+    plain: Io.net.Stream,
+    ending: enum { close_notify, truncate },
+    /// The directions still carried: the last to end closes both streams.
+    running: std.atomic.Value(u8),
+
+    fn init(
+        proxy: *TlsProxy,
+        io: Io,
+        stream: Io.net.Stream,
+        plain: Io.net.Stream,
+        ending: @FieldType(TlsProxy, "ending"),
+    ) void {
+        proxy.peer.init(io, stream);
+        proxy.plain = plain;
+        proxy.ending = ending;
+        proxy.running = .init(2);
+    }
+
+    /// Runs the handshake, then carries both directions, the other in a
+    /// task of `group`.
+    fn run(proxy: *TlsProxy, io: Io, group: *Io.Group) void {
+        proxy.peer.handshake(io) catch {
+            proxy.close(io);
+            return;
+        };
+        group.concurrent(io, down, .{ proxy, io }) catch {
+            proxy.close(io);
+            return;
+        };
+        proxy.up(io);
+    }
+
+    /// From the client to `plain`.
+    fn up(proxy: *TlsProxy, io: Io) void {
+        var buffer: [4096]u8 = undefined;
+        var w = proxy.plain.writer(io, &buffer);
+        while (true) {
+            const bytes = (proxy.peer.read() catch break) orelse break;
+            w.interface.writeAll(bytes) catch break;
+            w.interface.flush() catch break;
+        }
+        proxy.plain.shutdown(io, .send) catch {};
+        proxy.done(io);
+    }
+
+    /// From `plain` to the client.
+    fn down(proxy: *TlsProxy, io: Io) void {
+        var buffer: [tls_record_bytes]u8 = undefined;
+        var r = proxy.plain.reader(io, &buffer);
+        while (true) {
+            const bytes = r.interface.peekGreedy(1) catch break;
+            proxy.peer.write(bytes) catch break;
+            r.interface.toss(bytes.len);
+        }
+        if (proxy.ending == .close_notify) proxy.peer.close_notify() catch {};
+        proxy.peer.stream.shutdown(io, .send) catch {};
+        proxy.done(io);
+    }
+
+    const tls_record_bytes = std.crypto.tls.max_ciphertext_inner_record_len;
+
+    fn done(proxy: *TlsProxy, io: Io) void {
+        if (proxy.running.fetchSub(1, .acq_rel) == 1) proxy.close(io);
+    }
+
+    fn close(proxy: *TlsProxy, io: Io) void {
+        proxy.peer.stream.close(io);
+        proxy.plain.close(io);
+    }
+};
