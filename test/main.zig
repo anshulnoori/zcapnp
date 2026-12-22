@@ -945,6 +945,20 @@ test "limits: canonicalize charges an empty-struct list once" {
     try testing.expectEqualSlices(u8, bytes[8..], canonical);
 }
 
+// C++ `isCanonical` asks only for segment 1, and `tryGetSegment` treats
+// an empty segment as absent (message.c++, arena.c++).
+test "an empty second segment leaves a message canonical, as in C++" {
+    const bytes = [_]u8{
+        1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // two segments: 2 and 0 words
+        0,  0, 0, 0, 1, 0, 0, 0, // root: a struct of one data word
+        42, 0, 0, 0, 0, 0, 0, 0,
+    };
+    var r: std.Io.Reader = .fixed(&bytes);
+    var msg = try capnp.read_message(gpa, &r, .{});
+    defer msg.deinit();
+    try testing.expect(try msg.reader.is_canonical(gpa));
+}
+
 fn expect_zero_after_root(mb: *capnp.MessageBuilder) !void {
     for (0..mb.segment_count()) |s| {
         const seg = mb.segment(s);

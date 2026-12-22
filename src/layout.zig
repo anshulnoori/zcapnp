@@ -284,8 +284,11 @@ pub const MessageReader = struct {
 
     /// Whether the message is in canonical form: one segment holding exactly
     /// what `canonicalize` makes of its root. Malformed messages are not.
+    /// As in C++, which asks only for segment 1 and treats an empty segment
+    /// as absent, an empty second segment does not count.
     pub fn is_canonical(self: *MessageReader, allocator: Allocator) Allocator.Error!bool {
-        if (self.segments.len != 1) return false;
+        if (self.segments.len == 0) return false;
+        if (self.segments.len > 1 and self.segments[1].len != 0) return false;
         const c = canonicalize(allocator, self.root()) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
