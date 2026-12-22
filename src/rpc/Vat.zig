@@ -2733,10 +2733,18 @@ pub const RawRequest = struct {
     /// the capability it leaves through has room for more, or once the call
     /// ended when it runs in this vat. Fails when it failed, or when an
     /// earlier stream call through the same capability did.
+    ///
+    /// From a server method of the same vat, which runs on the actor that
+    /// moves the window, it returns once the call is queued, without
+    /// waiting for flow control, which would wait for the actor itself. A
+    /// failure then shows on a later call through the capability, and a
+    /// method that sends faster than the window drains gets `Overloaded`
+    /// once the vat's slots or promises run out.
     pub fn send_stream(self: RawRequest, io: Io) Error!void {
         const vat = self.vat;
         var promise = try self.start(io, true);
         defer promise.deinit(io);
+        if (vat.in_method()) return;
         const p = &vat.promises[promise.handle.index];
         try p.ready.wait(io);
         return switch (p.stream.outcome) {

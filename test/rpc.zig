@@ -8832,3 +8832,60 @@ fn test_stream_call_outlives_its_capability(driver: Driver) !void {
 test "a stream call outlives the capability it was sent on" {
     for (drivers) |driver| try test_stream_call_outlives_its_capability(driver);
 }
+
+/// Forwards a stream call to `target` from inside its method, as a stream
+/// proxy does.
+const StreamForwarder = struct {
+    pub const partial = true;
+    io: Io,
+    target: rpc.Client,
+    outcome: ?anyerror = null,
+
+    pub fn finish_stream(self: *StreamForwarder, call: rpc.Call(Streaming.Methods.finish_stream)) rpc.Error!void {
+        _ = call;
+        var request = try (Streaming.Client{ .raw = self.target }).do_stream_i(self.io);
+        (try request.params()).set_i(1);
+        request.send_stream(self.io) catch |err| {
+            self.outcome = err;
+            request.deinit(self.io);
+            return;
+        };
+        self.outcome = error.Sent;
+    }
+};
+
+/// Waits for `promise` to settle, at most five seconds.
+fn wait_bounded(io: Io, promise: anytype) !void {
+    const event = &promise.raw.vat.promises[promise.raw.handle.index].event;
+    event.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.PromiseNeverSettled,
+        else => |e| return e,
+    };
+}
+
+// A server method runs on the actor that moves a stream's window: a stream
+// call it sends is queued without waiting for the window, where waiting
+// would hang the vat.
+fn test_stream_send_in_method(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var sink: TestStreamingImpl = .{};
+    const target = try vat.local_client(io, rpc.Server.of(Streaming, &sink));
+    defer target.release(io);
+    var forwarder: StreamForwarder = .{ .io = io, .target = target };
+    const front: Streaming.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(Streaming, &forwarder)) };
+    defer front.raw.release(io);
+    var promise = try (try front.finish_stream(io)).send(io);
+    defer promise.deinit(io);
+    try wait_bounded(io, &promise);
+    try testing.expectEqual(error.Sent, forwarder.outcome.?);
+    _ = try vat.sync(io);
+    try testing.expectEqual(1, sink.i_sum);
+    sink.fulfill(io);
+}
+
+test "a stream call sent from a server method does not wait for its window" {
+    for (drivers) |driver| try test_stream_send_in_method(driver);
+}
