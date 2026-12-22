@@ -24,7 +24,8 @@ zig fmt --check src test
 
 zig test --dep capnp -Mroot=test/main.zig -Mcapnp=src/capnp.zig
 zig test --dep capnp -Mroot=test/conformance.zig -Mcapnp=src/capnp.zig
-zig test --dep capnp --dep test_schema -Mroot=test/rpc.zig \
+# A failing RPC test can hang instead of failing: bound it.
+timeout 900 zig test --dep capnp --dep test_schema -Mroot=test/rpc.zig \
   --dep capnp -Mtest_schema=test/gen/test.capnp.zig -Mcapnp=src/capnp.zig
 
 # The C++ implementation must decode what this one wrote, one-word

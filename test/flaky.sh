@@ -30,7 +30,7 @@ build() {
 repeat() {
   local bin=$1 count=$2 label=$3
   for i in $(seq 1 "$count"); do
-    if ! "$bin" >"$tmp/out" 2>&1; then
+    if ! timeout 300 "$bin" >"$tmp/out" 2>&1; then
       echo "$label: failed on run $i of $count"
       cat "$tmp/out"
       exit 1
