@@ -284,8 +284,13 @@ const Unpacker = struct {
     /// Whether a byte of the message was read: see `Plain`.
     started: bool = false,
 
-    /// One byte, through the buffer when `r` has one.
-    fn take(u: *Unpacker) Io.Reader.Error!u8 {
+    /// One byte, through the buffer when `r` has one. Inlined, with the
+    /// buffered case first: it runs for every tag and count byte.
+    inline fn take(u: *Unpacker) Io.Reader.Error!u8 {
+        if (u.r.seek < u.r.end) {
+            u.r.seek += 1;
+            return u.r.buffer[u.r.seek - 1];
+        }
         if (u.r.buffer.len > 0) return u.r.takeByte();
         var byte: [1]u8 = undefined;
         try u.r.readSliceAll(&byte);
