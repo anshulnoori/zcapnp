@@ -9056,3 +9056,48 @@ fn test_local_server_in_method(driver: Driver) !void {
 test "local_server from a server method answers at once" {
     for (drivers) |driver| try test_local_server_in_method(driver);
 }
+
+/// Forwards three stream calls to `target` from inside its method.
+const StreamBurst = struct {
+    pub const partial = true;
+    io: Io,
+    target: rpc.Client,
+
+    pub fn finish_stream(self: *StreamBurst, call: rpc.Call(Streaming.Methods.finish_stream)) rpc.Error!void {
+        _ = call;
+        for ([_]u32{ 1, 2, 4 }) |i| {
+            var request = try (Streaming.Client{ .raw = self.target }).do_stream_i(self.io);
+            (try request.params()).set_i(i);
+            try request.send_stream(self.io);
+        }
+    }
+};
+
+// A stream call that a method sends to a busy server waits there, as the
+// sender's flow control would, and is not canceled with the promise the
+// method lets go of.
+fn test_stream_burst_in_method(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var sink: TestStreamingImpl = .{};
+    const target = try vat.local_client(io, rpc.Server.of(Streaming, &sink));
+    defer target.release(io);
+    var burst: StreamBurst = .{ .io = io, .target = target };
+    const front: Streaming.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(Streaming, &burst)) };
+    defer front.raw.release(io);
+    var promise = try (try front.finish_stream(io)).send(io);
+    defer promise.deinit(io);
+    try wait_bounded(io, &promise);
+    for (0..3) |_| {
+        try wait_running(io, vat, &sink);
+        sink.fulfill(io);
+    }
+    _ = try vat.sync(io);
+    try testing.expectEqual(7, sink.i_sum);
+}
+
+test "stream calls a server method sends all run" {
+    for (drivers) |driver| try test_stream_burst_in_method(driver);
+}

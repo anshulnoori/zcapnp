@@ -2348,10 +2348,12 @@ fn promise_new(vat: *Vat) ?u32 {
 
 /// The caller let go of promise `index`. A call still waiting unsent in
 /// this vat, which nothing else wants the result of, never runs, as in
-/// C++: the caller held one reference, and the waiting call the other.
+/// C++: the caller held one reference, and the waiting call the other. A
+/// stream call runs still: its sender lets go of it without waiting from
+/// a server method, where C++'s flow control would keep it.
 fn promise_drop(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
-    if (p.queue) |list| if (p.refs.load(.monotonic) == 2) {
+    if (p.queue) |list| if (p.refs.load(.monotonic) == 2 and !p.stream.sender) {
         var prev: u32 = none;
         var at = list.head;
         while (at != none) : (at = vat.next_of(at).*) {
