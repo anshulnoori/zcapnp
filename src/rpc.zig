@@ -250,8 +250,8 @@ pub fn Request(comptime M: type) type {
         /// fit its window, or, for a server in this vat, when the call ends.
         /// The call goes on if the sender is canceled meanwhile. Fails when
         /// the call failed, or an earlier stream call through the same
-        /// capability did. As with `send`, a request that could not be
-        /// sent is still the caller's.
+        /// capability did. Unlike `send`, it takes the request even when
+        /// it fails, which does not say whether the call went.
         pub fn send_stream(self: Self, io: Io) Error!void {
             if (comptime !is_stream(M)) {
                 @compileError(M.name ++ " is not a `-> stream` method; use `send`");

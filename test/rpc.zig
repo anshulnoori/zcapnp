@@ -8847,7 +8847,6 @@ const StreamForwarder = struct {
         (try request.params()).set_i(1);
         request.send_stream(self.io) catch |err| {
             self.outcome = err;
-            request.deinit(self.io);
             return;
         };
         self.outcome = error.Sent;
@@ -9100,4 +9099,72 @@ fn test_stream_burst_in_method(driver: Driver) !void {
 
 test "stream calls a server method sends all run" {
     for (drivers) |driver| try test_stream_burst_in_method(driver);
+}
+
+/// Holds promises until none is free, then sends a stream call from inside
+/// its method, which fails to start.
+const StreamOutOfPromises = struct {
+    io: Io,
+    target: TestInterface.Client,
+    stream: rpc.Client,
+    sent: [64]rpc.Promise(TestInterface.Methods.foo) = undefined,
+    count: u32 = 0,
+    failure: ?anyerror = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *StreamOutOfPromises, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        while (self.count < self.sent.len) {
+            const request = try self.target.foo(self.io);
+            self.sent[self.count] = request.send(self.io) catch {
+                request.deinit(self.io);
+                break;
+            };
+            self.count += 1;
+        }
+        var request = try (Streaming.Client{ .raw = self.stream }).do_stream_i(self.io);
+        (try request.params()).set_i(1);
+        // Sent or not, the request is no longer the caller's.
+        request.send_stream(self.io) catch |err| {
+            self.failure = err;
+        };
+        for (self.sent[0..self.count]) |*p| p.deinit(self.io);
+        try (try call.results()).set_x("done");
+    }
+};
+
+// `send_stream` takes its request whether it fails before or after the
+// call goes, since its caller cannot tell which.
+test "a stream request that fails to send is freed" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .calls_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var held: DeferFoo = .{};
+    const target: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &held)) };
+    defer target.raw.release(io);
+    var sink: TestStreamingImpl = .{};
+    const stream = try node.vat.local_client(io, rpc.Server.of(Streaming, &sink));
+    defer stream.release(io);
+    var impl: StreamOutOfPromises = .{ .io = io, .target = target, .stream = stream };
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    {
+        var promise = try (try client.foo(io)).send(io);
+        defer promise.deinit(io);
+        try wait_bounded(io, &promise);
+    }
+    try testing.expectEqual(error.Overloaded, impl.failure.?);
+    // The calls the method sent may reach `held` after its call returned.
+    for (0..5000) |_| {
+        try held.finish_all(io);
+        const u = try node.vat.sync(io);
+        if (u.deferred == 0 and u.slots == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.SlotsLeft;
 }

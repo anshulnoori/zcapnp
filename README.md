@@ -137,7 +137,10 @@ the capability's window has room: the stream calls in flight through it
 fit 64 KiB and half of `calls_max`, as C++'s flow control decides. A local
 server runs one stream call at a time, and later calls to it wait behind
 it. When a stream call fails, later stream calls through the capability
-fail too, and a local server fails every later call.
+fail too, and a local server fails every later call. `send_stream` takes
+its request even when it fails. From a server method, it returns once the
+call is queued, without waiting for the window, which would wait for the
+method itself; a proxy that forwards a stream should use a tail call.
 `rpc.new_promise(C, vat)` makes a promise capability and its resolver.
 Calls to the promise, local or from a peer it was passed to, wait until
 `resolve` or `reject` runs, then go to the resolution in order.
