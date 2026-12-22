@@ -11208,3 +11208,105 @@ test "params and results set from another message" {
         try testing.expectEqualStrings("copied", try (try response.results()).get_x());
     }
 }
+
+/// Calls itself again from each call until the vat closes, and keeps the
+/// promise of the last call it sent.
+const KeepLastCaller = struct {
+    io: Io,
+    me: TestInterface.Client = .{ .raw = .{} },
+    last: ?rpc.Promise(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *KeepLastCaller, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = call;
+        const request = try self.me.foo(self.io);
+        const promise = request.send(self.io) catch |err| {
+            request.deinit(self.io);
+            return err;
+        };
+        if (self.last) |*old| old.deinit(self.io);
+        self.last = promise;
+    }
+};
+
+/// Sends one call to `relay`, then shuts the vat down, from one method:
+/// both posts go to `later`, and the relay's own post lands behind the
+/// shutdown, so only the close's drain applies it.
+const Stopper = struct {
+    io: Io,
+    vat: *rpc.Vat,
+    relay: TestInterface.Client = .{ .raw = .{} },
+
+    pub const partial = true;
+
+    pub fn foo(self: *Stopper, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = call;
+        const request = try self.relay.foo(self.io);
+        var promise = request.send(self.io) catch |err| {
+            request.deinit(self.io);
+            return err;
+        };
+        promise.deinit(self.io);
+        // Both drivers' shutdown posts `.shutdown`.
+        rpc.IoDriver.shutdown(self.vat, self.io);
+    }
+};
+
+/// Forwards each call to `next`, from the method: one more generation of
+/// posts in `later`.
+const Hop = struct {
+    io: Io,
+    next: TestInterface.Client = .{ .raw = .{} },
+
+    pub const partial = true;
+
+    pub fn foo(self: *Hop, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = call;
+        const request = try self.next.foo(self.io);
+        var promise = request.send(self.io) catch |err| {
+            request.deinit(self.io);
+            return err;
+        };
+        promise.deinit(self.io);
+    }
+};
+
+// a call posted to `later` that is still there when the
+// inbox closes must be applied, and fail; dropped, its promise never settles.
+test "a call a method posted before shutdown still settles" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var node: Node = undefined;
+        var actors: Io.Group = .init;
+        try node.start(io, driver, Pair.options, &actors);
+        defer {
+            actors.cancel(io);
+            node.deinit();
+        }
+        var relay: KeepLastCaller = .{ .io = io };
+        relay.me = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &relay)) };
+        var stopper: Stopper = .{ .io = io, .vat = &node.vat, .relay = relay.me };
+        const stop_client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &stopper)) };
+        // Two hops first, so that the shutdown applies in the driver's own
+        // `apply_later` after a batch, not in `apply`'s.
+        var hop2: Hop = .{ .io = io, .next = stop_client };
+        const hop2_client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &hop2)) };
+        var hop1: Hop = .{ .io = io, .next = hop2_client };
+        const front: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &hop1)) };
+        var first = try (try front.foo(io)).send(io);
+        try actors.await(io);
+        _ = first.wait(io) catch {};
+        first.deinit(io);
+        var last = relay.last orelse return error.NoCallSent;
+        defer last.deinit(io);
+        wait_bounded(io, &last) catch |err| {
+            std.debug.print("{t}: the relay's posted call never settled\n", .{driver});
+            return err;
+        };
+        front.raw.release(io);
+        hop2_client.raw.release(io);
+        stop_client.raw.release(io);
+        relay.me.raw.release(io);
+    }
+}

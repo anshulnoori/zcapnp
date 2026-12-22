@@ -31,6 +31,8 @@ pub fn run(vat: *Vat) Io.Cancelable!void {
             // After the close, nothing posts to `later`: it drains.
             error.Closed => {
                 while (vat.later_count > 0) vat.apply_later();
+                // The drain can complete promises: wake their waiters.
+                vat.flush_wakes();
                 return;
             },
             error.Canceled => return error.Canceled,
