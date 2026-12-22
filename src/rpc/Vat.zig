@@ -11,6 +11,7 @@
 //! capnproto v1.1.0, and the comments in `rpc.capnp`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -3434,6 +3435,10 @@ fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
 /// so the end is posted under it too; but posting never waits there, as
 /// the actor, which alone makes room in the inbox, may wait for the lock.
 /// A full inbox is waited for without it. Any task.
+/// Tests only: runs in `end_deferred` right after it posted an end.
+pub var test_end_posted: if (builtin.is_test) ?*const fn () void else void =
+    if (builtin.is_test) null else {};
+
 fn end_deferred(
     vat: *Vat,
     io: Io,
@@ -3454,11 +3459,19 @@ fn end_deferred(
         // The promise is the deferred call's until the command is applied.
         p.result = result;
         if (failure) |f| p.failure = f;
+        // Cleared before the post: once the actor applies it, the entry may
+        // be freed and held by the next deferred call. The lock hides the
+        // zero from the other readers, `fail_deferred` and `dispatch`.
+        p.deferred_held.store(0, .release);
         const posted = if (vat.in_method()) posted: {
             vat.post_in_method(command) catch unreachable; // Not closed.
             break :posted true;
         } else (vat.inbox.putUncancelable(io, (&command)[0..1], 0) catch unreachable) == 1;
-        if (posted) p.deferred_held.store(0, .release) else p.result = none;
+        if (!posted) {
+            p.deferred_held.store(held_tag(h), .release);
+            p.result = none;
+        }
+        if (builtin.is_test and posted) if (test_end_posted) |hook| hook();
         vat.deferred_lock.unlock(io);
         if (vat.wake) |w| w.function(w.ctx);
         if (posted) return true;

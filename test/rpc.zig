@@ -12009,3 +12009,86 @@ test "results written before defer_return are freed once when the method then fa
         try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
     }
 }
+
+/// Defers its first call, and the call that reuses that call's promise.
+const ReusedDeferFoo = struct {
+    first: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+    reused: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+    index: u32 = std.math.maxInt(u32),
+
+    pub const partial = true;
+
+    pub fn foo(self: *ReusedDeferFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        if (self.first == null) {
+            self.index = call.ctx.promise.index;
+            self.first = call.defer_return();
+        } else if (call.ctx.promise.index == self.index) {
+            self.reused = call.defer_return();
+        } else {
+            try (try call.results()).set_x("plain");
+        }
+    }
+};
+
+/// Holds `end_deferred` between its post and its unlock until the test
+/// has the promise reused.
+var reuse_done: Io.Event = .unset;
+
+fn wait_for_reuse() void {
+    reuse_done.waitUncancelable(testing.io);
+}
+
+fn finish_reused_first(io: Io, d: *rpc.Deferred(TestInterface.Methods.foo)) void {
+    d.finish(io);
+}
+
+fn test_deferred_end_keeps_next_tag(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: ReusedDeferFoo = .{};
+    const client: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+    };
+    defer client.raw.release(io);
+    var first = try send_now(try client.foo(io), io);
+    _ = try node.vat.sync(io);
+    reuse_done = .unset;
+    rpc.Vat.test_end_posted = wait_for_reuse;
+    defer rpc.Vat.test_end_posted = null;
+    var finisher = try io.concurrent(finish_reused_first, .{ io, &impl.first.? });
+    // The task is held after its post, before its wake: a sync wakes the
+    // actor, which applies the end meanwhile.
+    const entry = &node.vat.promises[first.raw.handle.index];
+    while (@atomicLoad(@TypeOf(entry.state), &entry.state, .acquire) == .pending) {
+        _ = try node.vat.sync(io);
+    }
+    _ = try first.wait(io);
+    first.deinit(io);
+    _ = try node.vat.sync(io);
+    var reused = for (0..2 * node.vat.promises.len) |_| {
+        var p = try send_now(try client.foo(io), io);
+        _ = try node.vat.sync(io);
+        if (impl.reused != null) break p;
+        _ = try p.wait(io);
+        p.deinit(io);
+    } else return error.EntryNotReused;
+    defer reused.deinit(io);
+    reuse_done.set(io);
+    finisher.await(io);
+    rpc.Vat.test_end_posted = null;
+    // The first call's end must not have erased the reused call's hold.
+    impl.reused.?.finish(io);
+    try testing.expectEqual(0, (try node.vat.sync(io)).deferred);
+    _ = try reused.wait(io);
+}
+
+test "a deferred call's end leaves the next call on its promise held" {
+    for (drivers) |driver| try test_deferred_end_keeps_next_tag(driver);
+}
