@@ -246,8 +246,9 @@ fn read_message(vat: *Vat, io: Io, link: *Link, role: websocket.Role, slot: u32)
                 const ping = payload[0..@intCast(header.len)];
                 try r.readSliceAll(ping);
                 if (header.mask) |m| websocket.apply_mask(ping, m, 0);
-                link.lock(io);
-                defer link.unlock(io);
+                // Cancelable: the writer may hold it, stalled on the peer.
+                try link.write_lock.lock(io);
+                defer link.write_lock.unlock(io);
                 try websocket.write_frame(link.out, .pong, ping, Link.mask(io, role));
                 try link.flush_out();
                 continue;

@@ -12800,6 +12800,42 @@ fn test_ws_refuses_text(driver: Driver) !void {
 
 const ws_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .websocket, .uring_websocket } else &.{.websocket};
 
+test "a connection answering a ping its peer does not read ends when canceled" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: WsPeer = undefined;
+    try peer.init(io, .websocket, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    const fd = peer.stream.socket.handle;
+    const receive_bytes: c_int = 4096;
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&receive_bytes));
+    var frame_bytes: [ws.header_bytes_max + ws.control_bytes_max]u8 = undefined;
+    var frame: Io.Writer = .fixed(&frame_bytes);
+    const payload: [ws.control_bytes_max]u8 = @splat('p');
+    try ws.write_frame(&frame, .ping, &payload, .{ 1, 2, 3, 4 });
+    // Pings, never reading a pong, until the vat reads no more: its reader
+    // is stalled writing a pong.
+    var sent: usize = 0;
+    var idle: u32 = 0;
+    while (idle < 50) {
+        const bytes = frame.buffered();
+        const at = sent % bytes.len;
+        const n = std.os.linux.sendto(fd, bytes[at..].ptr, bytes.len - at, std.os.linux.MSG.DONTWAIT, null, 0);
+        if (std.os.linux.errno(n) == .SUCCESS) {
+            sent += n;
+            idle = 0;
+            continue;
+        }
+        try testing.expectEqual(.AGAIN, std.os.linux.errno(n));
+        idle += 1;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    // Hangs unless the canceled reader ends the connection.
+    peer.connections.cancel(io);
+}
+
 test "a vat over WebSocket reads a fragmented message and answers a ping" {
     for (ws_drivers) |driver| try test_ws_fragments_and_ping(driver);
 }

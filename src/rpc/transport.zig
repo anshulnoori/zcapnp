@@ -167,10 +167,15 @@ pub const Link = struct {
         if (link.websocket != null) link.write_lock.unlock(io);
     }
 
-    /// Whether reading failed with `err` because the task was canceled.
+    /// Whether reading, or answering a ping, failed with `err` because the
+    /// task was canceled.
     pub fn canceled(link: *const Link, err: anyerror) bool {
-        if (err != error.ReadFailed) return false;
-        const cause = link.net_in.err orelse return false;
+        const cause = switch (err) {
+            error.Canceled => return true,
+            error.ReadFailed => link.net_in.err orelse return false,
+            error.WriteFailed => link.net_out.err orelse return false,
+            else => return false,
+        };
         return cause == error.Canceled;
     }
 
