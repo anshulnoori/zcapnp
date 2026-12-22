@@ -13071,15 +13071,23 @@ const TlsPeer = struct {
     /// One direction's traffic keys, and the sequence number of its next
     /// record.
     const Keys = struct {
+        secret: [Hash.digest_length]u8,
         key: [Aead.key_length]u8,
         iv: [Aead.nonce_length]u8,
         sequence: u64 = 0,
 
         fn init(secret: [Hash.digest_length]u8) Keys {
             return .{
+                .secret = secret,
                 .key = tls.hkdfExpandLabel(Hkdf, secret, "key", "", Aead.key_length),
                 .iv = tls.hkdfExpandLabel(Hkdf, secret, "iv", "", Aead.nonce_length),
             };
+        }
+
+        /// The keys after a KeyUpdate.
+        fn updated(keys: Keys) Keys {
+            const n = Hash.digest_length;
+            return .init(tls.hkdfExpandLabel(Hkdf, keys.secret, "traffic upd", "", n));
         }
 
         /// The next record's nonce.
@@ -13274,6 +13282,16 @@ const TlsPeer = struct {
             rest = rest[n..];
         }
         try peer.writer.interface.flush();
+    }
+
+    /// Sends a KeyUpdate that asks the client to update its keys too, and
+    /// sends with new keys from then on.
+    fn key_update(peer: *TlsPeer) !void {
+        const update_requested = 1;
+        const message = .{ @backingInt(tls.HandshakeType.key_update), 0, 0, 1, update_requested };
+        try peer.write_sealed(&peer.out, .handshake, &message);
+        try peer.writer.interface.flush();
+        peer.out = peer.out.updated();
     }
 
     fn close_notify(peer: *TlsPeer) !void {
@@ -13473,4 +13491,83 @@ fn count_reply(r: *Io.Reader, returns: *u32, aborts: *u32) !void {
 test "a TLS peer that hangs up without close_notify gets its replies and the Abort" {
     const tls_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .tls, .uring_tls } else &.{.tls};
     for (tls_drivers) |driver| try test_tls_truncated_after_held_read(driver);
+}
+
+/// A TLS peer of a vat that sends it Bootstraps, each followed by a
+/// KeyUpdate, so the vat writes `Return`s while its reader updates the keys
+/// it writes with, and reads none of what the vat sends.
+const KeyUpdater = struct {
+    peer: TlsPeer,
+    rounds: u32,
+
+    fn run(updater: *KeyUpdater, io: Io, group: *Io.Group) void {
+        updater.peer.handshake(io) catch return;
+        group.concurrent(io, discard, .{ updater.peer.stream, io }) catch return;
+        var bytes: [256]u8 = undefined;
+        for (0..updater.rounds) |question| {
+            var w: Io.Writer = .fixed(&bytes);
+            write_bootstrap_finish(&w, @intCast(question)) catch return;
+            updater.peer.write(w.buffered()) catch return;
+            updater.peer.key_update() catch return;
+        }
+        updater.peer.close_notify() catch {};
+    }
+
+    fn write_bootstrap_finish(w: *Io.Writer, question: u32) !void {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(question);
+        try capnp.write_message(w, &msg);
+        var finish: capnp.MessageBuilder = try .init(testing.allocator);
+        defer finish.deinit();
+        const f = try (try finish.init_root(rpc.wire.Message)).init_finish();
+        f.set_question_id(question);
+        f.set_release_result_caps(true);
+        try capnp.write_message(w, &finish);
+    }
+
+    fn discard(stream: Io.net.Stream, io: Io) void {
+        var buffer: [4096]u8 = undefined;
+        var r = stream.reader(io, &buffer);
+        _ = r.interface.discardRemaining() catch {};
+    }
+};
+
+// std's TLS client is not for a reader and a writer in tasks of their own:
+// reading a KeyUpdate rewrites the keys and sequence number writing uses.
+// test/run.sh runs this under ThreadSanitizer, which sees any race.
+test "a TLS peer's KeyUpdate races no write of the std.Io driver" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var options = Pair.options;
+    options.bootstrap = rpc.Server.of(TestInterface, &impl);
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    var node: Node = undefined;
+    try node.start(io, .tls, options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const a, const b = try loopback(io);
+    // The peer's tasks end before its stream closes.
+    var peer_tasks: Io.Group = .init;
+    defer {
+        peer_tasks.cancel(io);
+        b.close(io);
+    }
+    var updater: KeyUpdater = .{ .peer = undefined, .rounds = 200 };
+    updater.peer.init(io, b);
+    try peer_tasks.concurrent(io, KeyUpdater.run, .{ &updater, io, &peer_tasks });
+    const session = try node.attach_over(io, &connections, a, TlsPeer.transport);
+    // The vat answered every Bootstrap, and read every KeyUpdate.
+    for (0..settle_rounds_max) |_| {
+        const u = try node.vat.sync(io);
+        if (u.frames_received == 2 * updater.rounds) break;
+        try settle_pause(io);
+    } else return error.NotSettled;
+    _ = session;
 }

@@ -124,6 +124,8 @@ fn attach_session(
     const opening = handoff.opening;
     const opened = opening.link.open(io, stream, transport);
     const canceled = if (opened) |_| false else |err| opening.link.canceled(err);
+    // The reader and the writer run in tasks of their own.
+    if (opened) |_| opening.link.share_tls() else |_| {}
     opening.ok = if (opened) |_| true else |_| false;
     // From here on, the connection's task may be gone.
     opening.done.set(io);
@@ -297,6 +299,8 @@ fn read_message(vat: *Vat, io: Io, link: *Link, role: websocket.Role, slot: u32)
                 // Cancelable: the writer may hold it, stalled on the peer.
                 try link.write_lock.lock(io);
                 defer link.write_lock.unlock(io);
+                link.lock_tls(io);
+                defer link.unlock_tls(io);
                 try websocket.write_frame(link.out, .pong, ping, Link.mask(io, role));
                 try link.flush_out();
                 continue;
