@@ -315,17 +315,22 @@ pub fn Promise(comptime M: type) type {
         /// move, until `deinit`. Panics inside a server method, which runs
         /// on the actor that would end the wait.
         pub fn wait(self: *Self, io: Io) Error!Response(M) {
+            assert(self.raw.handle.index != dropped); // Used after deinit.
             return .{ .raw = try self.raw.wait(io) };
         }
 
         /// Pipelined access to the results: calls on capabilities reached
-        /// through it go to the callee without waiting for the return.
+        /// through it go to the callee without waiting for the return. It
+        /// borrows the promise: take clients from it before `deinit`.
+        /// Clients taken from it stay valid after that, until released.
         pub fn pipeline(self: *Self) M.Results.Pipeline {
+            assert(self.raw.handle.index != dropped); // Used after deinit.
             return .{ .raw = .{ .vat = self.raw.vat, .promise = self.raw.handle } };
         }
 
         /// The exception's reason when the call failed.
         pub fn failure(self: *const Self) ?*const Failure {
+            assert(self.raw.handle.index != dropped); // Used after deinit.
             return self.raw.failure();
         }
 
