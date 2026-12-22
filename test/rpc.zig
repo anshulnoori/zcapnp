@@ -9461,6 +9461,111 @@ fn test_embargo_on_own_result(driver: Driver) !void {
     try testing.expectEqualStrings("call waits for its own result", reason);
 }
 
+/// The first call holds the three capabilities its params name, calls the
+/// first, and defers its return; later calls defer theirs.
+const EmbargoImportCycleServer = struct {
+    calls: u32 = 0,
+    first: ?rpc.Vat.RawDeferred = null,
+    later: ?rpc.Vat.RawDeferred = null,
+    caps: [3]rpc.Client = @splat(.{}),
+
+    fn server(self: *EmbargoImportCycleServer) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *EmbargoImportCycleServer = @ptrCast(@alignCast(ptr));
+        const io = ctx.vat.io;
+        self.calls += 1;
+        if (self.calls > 1) {
+            self.later = ctx.defer_return();
+            return;
+        }
+        const s = try (try ctx.params_content()).get_struct(null);
+        for (&self.caps, 0..) |*c, i| {
+            c.* = (try s.get_pointer(@intCast(i)).get_capability()).dup();
+        }
+        var promise = try (try ctx.vat.request_start(io, self.caps[0], 1, 0)).send(io);
+        promise.deinit(io);
+        self.first = ctx.defer_return();
+    }
+};
+
+// Merge review H4b: the H4 cycle with one more hop. Call 10 queued behind
+// A's embargo while A's forwards ended at X, an unresolved import; X then
+// resolved to call 10's pipeline, which closed the cycle, and the next
+// link's walk reached `unreachable`. X now breaks instead.
+test "an import resolving into a call queued behind an embargo breaks" {
+    for (drivers) |driver| try test_embargo_import_cycle(driver);
+}
+
+fn test_embargo_import_cycle(driver: Driver) !void {
+    const io = testing.io;
+    var impl: EmbargoImportCycleServer = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, impl.server());
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    try raw.send_bootstrap(io, 0);
+    var boot = try raw.next_return(0);
+    boot.deinit();
+    // Promises A (1), X (2) and M (3); the server calls A.
+    try raw.send_call(io, &minter, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = 1,
+        .method_id = 0,
+        .caps = &.{ .{ .sender_promise = 1 }, .{ .sender_promise = 2 }, .{ .sender_promise = 3 } },
+    });
+    try raw.send_call(io, &minter, .{
+        .question = 11,
+        .target = 0,
+        .interface_id = 1,
+        .method_id = 0,
+    });
+    _ = try raw.sync(io, 2);
+    // A resolves to answer 11's pipeline; call 10 waits for answer 1.
+    try raw.send_resolve(io, 1, .{ .receiver_answer = 11 });
+    try raw.send_call(io, &minter, .{
+        .question = 10,
+        .target = 0,
+        .interface_id = 1,
+        .method_id = 0,
+        .promised = 1,
+        .promised_field = null,
+    });
+    _ = try raw.sync(io, 2);
+    // Answer 11 returns X: A forwards to X, an unresolved import.
+    var later = impl.later.?;
+    try (try later.results_content(io)).set_capability(impl.caps[1]);
+    later.finish(io, null);
+    _ = try raw.sync(io, 1);
+    // Answer 1 returns A: call 10 queues behind A's embargo.
+    var first = impl.first.?;
+    try (try first.results_content(io)).set_capability(impl.caps[0]);
+    first.finish(io, null);
+    _ = try raw.sync(io, 0);
+    try raw.send_resolve(io, 2, .{ .receiver_answer = 10 });
+    _ = try raw.sync(io, 0);
+    try raw.send_resolve(io, 3, .{ .receiver_answer = 10 });
+    _ = try raw.sync(io, 0);
+    // A's embargo lifts: call 10 goes on to X.
+    var embargo = try raw.next_kind(.disembargo);
+    const d = try (try embargo.get_root(rpc.wire.Message)).get_disembargo();
+    const id = d.get_context().get_sender_loopback();
+    embargo.deinit();
+    try raw.send_disembargo(io, .{ .receiver_loopback = .{ .target = 1, .id = id } });
+    for (impl.caps) |c| c.release(io);
+    var reply = try raw.next_return(10);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+    const reason = try (try ret.get_exception()).get_reason();
+    try testing.expectEqualStrings("capability resolves to itself", reason);
+}
+
 /// Calls `target` once, waits until the inbox is full, and calls it again.
 const OrderedFullInboxFoo = struct {
     io: Io,

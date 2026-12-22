@@ -3506,7 +3506,7 @@ fn waits_on_itself(vat: *Vat, index: u32, pipe: u32) bool {
     if (pipe == own) return true;
     const own_list = &vat.promises[own].queued;
     // A new call is often waited on by nothing: no walk then.
-    return !own_list.is_empty() and vat.call_waits_in(pipe, own_list);
+    return !own_list.is_empty() and vat.call_waits_in(pipe, own_list, none);
 }
 
 /// A free probe, if there is one now. Any task.
@@ -4879,8 +4879,15 @@ fn follow(vat: *Vat, index: u32, stop: u32, past_embargoes: bool) u32 {
 
 /// Resolves node `index` to `target`, whose reference it takes, unless
 /// `target` leads back to it, or to the result of a call that waits for
-/// it: the node then breaks instead. The one place a forward is made, so
-/// no forward closes a cycle. Returns whether it linked.
+/// it: the node then breaks instead. Returns whether it linked.
+///
+/// No wait forms a cycle. A wait is a forward, a call on a list, or a
+/// call's result to the calls on its pipeline. Every wait that exists
+/// leads to a server, a peer, or a promise not yet resolved, so a cycle
+/// needs a new wait that leads back to its own start. This is the one
+/// place a forward is made, and it refuses one that would. `deliver`
+/// refuses a call that would wait on its own result, and a promise
+/// resolves through `link` too.
 fn link(vat: *Vat, index: u32, target: u32) bool {
     if (vat.leads_to(target, index) or vat.waits_for(target, index)) {
         vat.client_unref_index(target);
@@ -4893,17 +4900,18 @@ fn link(vat: *Vat, index: u32, target: u32) bool {
 }
 
 /// Whether node `from` leads to a pipeline on a call that waits, unsent,
-/// for node `index`: in its list, or behind calls and embargoes that do.
-/// Linking `index` to `from` would leave that call waiting on its own
-/// result.
+/// for node `index`: in its list, or behind calls and embargoes whose
+/// forwards reach it. Linking `index` to `from` would leave that call
+/// waiting on its own result.
 fn waits_for(vat: *Vat, from: u32, index: u32) bool {
     const p = vat.pipeline_promise(from) orelse return false;
-    return vat.call_waits_in(p, &vat.clients[index].queued);
+    return vat.call_waits_in(p, &vat.clients[index].queued, index);
 }
 
 /// Whether the unsent call of promise `start` waits in `list`: in it, or
-/// behind calls and embargoes that do.
-fn call_waits_in(vat: *Vat, start: u32, list: *const List) bool {
+/// behind calls and embargoes that do, or at a node that forwards to node
+/// `node`, which is about to forward too.
+fn call_waits_in(vat: *Vat, start: u32, list: *const List, node: u32) bool {
     var p = start;
     for (0..vat.promises.len + vat.clients.len) |_| {
         const queue = vat.promises[p].queue orelse return false;
@@ -4917,9 +4925,11 @@ fn call_waits_in(vat: *Vat, start: u32, list: *const List) bool {
             p = @intCast(offset / @sizeOf(PromiseEntry));
             assert(&vat.promises[p].queued == queue);
         } else {
-            const node: *ClientEntry = @alignCast(@fieldParentPtr("queued", queue));
-            const at = (@intFromPtr(node) - @intFromPtr(vat.clients.ptr)) / @sizeOf(ClientEntry);
-            p = vat.pipeline_promise(@intCast(at)) orelse return false;
+            const entry: *ClientEntry = @alignCast(@fieldParentPtr("queued", queue));
+            const offset_node = @intFromPtr(entry) - @intFromPtr(vat.clients.ptr);
+            const at: u32 = @intCast(offset_node / @sizeOf(ClientEntry));
+            if (node != none and vat.leads_to(at, node)) return true;
+            p = vat.pipeline_promise(at) orelse return false;
         }
     }
     unreachable;
@@ -5285,14 +5295,14 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
         e.kind = .{ .broken = f };
     } else if (resolution.is_null()) {
         e.kind = .{ .broken = .init(.failed, "promise resolved to null") };
-    } else {
-        assert(vat.link(index, resolution.index));
-        if (e.received_call) {
-            if (vat.reaches_session(resolution.index, session)) {
-                vat.pass_received_call(index);
-            } else {
-                _ = vat.start_embargo(session, index, none, .{ .imported = id });
-            }
+    } else if (!vat.link(index, resolution.index)) {
+        // The link broke the promise: it resolved to the result of a call
+        // that waits for it, which the peer cannot see.
+    } else if (e.received_call) {
+        if (vat.reaches_session(resolution.index, session)) {
+            vat.pass_received_call(index);
+        } else {
+            _ = vat.start_embargo(session, index, none, .{ .imported = id });
         }
     }
     // The entry no longer refers to the import, so return it to the peer.
