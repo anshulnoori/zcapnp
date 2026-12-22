@@ -11915,3 +11915,28 @@ test "a Call or Return without capabilities carries no capTable" {
         }
     }
 }
+
+// An error path and a `defer` may both drop a promise.
+test "a promise dropped twice is dropped once" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var count: Counter = .init(0);
+        var impl: TestInterfaceImpl = .{ .call_count = &count };
+        const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+        defer client.raw.release(io);
+        const before = try vat.sync(io);
+        var promise = try (try client.foo(io)).send(io);
+        _ = promise.wait(io) catch {};
+        promise.deinit(io);
+        promise.deinit(io);
+        // A later call takes the freed entry, which the second drop would
+        // otherwise free under it.
+        var next = try (try client.foo(io)).send(io);
+        defer next.deinit(io);
+        _ = next.wait(io) catch {};
+        try testing.expectEqual(before.promises + 1, (try vat.sync(io)).promises);
+    }
+}

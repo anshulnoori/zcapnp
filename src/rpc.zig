@@ -303,9 +303,15 @@ pub fn Promise(comptime M: type) type {
             return self.raw.failure();
         }
 
+        /// A second `deinit` of the same handle does nothing. Copies of a
+        /// promise are separate handles: drop it through one of them only.
         pub fn deinit(self: *Self, io: Io) void {
+            if (self.raw.handle.index == dropped) return;
             self.raw.deinit(io);
+            self.raw.handle.index = dropped;
         }
+
+        const dropped = std.math.maxInt(u32);
     };
 }
 
