@@ -173,7 +173,9 @@ pub const Failure = struct {
         };
     }
 
-    fn from_error(err: anyerror) Failure {
+    /// The exception a server method's error becomes, for a task that
+    /// ends a deferred call with `Deferred.fail`.
+    pub fn from_error(err: anyerror) Failure {
         return switch (err) {
             error.Overloaded => .init(.overloaded, "overloaded"),
             error.Disconnected => .init(.disconnected, "disconnected"),

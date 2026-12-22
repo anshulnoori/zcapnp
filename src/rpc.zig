@@ -237,6 +237,12 @@ pub fn Request(comptime M: type) type {
             return capnp.get_as(M.Params, try self.raw.content());
         }
 
+        /// Sets the parameters to a deep copy of `value`, as forwarding a
+        /// call's parameters needs.
+        pub fn set_params(self: Self, value: M.Params.Reader) Error!void {
+            return (try self.raw.content()).set_struct(value._r);
+        }
+
         /// Sends the call. When it fails, the request is still the
         /// caller's to `deinit`, as before it was sent. Inside a server
         /// method it fails with `Overloaded` once the vat has no promise
@@ -352,6 +358,12 @@ pub fn Call(comptime M: type) type {
             return capnp.get_as(M.Results, try self.ctx.results_content(null));
         }
 
+        /// Sets the results to a deep copy of `value`, as C++'s
+        /// `setResults` does.
+        pub fn set_results(self: Self, value: M.Results.Reader) Error!void {
+            return (try self.ctx.results_content(null)).set_struct(value._r);
+        }
+
         /// Starts the call this method ends with, to method `N` of
         /// `target`: fill in its params, then pass it to `tail_call`, or
         /// `deinit` it. Fails with `Overloaded` when no message slot is
@@ -424,6 +436,11 @@ pub fn Deferred(comptime M: type) type {
 
         pub fn results(self: *Self, io: Io) Error!M.Results.Builder {
             return capnp.get_as(M.Results, try self.raw.results_content(io));
+        }
+
+        /// Sets the results to a deep copy of `value`.
+        pub fn set_results(self: *Self, io: Io, value: M.Results.Reader) Error!void {
+            return (try self.raw.results_content(io)).set_struct(value._r);
         }
 
         pub fn finish(self: *Self, io: Io) void {

@@ -10047,3 +10047,88 @@ test "options too large for the vat's indexes fail init" {
         try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, io, options));
     }
 }
+
+/// Answers `foo` with a copy of results built in another message, or,
+/// for `i` 124, defers it.
+const CopyingFoo = struct {
+    deferred: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *CopyingFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        const params = try call.params();
+        if (!params.get_j()) return error.Failed;
+        if (params.get_i() == 124) {
+            self.deferred = call.defer_return();
+            return;
+        }
+        var results: Built(TestInterface.Methods.foo.Results) = undefined;
+        try results.init("copied");
+        defer results.deinit();
+        try call.set_results(results.root);
+    }
+};
+
+/// A struct of type `T` built in its own message, with `x` set, read back.
+fn Built(comptime T: type) type {
+    return struct {
+        mb: capnp.MessageBuilder,
+        reader: capnp.MessageReader,
+        segments: [1][]const u8,
+        root: T.Reader,
+
+        fn init(self: *@This(), x: []const u8) !void {
+            self.mb = try capnp.MessageBuilder.init(testing.allocator);
+            errdefer self.mb.deinit();
+            try (try self.mb.init_root(T)).set_x(x);
+            self.segments = .{self.mb.segment(0)};
+            self.reader = try capnp.MessageReader.init(&self.segments, .{});
+            self.root = try self.reader.get_root(T);
+        }
+
+        fn deinit(self: *@This()) void {
+            self.mb.deinit();
+        }
+    };
+}
+
+// A request's params and a call's results, from a method or a task, can be
+// set to a copy of a struct read elsewhere, as forwarding them needs.
+test "params and results set from another message" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: CopyingFoo = .{};
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var mb = try capnp.MessageBuilder.init(testing.allocator);
+    defer mb.deinit();
+    const built = try mb.init_root(TestInterface.Methods.foo.Params);
+    built.set_j(true);
+    const segments = [_][]const u8{mb.segment(0)};
+    var reader = try capnp.MessageReader.init(&segments, .{});
+    for ([_]u32{ 123, 124 }) |i| {
+        built.set_i(i);
+        const request = try client.foo(io);
+        try request.set_params(try reader.get_root(TestInterface.Methods.foo.Params));
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        if (i == 124) {
+            while ((try node.vat.sync(io)).deferred == 0) try io.sleep(.fromMilliseconds(1), .awake);
+            var results: Built(TestInterface.Methods.foo.Results) = undefined;
+            try results.init("copied");
+            defer results.deinit();
+            var d = impl.deferred.?;
+            try d.set_results(io, results.root);
+            d.finish(io);
+        }
+        const response = try promise.wait(io);
+        try testing.expectEqualStrings("copied", try (try response.results()).get_x());
+    }
+}
