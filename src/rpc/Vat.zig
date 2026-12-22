@@ -1345,36 +1345,40 @@ pub fn apply(vat: *Vat, command: Command) void {
             vat.sessions[session].outbox.close(vat.io);
         },
         .closed => |session| vat.free_session(session),
-        .shutdown => {
-            // A paused reader reads on, to the end its writer makes.
-            vat.stopping = true;
-            for (vat.sessions, 0..) |*s, i| {
-                // What depended on the session fails now, as when the
-                // io_uring driver stops: a `disconnected` its reader posts
-                // later finds the inbox closed.
-                const failure: Failure = .init(.disconnected, "vat shut down");
-                if (s.state == .open) {
-                    // While it is open, its writer has not ended, so the
-                    // stream has not closed.
-                    if (s.stream) |stream| stream.shutdown(vat.io, .both) catch {};
-                    vat.abort_session(@intCast(i), failure);
-                }
-                s.outbox.close(vat.io);
-                s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
-            }
-            // Nothing would apply a resolution posted later: calls waiting
-            // on a local promise fail now.
-            for (vat.clients) |*e| if (e.kind == .promise) {
-                e.kind = .{ .broken = .init(.disconnected, "vat shut down") };
-                vat.redeliver(&e.queued);
-            };
-            vat.fail_deferred();
-        },
+        .shutdown => vat.shutdown(),
         .sync => |barrier| vat.count_usage(barrier),
         .resolve => |r| vat.resolve_local(r.node, r.to),
         .probe => |probe| vat.deliver(@intCast(vat.slots.len + probe)),
         .probe_cancel => |h| vat.cancel_probe(h),
     }
+}
+
+/// Fails what depended on each connection, ends every writer, and closes
+/// the inbox: see `Command.shutdown`.
+fn shutdown(vat: *Vat) void {
+    // A paused reader reads on, to the end its writer makes.
+    vat.stopping = true;
+    for (vat.sessions, 0..) |*s, i| {
+        // What depended on the session fails now, as when the
+        // io_uring driver stops: a `disconnected` its reader posts
+        // later finds the inbox closed.
+        const failure: Failure = .init(.disconnected, "vat shut down");
+        if (s.state == .open) {
+            // While it is open, its writer has not ended, so the
+            // stream has not closed.
+            if (s.stream) |stream| stream.shutdown(vat.io, .both) catch {};
+            vat.abort_session(@intCast(i), failure);
+        }
+        s.outbox.close(vat.io);
+        s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
+    }
+    // Nothing would apply a resolution posted later: calls waiting
+    // on a local promise fail now.
+    for (vat.clients) |*e| if (e.kind == .promise) {
+        e.kind = .{ .broken = .init(.disconnected, "vat shut down") };
+        vat.redeliver(&e.queued);
+    };
+    vat.fail_deferred();
 }
 
 /// A barrier: the vat's usage once its actor has applied every command
@@ -3978,7 +3982,6 @@ fn handle_return(
     index: u32,
     ret: wire.Return.Reader,
 ) (Error || Violation)!void {
-    const s = &vat.sessions[session];
     const q = vat.question_waiting(session, ret.get_answer_id()) orelse
         return vat.violate("return for a question not in flight");
     const wanted = vat.question_wanted(q);
@@ -4025,35 +4028,49 @@ fn handle_return(
             vat.question_returned(q, no_finish_needed);
         },
         .take_from_other_question => {
-            // As in `rpc.c++`: the other call must have sent its results
-            // here (`sendResultsTo.yourself`), and only one question takes
-            // them. It may still be running.
-            const other = s.answers.getContext(ret.get_take_from_other_question(), vat.ids) orelse
-                return vat.violate("takeFromOtherQuestion names no answer");
-            const o = &vat.promises[other];
-            const a = &o.answer.?;
-            if (!a.sent_elsewhere or a.taken) {
-                return vat.violate("takeFromOtherQuestion names a call not redirected here");
-            }
-            a.taken = true;
-            // Settling the question sends the calls waiting for one: the
-            // other answer may be one of them, which can fail and end.
-            vat.promise_ref(other);
-            defer vat.promise_unref(other);
-            vat.question_returned(q, no_finish_needed);
-            if (!wanted) return;
-            if (o.state == .done) return vat.take_result(q, other);
-            // A tail call of that answer the peer redirected back to it.
-            if (vat.tail_reaches(other, q)) {
-                return vat.violate("takeFromOtherQuestion names a call that waits for it");
-            }
-            assert(o.tail_of == none);
-            vat.promise_ref(other);
-            vat.promises[q].tail = other;
-            o.tail_of = q;
+            const other_id = ret.get_take_from_other_question();
+            try vat.return_take_from_other(session, q, wanted, no_finish_needed, other_id);
         },
         else => return vat.violate("unsupported return"),
     }
+}
+
+/// A `Return` of question `q` taking the results of the peer's question
+/// `other_id`: as in `rpc.c++`, that call must have sent its results here
+/// (`sendResultsTo.yourself`), and only one question takes them. It may
+/// still be running.
+fn return_take_from_other(
+    vat: *Vat,
+    session: u16,
+    q: u32,
+    wanted: bool,
+    no_finish_needed: bool,
+    other_id: u32,
+) Violation!void {
+    const s = &vat.sessions[session];
+    const other = s.answers.getContext(other_id, vat.ids) orelse
+        return vat.violate("takeFromOtherQuestion names no answer");
+    const o = &vat.promises[other];
+    const a = &o.answer.?;
+    if (!a.sent_elsewhere or a.taken) {
+        return vat.violate("takeFromOtherQuestion names a call not redirected here");
+    }
+    a.taken = true;
+    // Settling the question sends the calls waiting for one: the other
+    // answer may be one of them, which can fail and end.
+    vat.promise_ref(other);
+    defer vat.promise_unref(other);
+    vat.question_returned(q, no_finish_needed);
+    if (!wanted) return;
+    if (o.state == .done) return vat.take_result(q, other);
+    // A tail call of that answer the peer redirected back to it.
+    if (vat.tail_reaches(other, q)) {
+        return vat.violate("takeFromOtherQuestion names a call that waits for it");
+    }
+    assert(o.tail_of == none);
+    vat.promise_ref(other);
+    vat.promises[q].tail = other;
+    o.tail_of = q;
 }
 
 fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!void {
