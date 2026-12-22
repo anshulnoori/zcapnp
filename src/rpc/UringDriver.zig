@@ -71,6 +71,12 @@ const Connection = struct {
     tail_start: u32 = 0,
     tail_bytes: u32 = 0,
     reading: bool = false,
+    /// Frames the vat may still take this turn, as many as a std.Io reader
+    /// reads ahead: the replies to them need slots, which come back only
+    /// once written, so writes go out between such batches.
+    budget: u32 = 0,
+    /// Frames were left for the next turn, which must not sleep.
+    held_back: bool = false,
     /// The peer closed, or a read failed.
     read_ended: bool = false,
     /// Watching for the peer to hang up while reading is held back.
@@ -180,11 +186,13 @@ pub fn run(driver: *UringDriver) !void {
     // with it.
     while (true) {
         driver.apply_commands();
+        var busy = false;
         for (driver.connections, 0..) |*c, i| {
             // A step queues at most a read or a poll, and a write; the wake
             // read takes one more. Many connections fill the queue.
             if (ring.sq_ready() + 3 > ring_entries) _ = try ring.submit();
             try driver.step(&ring, c, @intCast(i));
+            busy = busy or c.held_back;
         }
         // Slots this turn freed reach tasks waiting for one before the loop
         // sleeps.
@@ -208,7 +216,7 @@ pub fn run(driver: *UringDriver) !void {
         // poster then writes the eventfd. Commands that came meanwhile are
         // applied on the next turn instead of waiting.
         driver.sleeping.store(true, .seq_cst);
-        if (driver.vat.inbox_pending()) {
+        if (busy or driver.vat.inbox_pending()) {
             driver.sleeping.store(false, .monotonic);
             _ = try ring.submit();
         } else {
@@ -284,6 +292,8 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         .free => return,
         .open, .closing => {},
     }
+    c.budget = Vat.read_ahead_max(driver.vat.options);
+    c.held_back = false;
     if (c.tail_slot != none) {
         if (c.state == .open) driver.move_tail(c, session) else driver.release_tail(c);
     }
@@ -294,7 +304,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         driver.deliver_frames(c, session);
     }
     if (c.state == .open and driver.vat.read_allowed(session) and !c.reading and
-        !c.read_ended and c.tail_slot == none)
+        !c.read_ended and c.tail_slot == none and !c.held_back)
     {
         try driver.queue_read(ring, c, session);
     }
@@ -482,6 +492,10 @@ fn polled(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
 fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
     const vat = driver.vat;
     while (c.state == .open and c.read_slot != none and vat.read_allowed(session)) {
+        if (c.budget == 0) {
+            c.held_back = true;
+            return;
+        }
         const bytes = vat.slot_bytes(c.read_slot);
         const size = (vat.frame_bytes(bytes[0..c.read_bytes]) catch {
             return driver.refuse(c, session);
@@ -499,6 +513,7 @@ fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
             c.tail_start = size;
             c.tail_bytes = tail;
         }
+        c.budget -= 1;
         vat.apply(.{ .frame = .{ .session = session, .slot = slot } });
         if (tail > 0) return driver.move_tail(c, session);
     }
@@ -514,12 +529,17 @@ fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
         // Held back, the rest stays in its slot: copying it out now would
         // copy it again for each call that waits.
         if (!vat.read_allowed(session)) return;
+        if (c.budget == 0) {
+            c.held_back = true;
+            return;
+        }
         const next = take_slot(vat) orelse return; // Retried next turn.
         const held = vat.slots[c.tail_slot].bytes[c.tail_start..][0..c.tail_bytes];
         const size = (vat.frame_bytes(held) catch null) orelse held.len;
         if (size < held.len) {
             @memcpy(vat.slot_bytes(next)[0..size], held[0..size]);
             driver.moved_bytes += size;
+            c.budget -= 1;
             c.tail_start += @intCast(size);
             c.tail_bytes -= @intCast(size);
             vat.apply(.{ .frame = .{ .session = session, .slot = next } });

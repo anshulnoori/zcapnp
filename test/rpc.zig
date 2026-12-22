@@ -8288,3 +8288,25 @@ test "a held io_uring read moves each byte once" {
     }
     try testing.expect(raw.node.uring.moved_bytes <= sent);
 }
+
+// A peer that reads everything sends many more calls than the vat has
+// slots in one write, each answered at once: the io_uring driver hands the
+// vat no more of them per turn than a std.Io reader reads ahead, so the
+// replies go out between them and every call gets its results.
+test "a burst of calls in one read gets every result on io_uring" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var impl: DeferFoo = .{ .hold = false };
+    var raw: Raw = undefined;
+    try raw.init(io, .uring, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    const target = try raw.bootstrap_export(io);
+    const n = 3 * rpc.Vat.slots_count(Pair.options);
+    try send_foo_burst(&raw, io, 1, n, target);
+    for (0..n) |_| {
+        var m = try raw.next_kind(.@"return");
+        defer m.deinit();
+        const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.results, ret.which());
+    }
+}
