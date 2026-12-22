@@ -18,7 +18,9 @@ const write_buffer_bytes = 16 * 1024;
 /// `WebSocketMessageStream` frames messages. Both may be set, for
 /// WebSocket over TLS. Each layer's handshake runs before the
 /// connection serves calls. What `Transport` points to must stay valid
-/// until the handshakes end.
+/// until the handshakes end: on io_uring, until `attach_over` returns;
+/// on `std.Io`, which runs them in the connection's task, until the
+/// connection ends.
 pub const Transport = struct {
     /// TLS 1.2 or 1.3, as its client (`std.crypto.tls.Client`). The std
     /// library has no TLS server.

@@ -69,8 +69,10 @@ pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Er
     return attach_over(vat, io, group, stream, .{});
 }
 
-/// `attach`, over the layers of `transport`. A failed handshake ends the
-/// connection as a peer that hangs up does.
+/// `attach`, over the layers of `transport`, whose handshakes run in the
+/// connection's task: what `transport` points to must stay valid until
+/// the connection ends. A failed handshake ends the connection as a peer
+/// that hangs up does.
 pub fn attach_over(
     vat: *Vat,
     io: Io,
