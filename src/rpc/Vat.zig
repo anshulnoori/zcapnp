@@ -1064,7 +1064,7 @@ pub fn answers_shared_max(o: Options) u32 {
 
 /// Answers one session may keep: its own, and the whole shared pool.
 pub fn answers_per_session_max(o: Options) u32 {
-    return @as(u32, o.calls_max) + answers_shared_max(o);
+    return index_count(@as(u64, o.calls_max) + answers_shared_max(o));
 }
 
 /// Nodes a session's messages may make: imports, and pipelines and broken
@@ -1109,10 +1109,27 @@ fn probes_count(o: Options) u32 {
     return index_count(@as(u64, probes_local_max(o)) + reflections_max(o));
 }
 
-/// A count of entries named by `u32` indexes, which keep `none` free.
+/// A count of entries named by `u32` indexes, which keep `none` free, or
+/// `none` when there would be too many: see `options_fit`.
 fn index_count(count: u64) u32 {
-    assert(count < none);
-    return @intCast(count);
+    return if (count < none) @intCast(count) else none;
+}
+
+/// Whether every table the options size has fewer entries than `none`.
+/// Each count is at most the largest sums here, which `init` sizes.
+fn options_fit(o: Options) bool {
+    const slots: u64 = slots_count(o);
+    const promises: u64 = promises_count(o);
+    const clients: u64 = clients_count(o);
+    const records: u64 = records_limit(o);
+    const largest = [_]u64{
+        answers_per_session_max(o),
+        slots + 2 * @as(u64, probes_count(o)),
+        slots + records + 1,
+        slots + 2 * promises + 2 * clients,
+    };
+    for (largest) |count| if (count >= none) return false;
+    return true;
 }
 
 /// Records a session may have unwritten, beyond its slots, from a peer
@@ -1124,10 +1141,10 @@ fn index_count(count: u64) u32 {
 /// written (`calls_max` each way), and a few more. Records past these come
 /// from a peer that sends faster than it reads, which aborts.
 fn records_per_session(o: Options) u32 {
-    const c: u32 = o.calls_max;
-    const refused = 2 * c * @as(u32, o.caps_per_message_max);
-    return 4 * c + 2 * @as(u32, o.caps_max) + nodes_per_session(o) + 4 +
-        answers_per_session_max(o) + refused;
+    const c: u64 = o.calls_max;
+    const refused = 2 * c * o.caps_per_message_max;
+    return index_count(4 * c + 2 * @as(u64, o.caps_max) + nodes_per_session(o) + 4 +
+        answers_per_session_max(o) + refused);
 }
 
 /// Most handles a driver takes from an outbox before it is done with them.
@@ -1137,7 +1154,7 @@ pub const write_batch_max = 64;
 /// and those its driver took and is not done with. Records are admitted
 /// only below it, and an `Abort` needs no room.
 fn records_limit(o: Options) u32 {
-    return records_per_session(o) + write_batch_max;
+    return index_count(@as(u64, records_per_session(o)) + write_batch_max);
 }
 
 /// Handles a session's outbox can hold: each slot at most once, every
@@ -1150,7 +1167,8 @@ fn outbox_count(vat: *const Vat) u32 {
 const header_room = 8;
 
 /// Initializes the vat in place. Everything it will use is allocated here,
-/// from `gpa`, and freed by `deinit`; nothing is allocated later.
+/// from `gpa`, and freed by `deinit`; nothing is allocated later. Fails
+/// with `OutOfMemory` for options that need more than `u32` indexes name.
 pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
     assert(options.message_bytes_max >= 16 * 1024);
     assert(options.message_bytes_max % word_bytes == 0);
@@ -1158,6 +1176,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     assert(options.calls_max > 0 and options.caps_max > 0);
     // A bootstrap's results carry one.
     assert(options.caps_per_message_max > 0);
+    if (!options_fit(options)) return error.OutOfMemory;
     vat.* = .{
         .allocator = gpa,
         .io = io,

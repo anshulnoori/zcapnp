@@ -10024,3 +10024,17 @@ fn test_refused_imports_fit_the_records(driver: Driver) !void {
 test "refused imports' Releases fit a session's records" {
     for (drivers) |driver| try test_refused_imports_fit_the_records(driver);
 }
+
+// Options whose tables would need more entries than `u32` indexes name
+// fail `init`, where they tripped an assertion, undefined in fast builds.
+test "options too large for the vat's indexes fail init" {
+    const io = testing.io;
+    const too_large = [_]rpc.Options{
+        .{ .sessions_max = 58831, .calls_max = 10429 },
+        .{ .sessions_max = 1, .calls_max = 65535, .caps_per_message_max = 65535 },
+    };
+    for (too_large) |options| {
+        var vat: rpc.Vat = undefined;
+        try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, io, options));
+    }
+}
