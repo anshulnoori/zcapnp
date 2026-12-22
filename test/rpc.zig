@@ -12230,3 +12230,20 @@ test "one long wait does not keep the waiter spin off" {
         try testing.expect(vat.wait_ns.load(.monotonic) <= 200 * std.time.ns_per_us);
     }
 }
+
+/// Declares `release` and `partial` as an interface's methods would.
+const MethodNamedRelease = struct {
+    pub fn foo(_: *MethodNamedRelease, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        try (try call.results()).set_x("foo");
+    }
+    pub fn bar(_: *MethodNamedRelease, _: rpc.Call(TestInterface.Methods.bar)) rpc.Error!void {}
+    pub fn baz(_: *MethodNamedRelease, _: rpc.Call(TestInterface.Methods.baz)) rpc.Error!void {}
+    pub fn release(_: *MethodNamedRelease, _: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {}
+    pub fn partial(_: *MethodNamedRelease, _: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {}
+};
+
+test "an impl with methods named release and partial is served" {
+    var impl: MethodNamedRelease = .{};
+    const server = rpc.Server.of(TestInterface, &impl);
+    try testing.expect(server.vtable.release == null);
+}

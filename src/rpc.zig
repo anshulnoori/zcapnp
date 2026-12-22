@@ -149,7 +149,10 @@ pub const Server = struct {
     /// The server for `impl`, a pointer to a struct with a method for each
     /// method of `Interface` and its superclasses, named as the generated
     /// client names them. A struct that declares `pub const partial = true;`
-    /// may leave methods out; calls to them fail as unimplemented.
+    /// may leave methods out; calls to them fail as unimplemented. A
+    /// `pub fn release(self: *Impl) void` runs once the last client is
+    /// released; a schema method named `release` or `partial` is a method,
+    /// not the hook or the flag.
     pub fn of(comptime Interface: type, impl: anytype) Server {
         const Impl = @typeInfo(@TypeOf(impl)).pointer.child;
         const S = struct {
@@ -168,11 +171,15 @@ pub const Server = struct {
         comptime check_impl(Interface, Impl);
         const vtable = comptime &VTable{
             .dispatch = S.dispatch,
-            .release = if (@hasDecl(Impl, "release")) S.release else null,
+            .release = if (has_release_hook(Impl)) S.release else null,
         };
         return .{ .ptr = impl, .vtable = vtable };
     }
 };
+
+fn has_release_hook(comptime Impl: type) bool {
+    return @hasDecl(Impl, "release") and @TypeOf(Impl.release) == fn (*Impl) void;
+}
 
 /// Whether `M` is a `-> stream` method: capnpc-zig marks those.
 fn is_stream(comptime M: type) bool {
@@ -193,7 +200,7 @@ fn interfaces_of(comptime Interface: type) []const type {
 }
 
 fn check_impl(comptime Interface: type, comptime Impl: type) void {
-    const partial = @hasDecl(Impl, "partial") and Impl.partial;
+    const partial = @hasDecl(Impl, "partial") and @TypeOf(Impl.partial) == bool and Impl.partial;
     for (interfaces_of(Interface)) |I| for (I.methods) |M| {
         if (!@hasDecl(Impl, M.name)) {
             if (partial) continue;
