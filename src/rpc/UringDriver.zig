@@ -136,6 +136,9 @@ const Layer = struct {
     ws_offset: u64 = 0,
     /// The WebSocket close and TLS `close_notify` are encoded.
     ended: bool = false,
+    /// A read of the socket found its end, or failed: the messages before
+    /// it, which the layer may still hold, go to the vat first.
+    wire_ended: bool = false,
 };
 
 /// Prepares the driver for `vat`, which must not be running on another
@@ -413,17 +416,20 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         if (c.state == .open) driver.move_tail(c, session) else driver.release_tail(c);
     }
     // While a call of the peer waits for an answer to end, nothing more
-    // is read: the frames left in the buffer go once it has one.
+    // is read: the frames left in the buffer go once it has one. A layer's
+    // go with a read in flight too, which only adds to its buffer: over
+    // TLS, one may be in flight from while reading was held back.
     const allowed = driver.vat.read_allowed(session);
-    if (c.state == .open and allowed and !c.reading and c.tail_slot == none) {
+    if (c.state == .open and allowed and c.tail_slot == none) {
         if (c.layer) |layer| {
             driver.decode(c, layer, session);
-        } else {
+        } else if (!c.reading) {
             driver.deliver_frames(c, session);
         }
     }
+    const wire_ended = if (c.layer) |layer| layer.wire_ended else false;
     if (c.state == .open and driver.vat.read_allowed(session) and !c.reading and
-        !c.read_ended and c.tail_slot == none and !c.held_back and !c.starved)
+        !c.read_ended and !wire_ended and c.tail_slot == none and !c.held_back and !c.starved)
     {
         if (c.layer) |layer| {
             try queue_wire_read(ring, c, layer, session);
@@ -432,13 +438,18 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         }
     }
     // Held back, the loop reads nothing that would show the peer hung up,
-    // and that may be all that ends the wait.
+    // and that may be all that ends the wait. Over TLS it reads on, while
+    // its buffer has room, as the peer may end TLS and keep the socket.
     if (c.state == .open and !driver.vat.read_allowed(session) and !c.polling and
         !c.read_ended and !c.hung_up)
     {
-        const hangup = linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
-        _ = try ring.poll_add(user_data(.poll, session), c.fd, hangup);
-        c.polling = true;
+        const tls = if (c.layer) |layer| layer.link.in == &layer.link.tls.reader else false;
+        if (tls and !c.reading) try queue_wire_read(ring, c, c.layer.?, session);
+        if (!tls or !c.reading) {
+            const hangup = linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
+            _ = try ring.poll_add(user_data(.poll, session), c.fd, hangup);
+            c.polling = true;
+        }
     }
     if (!c.writing) {
         if (c.iovec_count > 0) {
@@ -639,20 +650,23 @@ fn write_done(driver: *UringDriver, c: *Connection, session: u16) void {
 fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     assert(c.reading);
     c.reading = false;
+    if (c.layer) |layer| {
+        if (res <= 0) {
+            layer.wire_ended = true;
+        } else {
+            layer.link.net_in.interface.end += @intCast(res);
+        }
+        return driver.decode(c, layer, session);
+    }
     if (res <= 0) {
         c.read_ended = true;
         driver.release_read_slot(c);
-        if (c.layer) |layer| layer.ws = .header;
         // The vat ends the session once its parked frames are handled
         // (`Vat.input_ended`). What it queued, its `Abort` last, goes out
         // first, as C++ writes before it shuts the stream: `step`
         // disconnects once the outbox closed.
         if (c.state == .open) driver.vat.apply(.{ .read_ended = session });
         return;
-    }
-    if (c.layer) |layer| {
-        layer.link.net_in.interface.end += @intCast(res);
-        return driver.decode(c, layer, session);
     }
     c.read_bytes += @intCast(res);
     driver.deliver_frames(c, session);
@@ -797,8 +811,20 @@ fn queue_wire_read(ring: *IoUring, c: *Connection, layer: *Layer, session: u16) 
 fn decode(driver: *UringDriver, c: *Connection, layer: *Layer, session: u16) void {
     const vat = driver.vat;
     const link = &layer.link;
+    const tls = link.in == &link.tls.reader;
+    if (c.state != .open or c.read_ended) return;
+    if (!vat.read_allowed(session)) {
+        // Held back, the loop reads on over TLS to see the peer end it,
+        // which a poll cannot: see `Vat.hung_up`.
+        if (tls) decrypt(link) catch return driver.ended(c, session);
+        const closed = tls and link.tls.received_close_notify;
+        if ((layer.wire_ended or closed) and !c.hung_up) {
+            c.hung_up = true;
+            vat.apply(.{ .hung_up = session });
+        }
+        return;
+    }
     while (c.state == .open and !c.read_ended and vat.read_allowed(session)) {
-        const tls = link.in == &link.tls.reader;
         if (tls) decrypt(link) catch return driver.ended(c, session);
         const step_result = if (link.websocket) |role|
             driver.take_ws(c, layer, role, session)
@@ -814,13 +840,14 @@ fn decode(driver: *UringDriver, c: *Connection, layer: *Layer, session: u16) voi
         } orelse break;
         link.in.toss(used);
     }
-    // The peer's TLS ended, and every whole message it sent before went to
-    // the vat: what is left, a frame cut short, can never be whole. The
-    // loop stopped for want of bytes, not for a message held back for the
-    // next turn, which has left the buffer but not reached the vat.
+    // The peer's stream or TLS ended, and every whole message it sent
+    // before went to the vat: what is left, a frame cut short, can never
+    // be whole. The loop stopped for want of bytes, not for a message held
+    // back for the next turn, which has left the buffer but not reached
+    // the vat.
+    const closed = layer.wire_ended or (tls and link.tls.received_close_notify);
     if (c.state == .open and !c.read_ended and !c.held_back and !c.starved and
-        vat.read_allowed(session) and link.in == &link.tls.reader and
-        link.tls.received_close_notify)
+        vat.read_allowed(session) and closed)
     {
         driver.ended(c, session);
     }

@@ -13190,6 +13190,89 @@ test "a vat over WebSocket over TLS ends when TLS ends mid-frame" {
     for (drivers) |driver| try test_wss_ends_mid_frame(driver);
 }
 
+/// Bootstraps a `TestStreaming` server over TLS and sends `count` stream
+/// calls at once: one runs, the next wait for it, and those after
+/// `calls_max` park the reader.
+fn tls_stream_calls(io: Io, peer: *TlsVatPeer, impl: *const TestStreamingImpl, count: u32) !void {
+    var bootstrap: capnp.MessageBuilder = try .init(testing.allocator);
+    defer bootstrap.deinit();
+    (try (try bootstrap.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try peer.send_message(io, &bootstrap);
+    var reply = (try peer.next()) orelse return error.ConnectionClosed;
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    const cap = (try (try ret.get_results()).get_cap_table()).get(0).get_sender_hosted();
+    reply.deinit();
+    for (1..count + 1) |question| {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+        call.set_question_id(@intCast(question));
+        call.set_interface_id(Streaming.type_id);
+        call.set_method_id(StreamI.id);
+        (try call.init_target()).set_imported_cap(cap);
+        _ = try (try call.init_params()).get_content().init_struct(0, 0);
+        try capnp.write_message(&peer.out.writer, &msg);
+    }
+    try peer.flush(io, false);
+    const vat = &peer.node.vat;
+    try wait_running(io, vat, impl);
+    while ((try vat.sync(io)).parked == 0) try settle_pause(io);
+}
+
+/// A peer whose calls stall the vat and that then ends its TLS, as kj's
+/// `shutdownWrite` does, without closing the socket, ends the stall, as a
+/// TCP peer's half-close does.
+fn test_tls_close_notify_ends_a_stall(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var peer: TlsVatPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(Streaming, &impl), false);
+    defer peer.deinit(io);
+    const vat = &peer.node.vat;
+    try tls_stream_calls(io, &peer, &impl, Pair.options.calls_max + 1);
+
+    try peer.flush(io, true);
+    // The vat drops the parked call as it aborts the session.
+    const ended = for (0..settle_rounds_max) |_| {
+        if ((try vat.sync(io)).parked == 0) break true;
+        try settle_pause(io);
+    } else false;
+    while (impl.running()) {
+        impl.fulfill(io);
+        _ = try vat.sync(io);
+    }
+    try testing.expect(ended);
+}
+
+/// Calls held back over TLS go once the calls before them end, while the
+/// vat reads on for the peer's end.
+fn test_tls_held_calls_go(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var peer: TlsVatPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(Streaming, &impl), false);
+    defer peer.deinit(io);
+    const vat = &peer.node.vat;
+    const count = Pair.options.calls_max + 3;
+    try tls_stream_calls(io, &peer, &impl, count);
+    for (1..count + 1) |question| {
+        try wait_running(io, vat, &impl);
+        impl.fulfill(io);
+        var reply = (try peer.next()) orelse return error.ConnectionClosed;
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(question, ret.get_answer_id());
+    }
+}
+
+test "calls held back over TLS go once they may" {
+    for (drivers) |driver| try test_tls_held_calls_go(driver);
+}
+
+test "a vat over TLS sees a close_notify while reading is held back" {
+    for (drivers) |driver| try test_tls_close_notify_ends_a_stall(driver);
+}
+
 test "a vat over TLS reads every message before a close_notify" {
     for (drivers) |driver| try test_tls_messages_before_close_notify(driver);
 }
