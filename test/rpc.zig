@@ -12846,6 +12846,47 @@ fn test_ws_refuses_text(driver: Driver) !void {
     try testing.expect(try peer.closed());
 }
 
+/// A message read while every slot is taken goes to the vat once one is
+/// free, without waiting for the peer to send more.
+fn test_ws_waits_for_a_slot(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    const vat = &peer.node.vat;
+
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    var bytes: Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try capnp.write_message(&bytes.writer, &msg);
+
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    // The actor spills the slots it holds at the end of each turn.
+    for (0..2) |_| {
+        _ = try vat.sync(io);
+        while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    }
+    try peer.send(io, true, .binary, bytes.written());
+    // The vat reads the message and finds no slot for it.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    // Wakes the actor, as a command that frees a slot would.
+    _ = try vat.sync(io);
+
+    const opcode, const payload = try peer.next();
+    try testing.expectEqual(ws.Opcode.binary, opcode);
+    var in: Io.Reader = .fixed(payload);
+    var reply = try capnp.read_message(testing.allocator, &in, .{});
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(0, ret.get_answer_id());
+}
+
 const ws_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .websocket, .uring_websocket } else &.{.websocket};
 
 test "a connection answering a ping its peer does not read ends when canceled" {
@@ -12882,6 +12923,10 @@ test "a connection answering a ping its peer does not read ends when canceled" {
     }
     // Hangs unless the canceled reader ends the connection.
     peer.connections.cancel(io);
+}
+
+test "a vat over WebSocket reads a message once a slot is free" {
+    for (ws_drivers) |driver| try test_ws_waits_for_a_slot(driver);
 }
 
 test "a vat over WebSocket reads a fragmented message and answers a ping" {

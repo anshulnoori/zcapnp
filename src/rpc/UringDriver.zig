@@ -90,6 +90,10 @@ const Connection = struct {
     budget: u32 = 0,
     /// Frames were left for the next turn, which must not sleep.
     held_back: bool = false,
+    /// A layer's message found no free slot: what it holds waits for one,
+    /// which a later turn tries again, instead of a read the peer may
+    /// never answer.
+    starved: bool = false,
     /// The peer closed, a read failed, or the vat refused a frame.
     read_ended: bool = false,
     /// Watching for the peer to hang up while reading is held back.
@@ -404,6 +408,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     }
     c.budget = Vat.read_ahead_max(driver.vat.options);
     c.held_back = false;
+    c.starved = false;
     if (c.tail_slot != none) {
         if (c.state == .open) driver.move_tail(c, session) else driver.release_tail(c);
     }
@@ -418,7 +423,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         }
     }
     if (c.state == .open and driver.vat.read_allowed(session) and !c.reading and
-        !c.read_ended and c.tail_slot == none and !c.held_back)
+        !c.read_ended and c.tail_slot == none and !c.held_back and !c.starved)
     {
         if (c.layer) |layer| {
             try queue_wire_read(ring, c, layer, session);
@@ -845,7 +850,10 @@ fn decrypt(link: *Link) !void {
 /// to retry on a later turn.
 fn message_slot(driver: *UringDriver, c: *Connection) ?[]u8 {
     if (c.read_slot == none) {
-        c.read_slot = take_slot(driver.vat) orelse return null;
+        c.read_slot = take_slot(driver.vat) orelse {
+            c.starved = true;
+            return null;
+        };
         c.read_bytes = 0;
     }
     return driver.vat.slot_bytes(c.read_slot);
