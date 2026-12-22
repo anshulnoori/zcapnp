@@ -1396,9 +1396,15 @@ fn copy_element(dst: StructBuilder, src: StructReader, size: Size, canonical: bo
 /// recurses once per level of nesting, which the reader's nesting limit
 /// bounds.
 pub fn total_size(p: PointerReader) Error!u64 {
-    if (p.is_capability()) return 0;
-    const t = (try p.resolve()) orelse return 0;
-    if (kind_of(t.tag) == .@"struct") {
+    if (p.is_null()) return 0;
+    // A near pointer tells its kind itself: only a far one needs resolving
+    // here, as `get_struct` and `get_list` resolve it again.
+    const kind = switch (kind_of(word_at(p.seg, p.word))) {
+        .other => return 0,
+        .far => kind_of((try p.resolve()).?.tag),
+        else => |k| k,
+    };
+    if (kind == .@"struct") {
         const s = try p.get_struct(null);
         var n: u64 = s.data.len / word_bytes + s.ptr_count;
         for (0..s.ptr_count) |i| n += try total_size(s.get_pointer(@intCast(i)));

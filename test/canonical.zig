@@ -195,3 +195,21 @@ test "total_size counts every word a value takes" {
     var mr = try capnp.MessageReader.init(&segs, .{});
     try testing.expectEqual(mb.segment(0).len / 8 - 1, try capnp.total_size(mr.root()));
 }
+
+// Far pointers resolve to what they land on: the value counts the same
+// across many segments as in one.
+test "total_size follows far pointers" {
+    var one = try capnp.MessageBuilder.init(gpa);
+    defer one.deinit();
+    try conformance.init_test_message(try one.init_root(t.TestAllTypes));
+    var many = try capnp.MessageBuilder.init(gpa);
+    defer many.deinit();
+    many.arena.next_size = 1;
+    many.arena.grow = false;
+    try conformance.init_test_message(try many.init_root(t.TestAllTypes));
+    try testing.expect(many.segment_count() > 50);
+    var segs: [capnp.max_segments][]const u8 = undefined;
+    for (0..many.segment_count()) |i| segs[i] = many.segment(@intCast(i));
+    var mr = try capnp.MessageReader.init(segs[0..many.segment_count()], .{});
+    try testing.expectEqual(one.segment(0).len / 8 - 1, try capnp.total_size(mr.root()));
+}
