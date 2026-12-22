@@ -60,8 +60,18 @@ pair() {
     kill "$pid"
     return 1
   fi
-  kill "$pid"
-  wait "$pid" 2>/dev/null || true
+  # The server must still run: one that crashed once its client left
+  # exits with its own status, not SIGTERM's 143. The pause lets it handle
+  # the hang-up first; a server that died is reaped by the wait.
+  sleep 0.5
+  kill "$pid" 2>/dev/null || true
+  local status=0
+  wait "$pid" 2>/dev/null || status=$?
+  if [ "$status" -ne 143 ]; then
+    echo "FAIL $name: server exited with $status"
+    cat "$log"
+    return 1
+  fi
   echo "ok   $name"
 }
 
