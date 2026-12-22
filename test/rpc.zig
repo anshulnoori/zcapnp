@@ -8364,3 +8364,288 @@ test "a deferred handle used again after finish does nothing" {
         p.deinit(io);
     }
 }
+
+/// Reads the vat's next `Call` and returns its cap table's length.
+fn next_call_caps(raw: *Raw) !u32 {
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() != .call) continue;
+        return (try (try (try root.get_call()).get_params()).get_cap_table()).len();
+    }
+}
+
+/// `echo` tail-calls `echo` on its capability, as `TestMoreStuffImpl` in
+/// tail mode. The first `hold` keeps its capability; a later one calls
+/// `echo` on the kept one from this method, passing its capability: a
+/// call the vat builds, which is not a forwarded frame.
+const BuiltCallImpl = struct {
+    io: Io,
+    held: rpc.Client = .{},
+    x: ?rpc.Promise(MoreStuff.Methods.echo) = null,
+
+    pub const partial = true;
+
+    pub fn echo(_: *BuiltCallImpl, call: rpc.Call(MoreStuff.Methods.echo)) rpc.Error!void {
+        const cap = try (try call.params()).get_cap();
+        return call.tail_call(try call.tail_request(cap.raw, MoreStuff.Methods.echo));
+    }
+
+    pub fn hold(self: *BuiltCallImpl, call: rpc.Call(MoreStuff.Methods.hold)) rpc.Error!void {
+        const cap = try (try call.params()).get_cap();
+        if (self.held.is_null()) {
+            self.held = cap.raw.dup();
+            return;
+        }
+        const ms: MoreStuff.Client = .{ .raw = self.held };
+        var req = try ms.echo(self.io);
+        try (try req.params()).set_cap(.{ .raw = cap.raw });
+        self.x = try req.send(self.io);
+    }
+};
+
+/// As "a waiting call that frees a question goes first", but the waiting
+/// call X is one the vat built (a server's call), so its cap table, not a
+/// forwarded frame, holds the last reference to the pipeline on question
+/// R2. Once R3 settles, X takes its question; dropping X's capability
+/// then frees R2, which settles and sends Y, waiting behind X. X must go
+/// first (E-order), and Y must go then, not only at X's `Return`.
+fn test_built_call_frees_a_question(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 4;
+    var impl: BuiltCallImpl = .{ .io = io };
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(MoreStuff, &impl), options);
+    defer raw.deinit(io);
+    defer if (impl.x) |*x| x.deinit(io);
+    defer impl.held.release(io);
+    const bootstrap = try raw.bootstrap_export(io);
+    // Q1: the vat holds the peer's export 7.
+    try raw.send_call(io, &minter, .{
+        .question = 1,
+        .target = bootstrap,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var held = try raw.next_return(1);
+    held.deinit();
+    try raw.send_finish(io, 1, false);
+    _ = try raw.sync(io, 0);
+    // Four echoes, each a tail call back here: questions R1 to R4.
+    for (2..6) |q| {
+        try raw.send_call(io, &minter, .{
+            .question = @intCast(q),
+            .target = bootstrap,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 5 }},
+        });
+        const tail = try raw.next_call();
+        try send_results_sent_elsewhere(&raw, io, tail);
+    }
+    _ = try raw.sync(io, 0);
+    // Q10: the server builds X on export 7, carrying a pipeline on echo 3
+    // (R2). X waits for a question.
+    try raw.send_call(io, &minter, .{
+        .question = 10,
+        .target = bootstrap,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .receiver_answer_field = .{ .question = 3, .field = 0 } }},
+    });
+    var ret10 = try raw.next_return(10);
+    ret10.deinit();
+    try raw.send_finish(io, 10, false);
+    // Y, pipelined on echo 2 so forwarded to R1, waits behind X.
+    try raw.send_call(io, &minter, .{
+        .question = 11,
+        .target = bootstrap,
+        .promised = 2,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+    });
+    // Echo 3 goes, so X's capability is all that holds R2.
+    try raw.send_finish(io, 3, false);
+    const before = try raw.sync(io, 0);
+    // Echo 4 goes, which frees R3 and settles it: X takes its question.
+    try raw.send_finish(io, 4, false);
+    const after = try raw.sync(io, 0);
+    // X, Y, and the Finish of R2 and of R3.
+    try testing.expectEqual(4, after.frames_sent - before.frames_sent);
+    try testing.expectEqual(1, try next_call_caps(&raw));
+    try testing.expectEqual(0, try next_call_caps(&raw));
+}
+
+test "a built call whose capability frees a question goes first" {
+    for (drivers) |driver| try test_built_call_frees_a_question(driver);
+}
+
+const BigTextFoo = struct {
+    pub const partial = true;
+
+    pub fn foo(_: *BigTextFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        const text: [2000]u8 = @splat('a');
+        try (try call.results()).set_x(&text);
+    }
+};
+
+/// Each `wait` gives a response its own copy of the result's reader, with
+/// a whole traversal budget: reading one response does not spend another's.
+fn test_response_budget(driver: Driver) !void {
+    const io = testing.io;
+    var impl: BigTextFoo = .{};
+    var pair: Pair = undefined;
+    pair.actors = .init;
+    pair.connections = .init;
+    var server_options = Pair.options;
+    server_options.bootstrap = rpc.Server.of(TestInterface, &impl);
+    try pair.server.start(io, driver, server_options, &pair.actors);
+    var client_options = Pair.options;
+    // Room to read the 2000-byte text (251 words) twice, not three times.
+    client_options.reader.traversal_limit_words = 700;
+    try pair.client.start(io, driver, client_options, &pair.actors);
+    defer pair.deinit(io);
+    const a, const b = try loopback(io);
+    pair.server_session = try pair.server.attach(io, &pair.connections, b);
+    pair.client_session = try pair.client.attach(io, &pair.connections, a);
+    const cap = try pair.bootstrap(io, TestInterface);
+    defer cap.raw.release(io);
+    var request = try cap.foo(io);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    for (0..3) |_| {
+        var response = try promise.wait(io);
+        for (0..2) |_| try testing.expectEqual(2000, (try (try response.results()).get_x()).len);
+    }
+}
+
+test "each wait's response has its own traversal budget" {
+    for (drivers) |driver| try test_response_budget(driver);
+}
+
+// Each vat keys its id hash with its own secret seed, so a peer cannot
+// pick question or import ids that share a slot in every vat.
+test "two vats hash an id differently" {
+    const io = testing.io;
+    const options: rpc.Options = .{ .sessions_max = 1, .calls_max = 1, .message_bytes_max = 16 * 1024, .caps_max = 4 };
+    var a: rpc.Vat = undefined;
+    try a.init(testing.allocator, io, options);
+    defer a.deinit();
+    var b: rpc.Vat = undefined;
+    try b.init(testing.allocator, io, options);
+    defer b.deinit();
+    var same: u32 = 0;
+    for (0..64) |id| {
+        if (a.ids.hash(@intCast(id)) == b.ids.hash(@intCast(id))) same += 1;
+    }
+    try testing.expect(same < 4);
+}
+
+/// The std.Io reader holds back while a call of the peer is parked, and a
+/// task watches the connection meanwhile. Canceling the connection while
+/// it waits ends that task too, before the stream closes.
+fn test_cancel_held_read(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 1;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var held = try r.raw.next_return(1);
+    held.deinit();
+    try r.raw.send_finish(io, 1, false);
+    // Q2 calls export 7, which never answers: the vat's one answer.
+    try r.call(io, .{
+        .question = 2,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.call_held.id,
+    });
+    _ = try r.raw.next_call();
+    // Q3 parks, and the reader holds back.
+    try r.call(io, .{
+        .question = 3,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_null.id,
+    });
+    const u = try r.raw.sync(io, 1);
+    try testing.expectEqual(1, u.parked);
+    // Let the reader reach its held wait.
+    try io.sleep(.fromMilliseconds(20), .awake);
+    r.raw.connections.cancel(io);
+    try r.impl.tasks.await(io);
+    while ((try r.raw.node.vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+}
+
+test "canceling a connection whose read is held ends its watch" {
+    for (0..20) |_| try test_cancel_held_read(.io);
+}
+
+/// io_uring: while a call of the peer is parked, frames read with it stay
+/// in the driver's buffer: they do not each take a slot.
+fn test_parked_tail(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 1;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var held = try r.raw.next_return(1);
+    held.deinit();
+    try r.raw.send_finish(io, 1, false);
+    // Q2 calls export 7, which never answers: the vat's one answer.
+    try r.call(io, .{
+        .question = 2,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.call_held.id,
+    });
+    _ = try r.raw.next_call();
+    _ = try r.raw.sync(io, 1);
+    // Twenty calls in one write: the first parks, the rest wait unread.
+    cork(r.raw.stream, true);
+    for (3..23) |q| try r.call(io, .{
+        .question = @intCast(q),
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_null.id,
+    });
+    cork(r.raw.stream, false);
+    const vat = &r.raw.node.vat;
+    var u = try vat.sync(io);
+    for (0..2000) |_| {
+        if (u.parked > 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+        u = try vat.sync(io);
+    }
+    try io.sleep(.fromMilliseconds(20), .awake);
+    u = try vat.sync(io);
+    try testing.expect(u.parked <= 2);
+    // The peer goes: the held call fails, and everything is freed.
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "frames behind a parked call stay unread" {
+    for (drivers) |driver| try test_parked_tail(driver);
+}
