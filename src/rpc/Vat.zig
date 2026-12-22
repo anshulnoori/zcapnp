@@ -1435,7 +1435,8 @@ pub fn apply(vat: *Vat, command: Command) void {
             // Released already, and its promise went with it.
             if (e.generation != b.client.generation or e.kind != .pipeline) return;
             vat.start_bootstrap(b.session, e.kind.pipeline.promise);
-            vat.pipeline_link(b.client.index);
+            // A tail call the method made to it may have linked it.
+            vat.link_posted(b.client);
         },
         .link => |c| vat.link_posted(c),
         .drop_promise => |h| {

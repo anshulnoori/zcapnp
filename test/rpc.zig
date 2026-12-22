@@ -11816,3 +11816,61 @@ test "a method ending deferred calls fails when no slot is free" {
         try testing.expectEqual(0, (try vat.sync(io)).deferred);
     }
 }
+
+/// Bootstraps a peer from a method and tail-calls the bootstrap client:
+/// the tail call links the pipeline before the posted `.bootstrap` runs.
+const BootstrapTail = struct {
+    vat: *rpc.Vat,
+    session: u16,
+    boot: rpc.Client = .{},
+
+    fn server(self: *BootstrapTail) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *BootstrapTail = @ptrCast(@alignCast(ptr));
+        self.boot = try self.vat.bootstrap(self.vat.io, self.session);
+        ctx.tail_call(try ctx.tail_request(self.boot, 1, 1));
+    }
+};
+
+test "a method tail-calls a bootstrap client it made" {
+    for (drivers) |driver| try test_bootstrap_tail(driver);
+}
+
+fn test_bootstrap_tail(driver: Driver) !void {
+    const io = testing.io;
+    const options = Pair.options;
+    var remote_impl: FailZero = .{};
+    var remote_options = options;
+    remote_options.bootstrap = remote_impl.server();
+    var actors: Io.Group = .init;
+    var remote: Node = undefined;
+    try remote.start(io, driver, remote_options, &actors);
+    defer remote.deinit();
+    var local: Node = undefined;
+    try local.start(io, driver, options, &actors);
+    defer local.deinit();
+    var connections: Io.Group = .init;
+    defer {
+        local.stop(io);
+        remote.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+    }
+    const a, const b = try loopback(io);
+    _ = try remote.attach(io, &connections, a);
+    const session = try local.attach(io, &connections, b);
+    const vat = &local.vat;
+    var impl: BootstrapTail = .{ .vat = vat, .session = session };
+    const cap = try vat.local_client(io, impl.server());
+    defer cap.release(io);
+    var promise: struct { raw: rpc.Vat.RawPromise } = .{
+        .raw = try (try vat.request_start(io, cap, 1, 0)).send(io),
+    };
+    defer promise.raw.deinit(io);
+    defer impl.boot.release(io);
+    try wait_bounded(io, &promise);
+    _ = try promise.raw.wait(io);
+}
