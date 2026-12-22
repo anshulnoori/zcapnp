@@ -463,6 +463,8 @@ pub const Slot = struct {
     /// The driver returns it with `.written`.
     writing: bool = false,
     next: u32 = none,
+    /// The entry before it in a list of `next_of` entries.
+    prev: u32 = none,
     /// For a call: its target and the promise that gets its result.
     target: Client = .{},
     promise: Handle = .{},
@@ -493,6 +495,7 @@ const Probe = struct {
         reflect: struct { session: u16, id: u32 },
     } = .free,
     next: u32 = none,
+    prev: u32 = none,
     /// The list it waits in, for a cancel to take it out.
     queue: ?*List = null,
 
@@ -613,8 +616,10 @@ const PromiseEntry = struct {
     deferred_taken: bool = false,
     /// Calls on this promise's pipeline waiting for a local result.
     queued: List = .{},
-    /// While its call waits in a list, unsent: that list.
+    /// While its call waits in a list, unsent: that list, and the call's
+    /// slot.
     queue: ?*List = null,
+    call: u32 = none,
     /// The first of the pipeline clients on this promise: see
     /// `ClientEntry.pipeline_next`.
     pipelines: u32 = none,
@@ -2411,20 +2416,12 @@ fn promise_new(vat: *Vat) ?u32 {
 /// a server method, where C++'s flow control would keep it.
 fn promise_drop(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
-    if (p.queue) |list| if (p.refs.load(.monotonic) == 2 and !p.stream.sender) {
-        var prev: u32 = none;
-        var at = list.head;
-        while (at != none) : (at = vat.next_of(at).*) {
-            if (at < vat.slots.len and vat.slots[at].promise.index == index) break;
-            prev = at;
-        } else unreachable;
-        const next = vat.next_of(at).*;
-        if (prev == none) list.head = next else vat.next_of(prev).* = next;
-        if (list.tail == at) list.tail = prev;
-        vat.next_of(at).* = none;
-        p.queue = null;
+    if (p.queue != null and p.refs.load(.monotonic) == 2 and !p.stream.sender) {
+        const at = p.call;
+        assert(vat.slots[at].promise.index == index);
+        vat.list_remove(at);
         vat.fail_call(at, .init(.failed, "canceled"));
-    };
+    }
     vat.promise_unref(index);
 }
 
@@ -2556,6 +2553,7 @@ fn deliver_all(vat: *Vat, list: *List, uncanceled: bool, later: bool) void {
         const at_next = vat.next_of(at);
         const next = at_next.*;
         at_next.* = none;
+        vat.prev_of(at).* = none;
         vat.queue_of(at).* = null;
         if (uncanceled and vat.canceled(at)) {
             vat.fail_call(at, .init(.failed, "canceled"));
@@ -2581,14 +2579,33 @@ fn list_push(vat: *Vat, list: *List, index: u32) void {
     } else {
         vat.next_of(list.tail).* = index;
     }
+    vat.prev_of(index).* = list.tail;
     list.tail = index;
     vat.queue_of(index).* = list;
+    if (index < vat.slots.len) vat.promises[vat.slots[index].promise.index].call = index;
+}
+
+/// Takes an entry out of the list it waits in.
+fn list_remove(vat: *Vat, index: u32) void {
+    const list = vat.queue_of(index).*.?;
+    const prev = vat.prev_of(index).*;
+    const next = vat.next_of(index).*;
+    if (prev == none) list.head = next else vat.next_of(prev).* = next;
+    if (next == none) list.tail = prev else vat.prev_of(next).* = prev;
+    vat.next_of(index).* = none;
+    vat.prev_of(index).* = none;
+    vat.queue_of(index).* = null;
 }
 
 /// The link of a list entry: a call's slot, or a probe past the slots.
 fn next_of(vat: *Vat, index: u32) *u32 {
     if (index < vat.slots.len) return &vat.slots[index].next;
     return &vat.probes[index - vat.slots.len].next;
+}
+
+fn prev_of(vat: *Vat, index: u32) *u32 {
+    if (index < vat.slots.len) return &vat.slots[index].prev;
+    return &vat.probes[index - vat.slots.len].prev;
 }
 
 /// The list an entry waits in: kept on a call's promise, so `link` can
@@ -3402,21 +3419,8 @@ fn finish_probe(vat: *Vat, index: u32, at: ?u32) void {
 
 /// Takes probe `i` out of the list it waits in, and frees it with nothing.
 fn drop_probe(vat: *Vat, i: u32) void {
-    const probe = &vat.probes[i];
     const index: u32 = @intCast(vat.slots.len + i);
-    const list = probe.queue.?;
-    var prev: u32 = none;
-    var at = list.head;
-    var count: u32 = 0;
-    while (at != index) : (count += 1) {
-        assert(at != none and count < vat.slots.len + vat.probes.len);
-        prev = at;
-        at = vat.next_of(at).*;
-    }
-    if (prev == none) list.head = probe.next else vat.next_of(prev).* = probe.next;
-    if (list.tail == index) list.tail = prev;
-    probe.next = none;
-    probe.queue = null;
+    vat.list_remove(index);
     vat.finish_probe(index, null);
 }
 
