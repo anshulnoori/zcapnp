@@ -3009,7 +3009,11 @@ fn deliver(vat: *Vat, index: u32) void {
     if (e.embargo != null) return vat.list_push(&e.queued, index);
     switch (e.kind) {
         .free, .forward => unreachable,
-        .promise => return vat.list_push(&e.queued, index),
+        // `shutdown` broke every local promise it found, as nothing would
+        // resolve one later: one a task made since breaks too.
+        .promise => if (vat.stopping) {
+            return vat.fail_call(index, .init(.disconnected, "vat shut down"));
+        } else return vat.list_push(&e.queued, index),
         .broken => |f| return vat.fail_call(index, f),
         .local => |server| {
             // After `shutdown`, nothing would apply the end of a deferred
@@ -3085,7 +3089,8 @@ fn waits_at(vat: *Vat, at: u32) ?*List {
     if (e.embargo != null) return &e.queued;
     return switch (e.kind) {
         .free, .forward => unreachable,
-        .promise => &e.queued,
+        // See `deliver`.
+        .promise => if (vat.stopping) null else &e.queued,
         .import => |imp| if (imp.promise) &e.queued else null,
         .pipeline => |pl| &vat.promises[pl.promise].queued,
         .local => if (e.stream.busy) &e.queued else null,

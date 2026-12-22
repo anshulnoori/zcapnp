@@ -7855,3 +7855,47 @@ fn test_local_call_after_shutdown(driver: Driver) !void {
 test "a local call applied after shutdown fails" {
     for (drivers) |driver| try test_local_call_after_shutdown(driver);
 }
+
+const ShutdownRacer = struct {
+    promises: [8]rpc.Promise(TestInterface.Methods.foo) = undefined,
+    sent: usize = 0,
+    go: std.atomic.Value(bool) = .init(false),
+
+    /// Makes local promises and calls them while the vat shuts down.
+    fn run(racer: *ShutdownRacer, vat: *rpc.Vat, io: Io) void {
+        while (!racer.go.load(.acquire)) std.atomic.spinLoopHint();
+        for (&racer.promises) |*promise| {
+            const p = rpc.new_promise(TestInterface.Client, vat) catch return;
+            defer p.client.raw.release(io);
+            var request = p.client.foo(io) catch return;
+            promise.* = request.send(io) catch return;
+            racer.sent += 1;
+        }
+    }
+};
+
+// A local promise a task makes while the vat applies its shutdown is
+// broken too: a call on it fails, where nothing would ever resolve it.
+test "a call on a local promise made during shutdown fails" {
+    const io = testing.io;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    for (0..1000) |_| {
+        var vat: rpc.Vat = undefined;
+        try vat.init(testing.allocator, io, Pair.options);
+        defer vat.deinit();
+        var actor = try io.concurrent(rpc.IoDriver.run, .{&vat});
+        var racer: ShutdownRacer = .{};
+        var task = try io.concurrent(ShutdownRacer.run, .{ &racer, &vat, io });
+        racer.go.store(true, .release);
+        for (0..prng.random().uintLessThan(u32, 4000)) |_| std.atomic.spinLoopHint();
+        rpc.IoDriver.shutdown(&vat, io);
+        task.await(io);
+        actor.await(io) catch {};
+        // The actor is gone: a call still pending would never end.
+        for (racer.promises[0..racer.sent]) |*promise| {
+            const entry = &vat.promises[promise.raw.handle.index];
+            try testing.expectEqual(.done, @atomicLoad(@TypeOf(entry.state), &entry.state, .acquire));
+            promise.deinit(io);
+        }
+    }
+}
