@@ -6149,8 +6149,27 @@ fn test_send_after_shutdown(driver: Driver) !void {
         };
         try io.sleep(.fromMilliseconds(1), .awake);
     }
-    const request = try client.get_call_sequence(io);
-    try testing.expectError(error.Closed, request.send(io));
+    // Each use fails at once and keeps nothing, so none waits for an entry
+    // that nothing frees any more: more of them than the vat has.
+    var done: std.atomic.Value(bool) = .init(false);
+    var uses = try io.concurrent(use_after_shutdown, .{ io, client.raw, &done });
+    defer uses.cancel(io) catch {};
+    for (0..5000) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.UseWaits;
+    try uses.await(io);
+}
+
+fn use_after_shutdown(io: Io, c: rpc.Client, done: *std.atomic.Value(bool)) !void {
+    defer done.store(true, .release);
+    const vat = c.vat.?;
+    for (0..vat.promises.len + vat.slots.len) |_| {
+        const client: t.TestMoreStuff.Client = .{ .raw = c };
+        try testing.expectError(error.Closed, client.get_call_sequence(io));
+        try testing.expectError(error.Closed, vat.bootstrap(io, 0));
+        try testing.expectError(error.Closed, vat.local_server(io, c));
+    }
 }
 
 test "a call sent after shutdown fails" {

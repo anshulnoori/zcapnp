@@ -984,6 +984,9 @@ answers_shared: u32 = 0,
 unparks_pending: bool = false,
 /// The vat got `shutdown`: parking no longer stops a reader.
 stopping: bool = false,
+/// The inbox closed: tasks fail at once instead of taking entries that
+/// nothing would free any more.
+closed: std.atomic.Value(bool) = .init(false),
 /// Nodes peers' messages made, in open sessions or orphaned by closed
 /// ones: at most `sessions_max` shares, so orphans kept alive by local
 /// code never take the local share.
@@ -2091,6 +2094,7 @@ fn resolve_local(vat: *Vat, node: Client, to: Client) void {
 /// Fails with `Overloaded` when every probe is in use.
 pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
     if (c.is_null()) return null;
+    if (vat.closed.load(.acquire)) return error.Closed;
     if (vat.probes_local.fetchAdd(1, .acquire) >= probes_local_max(vat.options)) {
         _ = vat.probes_local.fetchSub(1, .release);
         return error.Overloaded;
@@ -2186,6 +2190,7 @@ fn promise_init(vat: *Vat, index: u32, refs: u32) void {
 
 /// A new pending promise with one reference. Any task.
 fn promise_new_user(vat: *Vat, io: Io) Error!u32 {
+    if (vat.closed.load(.acquire)) return error.Closed;
     const index = vat.promise_free.getOne(io) catch |err| return map_queue_error(err);
     vat.promise_init(index, 1);
     return index;
@@ -2645,7 +2650,7 @@ pub const RawRequest = struct {
         vat.promises[p].stream.sender = stream;
         vat.slots[self.slot].promise = vat.promise_handle(p);
         // After `shutdown` nothing would route the call or wake its waiter.
-        // Its slot and promise go with the vat.
+        // Its slot and promise, taken as the inbox closed, go with the vat.
         vat.inbox.putOneUncancelable(io, .{ .call = self.slot }) catch return error.Closed;
         if (vat.wake) |w| w.function(w.ctx);
         return .{ .vat = vat, .handle = vat.promise_handle(p) };
@@ -2683,6 +2688,7 @@ pub fn request_start(
     interface_id: u64,
     method_id: u16,
 ) Error!RawRequest {
+    if (vat.closed.load(.acquire)) return error.Closed;
     const request: RawRequest = .{ .vat = vat, .slot = try vat.take_big(io) };
     try request_init(request, io, target, interface_id, method_id);
     return request;
@@ -2960,6 +2966,7 @@ fn fail_deferred(vat: *Vat) void {
     // the close, and the actor applies it. A local server may end a call
     // on the actor as completing one runs it, so completion waits.
     vat.deferred_lock.lockUncancelable(vat.io);
+    vat.closed.store(true, .release);
     vat.inbox.close(vat.io);
     for (vat.promises) |*p| p.deferred_taken = p.deferred_held.swap(false, .acq_rel);
     vat.deferred_lock.unlock(vat.io);
