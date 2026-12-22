@@ -138,8 +138,8 @@ for driver in "" --uring; do
 done
 
 # WebSocket and TLS, as capnp/compat/websocket-rpc.h and kj/compat/tls.h
-# carry RPC, on the std.Io driver. The Zig side has no TLS server: Zig's
-# std library has only a TLS client.
+# carry RPC, on both drivers. The Zig side has no TLS server: Zig's std
+# library has only a TLS client.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
   -subj /CN=localhost -addext subjectAltName=DNS:localhost \
   -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
@@ -152,13 +152,18 @@ for transport in ws tls wss; do
     [ -n "$kind" ] && passes=2
     pair "$name: c++ client, c++ server" \
       "$peer/testpeer ${kind}server" "$peer/testpeer ${kind}client" $passes
-    pair "$name: zig client, c++ server" \
-      "$peer/testpeer ${kind}server" "$p ${kind}client" $passes
-    if [ "$transport" = ws ]; then
-      pair "$name: c++ client, zig server" \
-        "$p ${kind}server" "$peer/testpeer ${kind}client" $passes
-      pair "$name: zig client, zig server" "$p ${kind}server" "$p ${kind}client" $passes
-    fi
+    for driver in "" --uring; do
+      d=${driver:-std.Io}
+      d=${d#--}
+      pair "$name: zig client ($d), c++ server" \
+        "$peer/testpeer ${kind}server" "$p ${kind}client $driver" $passes
+      if [ "$transport" = ws ]; then
+        pair "$name: c++ client, zig server ($d)" \
+          "$p ${kind}server $driver" "$peer/testpeer ${kind}client" $passes
+        pair "$name: zig client ($d), zig server ($d)" \
+          "$p ${kind}server $driver" "$p ${kind}client $driver" $passes
+      fi
+    done
   done
 done
 unset TESTPEER_TRANSPORT

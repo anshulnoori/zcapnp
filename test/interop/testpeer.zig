@@ -18,7 +18,7 @@
 //! streaming server, a long stream under flow control and a stream call
 //! that fails.
 //!
-//! On the std.Io driver, either role runs over WebSocket or TLS too, as
+//! On either driver, either role runs over WebSocket or TLS too, as
 //! testpeer.c++ does: see `transport_from_env`.
 
 const std = @import("std");
@@ -65,7 +65,6 @@ pub fn main(init: std.process.Init) !void {
     const mode = args[1];
     transport = try transport_from_env(init, std.mem.endsWith(u8, mode, "server"));
     defer ca_bundle.deinit(init.gpa);
-    if (driver == .uring and (transport.tls != null or transport.websocket != null)) return usage();
     if (std.mem.eql(u8, mode, "server")) {
         var impl: TestMoreStuffImpl = .{ .io = io };
         return serve(io, address, driver, rpc.Server.of(MoreStuff, &impl));
@@ -165,7 +164,7 @@ const Node = struct {
     fn attach(node: *Node, io: Io, stream: Io.net.Stream) !u16 {
         return switch (node.driver) {
             .io => rpc.IoDriver.attach_over(&node.vat, io, &node.connections, stream, transport),
-            .uring => if (builtin.os.tag == .linux) node.uring.attach(io, stream) else unreachable,
+            .uring => if (builtin.os.tag == .linux) node.uring.attach_over(io, stream, transport) else unreachable,
         };
     }
 };

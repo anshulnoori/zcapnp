@@ -10,6 +10,10 @@
 //! ADDRESS is `HOST:PORT` for TCP or `unix:PATH`. A server prints
 //! `Listening on port N...` or `Listening...` once it accepts. `--large`
 //! sizes message slots for 1 MiB payloads, and both sides must agree on it.
+//! `--ws` runs the connection over WebSocket; a client's `--tls` and
+//! `--wss` run it over TLS, and WebSocket over TLS, to a server that
+//! terminates TLS with a certificate for "localhost" signed by the one in
+//! $BENCH_TLS_CA.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -43,6 +47,11 @@ const options_large: rpc.Options = .{
 
 const Driver = enum { io, uring };
 
+/// What `Node.attach` runs over, from the flags.
+var transport: rpc.IoDriver.Transport = .{};
+var ca_bundle: std.crypto.Certificate.Bundle = .empty;
+var ca_lock: Io.RwLock = .init;
+
 const Address = union(enum) { ip: Io.net.IpAddress, unix: Io.net.UnixAddress };
 
 pub fn main(init: std.process.Init) !void {
@@ -51,6 +60,8 @@ pub fn main(init: std.process.Init) !void {
     // Flags may come anywhere; the rest is the mode, address, and workload.
     var driver: Driver = .io;
     var options = options_small;
+    var tls = false;
+    var ws = false;
     var rest: [8][]const u8 = undefined;
     var count: usize = 0;
     for (args[1..]) |arg| {
@@ -58,6 +69,13 @@ pub fn main(init: std.process.Init) !void {
             driver = .uring;
         } else if (std.mem.eql(u8, arg, "--large")) {
             options = options_large;
+        } else if (std.mem.eql(u8, arg, "--ws")) {
+            ws = true;
+        } else if (std.mem.eql(u8, arg, "--tls")) {
+            tls = true;
+        } else if (std.mem.eql(u8, arg, "--wss")) {
+            ws = true;
+            tls = true;
         } else if (std.mem.startsWith(u8, arg, "--") or count == rest.len) {
             return usage();
         } else {
@@ -68,6 +86,24 @@ pub fn main(init: std.process.Init) !void {
     if (count < 2) return usage();
     const mode = rest[0];
     const address = try parse_address(rest[1]);
+    const server = std.mem.eql(u8, mode, "server");
+    if (ws) transport.websocket = if (server) .server else .{ .client = .{ .host = "localhost" } };
+    if (tls) {
+        if (server) return usage();
+        const path = init.environ_map.get("BENCH_TLS_CA") orelse return usage();
+        const now = Io.Timestamp.now(io, .real);
+        try ca_bundle.addCertsFromFilePath(init.gpa, io, now, .cwd(), path);
+        transport.tls = .{
+            .host = .{ .explicit = "localhost" },
+            .ca = .{ .bundle = .{
+                .gpa = init.gpa,
+                .io = io,
+                .lock = &ca_lock,
+                .bundle = &ca_bundle,
+            } },
+        };
+    }
+    defer ca_bundle.deinit(init.gpa);
     if (std.mem.eql(u8, mode, "server")) return serve(io, address, driver, options);
     if (std.mem.eql(u8, mode, "client")) {
         return run_client(io, address, driver, options, rest[2..count]);
@@ -114,8 +150,11 @@ const Node = struct {
 
     fn attach(node: *Node, io: Io, stream: Io.net.Stream) !u16 {
         return switch (node.driver) {
-            .io => rpc.IoDriver.attach(&node.vat, io, &node.connections, stream),
-            .uring => if (builtin.os.tag == .linux) node.uring.attach(io, stream) else unreachable,
+            .io => rpc.IoDriver.attach_over(&node.vat, io, &node.connections, stream, transport),
+            .uring => if (builtin.os.tag == .linux)
+                node.uring.attach_over(io, stream, transport)
+            else
+                unreachable,
         };
     }
 
