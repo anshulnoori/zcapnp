@@ -898,6 +898,7 @@ pub const MessageBuilder = struct {
         return self.arena.root_pointer();
     }
 
+    /// Starts the root as an empty struct of type `T`, a generated struct.
     pub fn init_root(self: *MessageBuilder, comptime T: type) Error!T.Builder {
         return self.arena.init_root(T);
     }
@@ -906,6 +907,7 @@ pub const MessageBuilder = struct {
         return self.arena.get_root(T);
     }
 
+    /// Sets the root to a deep copy of `value`.
     pub fn set_root(self: *MessageBuilder, comptime T: type, value: T.Reader) Error!void {
         return self.arena.set_root(T, value);
     }

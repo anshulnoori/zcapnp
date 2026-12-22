@@ -390,7 +390,8 @@ pub const SlotStack = struct {
     }
 };
 
-/// An intrusive FIFO of slots, linked through `Slot.next`.
+/// An intrusive FIFO of indexes, each linked through its own entry: see
+/// `next_of`, `waiting_next_of`, and `PromiseStream.next`.
 const List = struct {
     head: u32 = none,
     tail: u32 = none,
@@ -680,8 +681,8 @@ const Session = struct {
     questions: u16 = 0,
     /// Calls waiting for a free question, in order, and the records that
     /// must not overtake them: see `queue_record_ordered`. A node below
-    /// `slots.len` is a call's slot, linked through `Slot.next`; above, it
-    /// is `waiting_records[node - slots.len]`, linked through
+    /// `slots.len` is a call's slot, linked through `Slot.next`; from there
+    /// on, it is `waiting_records[node - slots.len]`, linked through
     /// `waiting_next`.
     waiting: List = .{},
     /// The records in `waiting`, in order, from `waiting_records_head`.
@@ -1775,8 +1776,9 @@ fn waiting_push(vat: *Vat, s: *Session, node: u32) void {
     s.waiting.tail = node;
 }
 
-/// Takes the first node of a session's `waiting`: a call's slot, or
-/// `slots.len` for the first waiting record, which the caller takes.
+/// Takes the first node of a session's `waiting`: a call's slot, or, at
+/// `slots.len` and above, the first waiting record's, which the caller
+/// takes with `waiting_record_pop`.
 fn waiting_pop(vat: *Vat, s: *Session) u32 {
     const node = s.waiting.head;
     assert(node != none);
@@ -3422,7 +3424,6 @@ fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
     vat.slot_unref(index);
 }
 
-/// Runs call `index` on `server`, the server of node `at`.
 /// The vat whose actor runs a server method on this thread, if one does.
 threadlocal var method_vat: ?*const Vat = null;
 
@@ -3432,6 +3433,7 @@ fn in_method(vat: *const Vat) bool {
     return method_vat == vat;
 }
 
+/// Runs call `index` on `server`, the server of node `at`.
 fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     const slot = &vat.slots[index];
     const p_index = slot.promise.index;

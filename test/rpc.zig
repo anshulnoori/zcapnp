@@ -2832,7 +2832,7 @@ fn test_resolve_to_itself_or_of_a_non_promise(driver: Driver) !void {
         held.deinit();
         try r.raw.send_resolve(io, 5, if (promise) .{ .sender_hosted = 5 } else null);
         if (promise) {
-            // Before the fix, calling the self-forward looped forever.
+            // Calling the self-forward must not loop forever.
             try r.call(io, .{
                 .question = 2,
                 .target = 0,
@@ -3060,8 +3060,8 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
     try raw.send_message(io, &msg);
     try drain(&raw);
 
-    // Before the fix the question counted as returned, so the abort left
-    // the call waiting forever.
+    // The question has not returned, so the abort fails the call instead
+    // of leaving it waiting forever.
     _ = try raw.sync(io, 0);
     try testing.expect(promise.failure() != null);
     try testing.expectError(error.Disconnected, promise.wait(io));
@@ -3092,8 +3092,8 @@ fn test_return_aborts_its_session_midway(driver: Driver) !void {
     const caps = try (try ret.init_results()).init_cap_table(options.caps_per_message_max);
     for (0..caps.len()) |i| caps.get(@intCast(i)).set_sender_hosted(@intCast(i));
     try raw.send_message(io, &msg);
-    // Before the fix the vat crashed here. Now it releases the excess, or
-    // aborts once the `Return` is handled, never midway.
+    // The vat releases the excess, or aborts once the `Return` is handled,
+    // never midway.
     try raw.send_bootstrap(io, 9);
     while (try raw.next()) |m| {
         var reply = m;
@@ -3255,7 +3255,7 @@ fn test_finish_cancels_a_forwarded_call(driver: Driver) !void {
             else => {},
         }
     }
-    // Before the fix neither went out until the forwarded call returned.
+    // Both went out before the forwarded call returned.
     try testing.expect(finished);
     try testing.expect(canceled);
 }
@@ -3284,7 +3284,7 @@ fn test_pipeline_resolved_to_itself(driver: Driver) !void {
         .method_id = MoreStuff.Methods.echo.id,
     });
     const forwarded = try r.raw.next_call();
-    // Before the fix, returning answer 2's own pipeline crashed the vat.
+    // Answer 2 returns its own pipeline.
     try r.raw.send_return_cap(io, &r.minter, forwarded, .{ .receiver_answer = 2 });
     var ret = try r.raw.next_return(2);
     ret.deinit();
@@ -3328,7 +3328,7 @@ fn test_pipelines_resolved_to_each_other(driver: Driver) !void {
     try r.raw.send_finish(io, 3, true);
     // Call 3 returns a pipeline on answer 2.
     try r.raw.send_return_cap(io, &r.minter, forwarded[1], .{ .receiver_answer = 2 });
-    // Before the fix, a call on answer 2 crashed the vat.
+    // A call on answer 2 runs without crashing the vat.
     try r.raw.send_call(io, &r.minter, .{
         .question = 4,
         .target = 0,
@@ -3910,7 +3910,7 @@ fn test_pipeline_cycle_freed_on_disconnect(driver: Driver) !void {
     try r.raw.send_return_cap(io, &r.minter, forwarded[0], .{ .receiver_answer = 3 });
     try r.raw.send_finish(io, 3, true);
     try r.raw.send_return_cap(io, &r.minter, forwarded[1], .{ .receiver_answer = 2 });
-    // Before the fix, two clients, two promises, and two slots leaked.
+    // No client, promise, or slot is left.
     try expect_freed_on_disconnect(io, &r);
 }
 
@@ -4341,9 +4341,9 @@ fn test_return_without_caps_needs_no_finish(driver: Driver) !void {
 }
 
 /// A vat with hundreds of frames queued for a peer that stopped reading,
-/// and then reset the connection, still shuts down: before the fix the
-/// io_uring loop drained a failed connection's outbox 64 frames per turn,
-/// and waited for a completion that never came once none was in flight.
+/// and then reset the connection, still shuts down: the io_uring loop
+/// returns a failed connection's whole outbox to the vat at once, as no
+/// completion may be left to bring it back for the rest.
 fn test_shutdown_with_a_full_outbox(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
@@ -4772,7 +4772,7 @@ fn test_shutdown_ends_writers(driver: Driver) !void {
     client.raw.release(io);
     rpc.IoDriver.shutdown(&pair.server.vat, io);
     rpc.IoDriver.shutdown(&pair.client.vat, io);
-    // Before the fix this waited forever on a writer.
+    // No writer waits forever.
     try pair.actors.await(io);
     try pair.connections.await(io);
     pair.server.deinit();
@@ -6147,10 +6147,7 @@ fn test_send_after_shutdown(driver: Driver) !void {
     var done: std.atomic.Value(bool) = .init(false);
     var uses = try io.concurrent(use_after_shutdown, .{ io, client.raw, &done });
     defer uses.cancel(io) catch {};
-    for (0..5000) |_| {
-        if (done.load(.acquire)) break;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.UseWaits;
+    if (!try done_soon(io, &done)) return error.UseWaits;
     try uses.await(io);
 }
 
@@ -8736,23 +8733,12 @@ test "a send inside a server method fails once the vat runs out" {
     var impl: SendingFoo = .{ .io = io, .target = target };
     const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
     defer client.raw.release(io);
-    var done: std.atomic.Value(bool) = .init(false);
     var promise = try (try client.foo(io)).send(io);
     defer promise.deinit(io);
-    var waiter = try io.concurrent(wait_foo_done, .{ io, &promise, &done });
-    defer waiter.cancel(io) catch {};
-    for (0..5000) |_| {
-        if (done.load(.acquire)) break;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.MethodWaits;
+    try wait_bounded(io, &promise);
     try testing.expectEqual(error.Overloaded, impl.failure.?);
     try held.finish_all(io);
     for (impl.sent[0..impl.count]) |*p| p.deinit(io);
-}
-
-fn wait_foo_done(io: Io, promise: *rpc.Promise(TestInterface.Methods.foo), done: *std.atomic.Value(bool)) Io.Cancelable!void {
-    _ = promise.wait(io) catch |err| if (err == error.Canceled) return error.Canceled;
-    done.store(true, .release);
 }
 
 /// Counts the bytes an allocator has out, at most.
@@ -8794,8 +8780,7 @@ const PeakCounter = struct {
 };
 
 // A session's queues are sized from its own bounds, not from every slot of
-// the vat, which grew the vat as sessions_max squared: 6.5 MiB a session
-// at 64 sessions, and 6.8 GB in all at 256.
+// the vat: the vat grows linearly with sessions_max.
 test "a session's queues do not grow with the vat's slots" {
     const sessions = 64;
     var counter: PeakCounter = .{ .child = std.heap.page_allocator };
@@ -8809,8 +8794,9 @@ test "a session's queues do not grow with the vat's slots" {
     try testing.expect(per_session < 2 * 1024 * 1024);
 }
 
-// A stream call running on a local server holds the server through its
-// params: it may be the last holder when the call ends.
+/// A stream call running on a local server holds the server until it
+/// ends: its params, which hold it too, go first, and every other holder
+/// may have let go.
 fn test_stream_call_outlives_its_capability(driver: Driver) !void {
     const io = testing.io;
     var chain: Chain = .{};
