@@ -720,7 +720,7 @@ test "hostile: framing refuses absurd segment tables before allocating" {
     var short = @as([16]u8, @splat(0));
     std.mem.writeInt(u32, short[4..8], 3, .little);
     r = .fixed(&short);
-    try testing.expectError(error.EndOfStream, capnp.read_message(gpa, &r, .{}));
+    try testing.expectError(error.TruncatedMessage, capnp.read_message(gpa, &r, .{}));
 }
 
 test "hostile: random corruption of a valid message never crashes" {
@@ -1161,4 +1161,31 @@ test "a default list reader copies as an empty list of its type" {
     try b.set_text_list(.{});
     try b.set_struct_list(.{});
     try testing.expectEqualSlices(u8, from_null.segment(0), from_default.segment(0));
+}
+
+// A stream that ends at a message boundary ends cleanly; one that ends
+// partway through a message, in its table or its segments and in either
+// encoding, is truncated, as C++ reports "Premature EOF".
+test "framing: a stream cut inside a message is truncated" {
+    var mb = capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    (try mb.init_root(ani.Hlc)).set_counter(7);
+    const bytes = try frame(&mb);
+    defer gpa.free(bytes);
+    var r: std.Io.Reader = .fixed(bytes[0..0]);
+    try testing.expectError(error.EndOfStream, capnp.read_message(gpa, &r, .{}));
+    for (1..bytes.len) |cut| {
+        r = .fixed(bytes[0..cut]);
+        try testing.expectError(error.TruncatedMessage, capnp.read_message(gpa, &r, .{}));
+    }
+    var packed_out: std.Io.Writer.Allocating = .init(gpa);
+    defer packed_out.deinit();
+    try capnp.write_packed_message(&packed_out.writer, &mb);
+    const packed_bytes = packed_out.written();
+    r = .fixed(packed_bytes[0..0]);
+    try testing.expectError(error.EndOfStream, capnp.read_packed_message(gpa, &r, .{}));
+    for (1..packed_bytes.len) |cut| {
+        r = .fixed(packed_bytes[0..cut]);
+        try testing.expectError(error.TruncatedMessage, capnp.read_packed_message(gpa, &r, .{}));
+    }
 }

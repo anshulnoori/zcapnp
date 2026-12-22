@@ -2170,7 +2170,8 @@ const Raw = struct {
         const options: capnp.ReaderOptions = .{};
         return capnp.read_message(testing.allocator, &raw.reader.interface, options) catch |err| {
             return switch (err) {
-                error.EndOfStream, error.ReadFailed => null,
+                // A vat that ends a connection can cut a frame.
+                error.EndOfStream, error.TruncatedMessage, error.ReadFailed => null,
                 else => err,
             };
         };

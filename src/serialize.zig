@@ -21,6 +21,9 @@ pub const ReadError = layout.Error || Io.Reader.Error || error{
     MessageTooLarge,
     /// A packed run continues past the end of the message.
     InvalidPackedInput,
+    /// The stream ended partway through a message, as C++'s "Premature
+    /// EOF". One that ends between messages fails with `EndOfStream`.
+    TruncatedMessage,
 };
 
 /// A message read from a stream. It owns its buffer and its reader; free
@@ -93,8 +96,8 @@ pub fn frame_size(bytes: []const u8, options: layout.ReaderOptions) ReadError!?u
 }
 
 /// Reads one framed message from `r`, which may deliver it in pieces.
-/// Returns `error.EndOfStream` when the stream ends, including cleanly
-/// between messages.
+/// Returns `error.EndOfStream` when the stream ends cleanly, between
+/// messages, and `error.TruncatedMessage` when it ends inside one.
 pub fn read_message(
     allocator: Allocator,
     r: *Io.Reader,
@@ -128,6 +131,19 @@ const Plain = struct {
 
 /// Reads a message through `src`, a `Plain` or an `Unpacker`.
 fn read_framed(
+    allocator: Allocator,
+    src: anytype,
+    options: layout.ReaderOptions,
+) ReadAllocError!Message {
+    // Nothing left is a clean end; an end after the first byte is not.
+    _ = try src.r.peekByte();
+    return read_frame_started(allocator, src, options) catch |err| switch (err) {
+        error.EndOfStream => error.TruncatedMessage,
+        else => |e| e,
+    };
+}
+
+fn read_frame_started(
     allocator: Allocator,
     src: anytype,
     options: layout.ReaderOptions,
