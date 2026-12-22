@@ -3332,8 +3332,11 @@ pub const RawDeferred = struct {
         return self.ctx.params_content();
     }
 
+    /// From a method, on the actor, the slot is taken without waiting:
+    /// only the actor frees one.
     pub fn results_content(self: *RawDeferred, io: Io) Error!layout.PointerBuilder {
-        return self.ctx.results_content(io);
+        const vat = self.ctx.vat;
+        return vat.return_content(&self.ctx.results_slot, if (vat.in_method()) null else io);
     }
 
     pub fn is_canceled(self: *RawDeferred) bool {
@@ -3341,7 +3344,7 @@ pub const RawDeferred = struct {
     }
 
     pub fn pipeline_content(self: *RawDeferred, io: Io) Error!layout.PointerBuilder {
-        return self.ctx.pipeline_content(io);
+        return self.ctx.pipeline_content(if (self.ctx.vat.in_method()) null else io);
     }
 
     /// Hands the pipeline to the actor: see `CallContext.set_pipeline`.

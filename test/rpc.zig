@@ -11751,3 +11751,68 @@ test "the io_uring loop survives a handled signal while it waits" {
     joined = true;
     try testing.expectEqual(null, loop.failure);
 }
+
+/// Long polling: `foo(i = 0)` subscribes and waits; any other `foo`
+/// publishes, ending every waiting subscriber from its own method.
+const LongPoll = struct {
+    io: Io,
+    subs: [256]rpc.Deferred(TestInterface.Methods.foo) = undefined,
+    subs_count: usize = 0,
+    ended: usize = 0,
+
+    pub const partial = true;
+
+    pub fn foo(self: *LongPoll, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        if ((try call.params()).get_i() == 0) {
+            self.subs[self.subs_count] = call.defer_return();
+            self.subs_count += 1;
+            return;
+        }
+        for (self.subs[0..self.subs_count]) |*d| {
+            const results = d.results(self.io) catch |err| {
+                d.fail(self.io, .from_error(err));
+                continue;
+            };
+            results.set_x("event") catch {};
+            d.finish(self.io);
+            self.ended += 1;
+        }
+        self.subs_count = 0;
+    }
+
+    fn subscribe(io: Io, client: TestInterface.Client) void {
+        var promise = (client.foo(io) catch return).send(io) catch return;
+        _ = promise.wait(io) catch {};
+        promise.deinit(io);
+    }
+};
+
+// Each subscriber holds a slot; ending more of them than there are free
+// slots, from a method, fails the rest `Overloaded` instead of waiting on
+// the actor for a slot only it can free.
+test "a method ending deferred calls fails when no slot is free" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var impl: LongPoll = .{ .io = io };
+        const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+        defer client.raw.release(io);
+        const subscribers = vat.slots.len / 2 + 1;
+        try testing.expect(subscribers <= impl.subs.len);
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (0..subscribers) |_| try group.concurrent(io, LongPoll.subscribe, .{ io, client });
+        while ((try vat.sync(io)).deferred < subscribers) try io.sleep(.fromMilliseconds(1), .awake);
+        const request = try client.foo(io);
+        (try request.params()).set_i(1);
+        var publish = try request.send(io);
+        defer publish.deinit(io);
+        try wait_bounded(io, &publish);
+        _ = try publish.wait(io);
+        try group.await(io);
+        try testing.expect(impl.ended > 0 and impl.ended < subscribers);
+        try testing.expectEqual(0, (try vat.sync(io)).deferred);
+    }
+}

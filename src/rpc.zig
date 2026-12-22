@@ -439,6 +439,9 @@ pub fn Deferred(comptime M: type) type {
             return capnp.read_as(M.Params, try self.raw.params_content());
         }
 
+        /// The results, started empty on first use, in a message slot
+        /// that may be waited for. From a server method it is taken without
+        /// waiting, and fails `Overloaded` when none is free.
         pub fn results(self: *Self, io: Io) Error!M.Results.Builder {
             return capnp.get_as(M.Results, try self.raw.results_content(io));
         }
@@ -452,8 +455,8 @@ pub fn Deferred(comptime M: type) type {
             self.raw.finish(io, null);
         }
 
-        /// The pipeline, as `Call.pipeline` builds it, in a slot that may
-        /// be waited for. Set it with `set_pipeline` before finishing.
+        /// The pipeline, as `Call.pipeline` builds it, in a slot taken as
+        /// `results` takes one. Set it with `set_pipeline` before finishing.
         pub fn pipeline(self: *Self, io: Io) Error!M.Results.Builder {
             return capnp.get_as(M.Results, try self.raw.pipeline_content(io));
         }
