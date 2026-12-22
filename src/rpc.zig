@@ -16,6 +16,8 @@ pub const Vat = @import("rpc/Vat.zig");
 pub const wire = @import("rpc/rpc.capnp.zig");
 pub const IoDriver = @import("rpc/IoDriver.zig");
 pub const websocket = @import("rpc/websocket.zig");
+/// What a connection runs over, for either driver's `attach_over`.
+pub const Transport = @import("rpc/transport.zig").Transport;
 pub const UringDriver = if (@import("builtin").os.tag == .linux)
     @import("rpc/UringDriver.zig")
 else

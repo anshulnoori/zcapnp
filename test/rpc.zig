@@ -12423,6 +12423,13 @@ test "call_held on a promise resolved to its own answer" {
 
 const ws = rpc.websocket;
 
+test "both drivers take rpc.Transport" {
+    try testing.expect(rpc.Transport == rpc.IoDriver.Transport);
+    if (builtin.os.tag != .linux) return;
+    const attach_over = @typeInfo(@TypeOf(rpc.UringDriver.attach_over)).@"fn";
+    try testing.expect(rpc.Transport == attach_over.param_types[3].?);
+}
+
 test "accept_key matches RFC 6455's example" {
     try testing.expectEqualStrings(
         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
