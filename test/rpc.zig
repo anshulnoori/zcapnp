@@ -8363,6 +8363,51 @@ test "a deferred handle used again after finish does nothing" {
     }
 }
 
+// As "a deferred handle used again after finish does nothing", with
+// `tail_call` as the second use: the request is discarded, and the later
+// call that reuses the entry is left alone.
+test "a deferred handle tail-called after finish does nothing" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .calls_max = 2, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: DeferFoo = .{};
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var promises: [64]rpc.Promise(TestInterface.Methods.foo) = undefined;
+    promises[0] = try (try client.foo(io)).send(io);
+    while ((try node.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+    var first = impl.held[0];
+    try (try first.results(io)).set_x("first");
+    first.finish(io);
+    _ = try promises[0].wait(io);
+    promises[0].deinit(io);
+    var i: u32 = 1;
+    while (i < promises.len) : (i += 1) {
+        promises[i] = try (try client.foo(io)).send(io);
+        while ((try node.vat.sync(io)).deferred < i) try io.sleep(.fromMilliseconds(1), .awake);
+        if (impl.held[i].raw.ctx.promise.index == impl.held[0].raw.ctx.promise.index) break;
+    } else return error.NoReuse;
+    impl.hold = false;
+    first.tail_call(io, try client.foo(io));
+    impl.count = 1;
+    for (impl.held[1 .. i + 1]) |*d| {
+        try (try d.results(io)).set_x("later");
+        d.finish(io);
+    }
+    for (promises[1 .. i + 1]) |*p| {
+        var response = try p.wait(io);
+        try testing.expectEqualStrings("later", try (try response.results()).get_x());
+        p.deinit(io);
+    }
+    try testing.expectEqual(0, (try node.vat.sync(io)).deferred);
+}
+
 /// Reads the vat's next `Call` and returns its cap table's length.
 fn next_call_caps(raw: *Raw) !u32 {
     while (true) {
@@ -8739,6 +8784,54 @@ test "a send inside a server method fails once the vat runs out" {
     try testing.expectEqual(error.Overloaded, impl.failure.?);
     try held.finish_all(io);
     for (impl.sent[0..impl.count]) |*p| p.deinit(io);
+}
+
+/// Each `foo` starts requests to `target` from inside the method, and
+/// sends none, until starting one fails: they hold slots, not promises.
+const RequestingFoo = struct {
+    io: Io,
+    target: TestInterface.Client,
+    failure: ?anyerror = null,
+    count: u32 = 0,
+
+    pub const partial = true;
+
+    pub fn foo(self: *RequestingFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        var requests: [512]rpc.Request(TestInterface.Methods.foo) = undefined;
+        while (self.count < requests.len) {
+            requests[self.count] = self.target.foo(self.io) catch |err| {
+                self.failure = err;
+                break;
+            };
+            self.count += 1;
+        }
+        for (requests[0..self.count]) |r| r.deinit(self.io);
+        try (try call.results()).set_x("started");
+    }
+};
+
+// As "a send inside a server method fails once the vat runs out", for the
+// slots a request takes before it is sent.
+test "a request started inside a server method fails once the slots run out" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .calls_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var target_impl: DeferFoo = .{};
+    const target: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &target_impl)) };
+    defer target.raw.release(io);
+    var impl: RequestingFoo = .{ .io = io, .target = target };
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    try wait_bounded(io, &promise);
+    try testing.expectEqual(error.Overloaded, impl.failure.?);
 }
 
 /// Counts the bytes an allocator has out, at most.
