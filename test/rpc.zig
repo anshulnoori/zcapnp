@@ -4830,7 +4830,7 @@ fn test_violation_among_held_calls_aborts(driver: Driver) !void {
 /// Review follow-up 5: shutting a std.Io vat down ends its connections'
 /// writers, so its tasks finish without being canceled.
 fn test_shutdown_ends_writers(driver: Driver) !void {
-    if (driver != .io) return;
+    if (driver != .io and driver != .websocket) return;
     const io = testing.io;
     var count: Counter = .init(0);
     var impl: TestInterfaceImpl = .{ .call_count = &count };
