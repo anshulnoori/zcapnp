@@ -1027,7 +1027,7 @@ deferred: u32 = 0,
 answers_shared: u32 = 0,
 /// An answer ended on a session with parked frames: see `unpark`.
 unparks_pending: bool = false,
-/// The vat got `shutdown`: parking no longer stops a reader.
+/// The vat got `shutdown`: calls to local servers and promises fail.
 stopping: bool = false,
 /// The inbox closed: tasks fail at once instead of taking entries that
 /// nothing would free any more.
@@ -1541,7 +1541,6 @@ pub fn stream_forget(vat: *Vat, session: u16) void {
 /// Fails what depended on each connection, ends every writer, and closes
 /// the inbox: see `Command.shutdown`.
 fn shutdown(vat: *Vat) void {
-    // A paused reader reads on, to the end its writer makes.
     vat.stopping = true;
     for (vat.sessions, 0..) |*s, i| {
         // What depended on the session fails now, as when the
@@ -1554,7 +1553,6 @@ fn shutdown(vat: *Vat) void {
         if (s.state != .free) vat.stream_hang_up(s);
         if (s.state == .open) vat.abort_session(@intCast(i), failure);
         s.outbox.close(vat.io);
-        s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
     }
     // Nothing would apply a resolution posted later: calls waiting
     // on a local promise fail now.
@@ -2022,8 +2020,9 @@ fn park(vat: *Vat, session: u16, index: u32) void {
     assert(vat.slots[index].next == none);
     if (s.parked.tail == none) s.parked.head = index else vat.slots[s.parked.tail].next = index;
     s.parked.tail = index;
-    // After shutdown, the reader must read on to the end its writer makes.
-    if (!vat.stopping) s.gate.pause(vat.io);
+    // `shutdown` tore down every open session.
+    assert(!vat.stopping);
+    s.gate.pause(vat.io);
     if ((s.peer_hung_up or s.input_ended) and vat.stall_possible(session)) {
         vat.abort_later(session, .init(.disconnected, "disconnected"));
     }
