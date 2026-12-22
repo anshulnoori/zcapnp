@@ -3089,7 +3089,9 @@ fn deliver(vat: *Vat, index: u32) void {
                     // does.
                     const own = vat.slots[index].promise.index;
                     const own_list = &vat.promises[own].queued;
-                    if (pl.promise == own or vat.call_waits_in(pl.promise, own_list)) {
+                    // A new call is often waited on by nothing: no walk then.
+                    const waits = !own_list.is_empty() and vat.call_waits_in(pl.promise, own_list);
+                    if (pl.promise == own or waits) {
                         const failure: Failure = .init(.failed, "call waits for its own result");
                         return vat.fail_call(index, failure);
                     }
