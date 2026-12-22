@@ -719,6 +719,10 @@ pub const BuilderArena = struct {
     /// The allocator hands out a fixed buffer, so running out of it means
     /// the message is too large, not that memory is short.
     bounded: bool = false,
+    /// The first entries of `segments`, so a message of few segments
+    /// allocates no list. Taken once the first segment is added, when the
+    /// arena no longer moves.
+    first_segments: [4]Segment = undefined,
 
     const Segment = struct { bytes: []align(word_bytes) u8, used_words: u32, owned: bool };
 
@@ -738,7 +742,7 @@ pub const BuilderArena = struct {
 
     pub fn deinit(self: *BuilderArena) void {
         for (self.segments.items) |s| if (s.owned) self.allocator.free(s.bytes);
-        self.segments.deinit(self.allocator);
+        if (self.owns_list()) self.segments.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -758,7 +762,7 @@ pub const BuilderArena = struct {
 
     fn new_segment(self: *BuilderArena, min_words: u32) Error!u32 {
         assert(min_words <= max_segment_words);
-        self.segments.ensureUnusedCapacity(self.allocator, 1) catch return self.out_of_room();
+        if (self.segments.items.len == self.segments.capacity) try self.grow_list();
         const first = if (self.segments.items.len == 0) self.first_buffer else null;
         var seg: Segment = undefined;
         if (first != null and seg_words(first.?) >= min_words) {
@@ -776,6 +780,24 @@ pub const BuilderArena = struct {
         assert(seg_words(seg.bytes) >= min_words);
         self.segments.appendAssumeCapacity(seg);
         return @intCast(self.segments.items.len - 1);
+    }
+
+    fn owns_list(self: *const BuilderArena) bool {
+        return self.segments.items.ptr != @as([*]const Segment, &self.first_segments);
+    }
+
+    fn grow_list(self: *BuilderArena) Error!void {
+        if (self.segments.capacity == 0) {
+            self.segments = .initBuffer(&self.first_segments);
+            return;
+        }
+        const n = self.segments.items.len;
+        var list = std.ArrayList(Segment).initCapacity(self.allocator, n * 2) catch {
+            return self.out_of_room();
+        };
+        list.appendSliceAssumeCapacity(self.segments.items);
+        if (self.owns_list()) self.segments.deinit(self.allocator);
+        self.segments = list;
     }
 
     fn out_of_room(self: *const BuilderArena) Error {

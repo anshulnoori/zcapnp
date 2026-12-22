@@ -84,8 +84,6 @@ pub const pipeline_ops_max = 8;
 const redelivering_max = 16;
 /// Bytes of an exception's reason that a vat keeps.
 pub const reason_bytes_max = 120;
-/// Bytes for a built message's list of segments, which holds its one segment.
-const list_bytes = 256;
 /// Bytes of the largest record's frame: a `Return` with an exception, or a
 /// `Disembargo` or `Resolve` with the longest pipeline path. A test builds
 /// each of them.
@@ -456,9 +454,6 @@ pub const Slot = struct {
     segments: [][]const u8,
     reader: layout.MessageReader = undefined,
     builder: layout.BuilderArena = undefined,
-    /// Room for the builder's list of segments.
-    list_bytes: []align(word_bytes) u8,
-    list_fba: std.heap.FixedBufferAllocator = undefined,
     /// References held by the actor: promises, answers, and queued calls.
     refs: u32 = 0,
     /// Whether a driver still uses the slot's buffer: it is writing the
@@ -1212,13 +1207,11 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     vat.slots = try a.alloc(Slot, count);
     vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * segments_per_frame_max);
     vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
-    const lists = try a.alignedAlloc(u8, .@"8", @as(usize, count) * list_bytes);
     for (vat.slots, 0..) |*slot, i| {
         const message = o.message_bytes_max;
         const caps = o.caps_per_message_max;
         const segments = segments_per_frame_max;
         slot.* = .{
-            .list_bytes = @alignCast(lists[i * list_bytes ..][0..list_bytes]),
             .bytes = @alignCast(vat.bytes_buffer[i * message ..][0..message]),
             .caps = .{ .clients = vat.caps_buffer[i * caps ..][0..caps], .vat = vat },
             .segments = vat.segments_buffer[i * segments ..][0..segments],
@@ -1543,9 +1536,9 @@ fn slot_build(vat: *Vat, index: u32) void {
     assert(slot.refs == 0 and !slot.writing);
     // The message is one segment, the whole slot: the builder only ever
     // allocates in its last segment, so a second one would strand the room
-    // left in the first. The allocator holds only the list of segments.
-    slot.list_fba = .init(slot.list_bytes);
-    slot.builder = .init_buffer(slot.list_fba.allocator(), @alignCast(slot.bytes[header_room..]));
+    // left in the first. The builder keeps that one in its own list, so
+    // its allocator has nothing to give.
+    slot.builder = .init_buffer(.failing, @alignCast(slot.bytes[header_room..]));
     slot.builder.cap_table = &slot.caps;
     slot.builder.bounded = true;
     slot.caps.count = 0;
