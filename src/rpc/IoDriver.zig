@@ -28,9 +28,10 @@ pub fn run(vat: *Vat) Io.Cancelable!void {
         // without waiting.
         const min: usize = @intFromBool(vat.later_count == 0);
         const n = vat.inbox.get(io, &batch, min) catch |err| switch (err) {
-            // After the close, nothing posts to `later`: it drains.
+            // After the close, nothing posts to `later`: one pass drains it.
             error.Closed => {
-                while (vat.later_count > 0) vat.apply_later();
+                vat.apply_later();
+                assert(vat.later_count == 0);
                 // The drain can complete promises: wake their waiters.
                 vat.flush_wakes();
                 return;
