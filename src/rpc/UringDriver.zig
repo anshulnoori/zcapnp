@@ -985,8 +985,11 @@ fn take_ws(
             const n: usize = @intCast(@min(layer.ws_left, bytes.len));
             if (n == 0 and layer.ws_left > 0) return null;
             const part = slot[c.read_bytes..][0..n];
-            @memcpy(part, bytes[0..n]);
-            if (layer.ws_mask) |m| websocket.apply_mask(part, m, layer.ws_offset);
+            if (layer.ws_mask) |m| {
+                copy_masked(part, bytes[0..n], m, layer.ws_offset);
+            } else {
+                @memcpy(part, bytes[0..n]);
+            }
             c.read_bytes += @intCast(n);
             layer.ws_offset += n;
             layer.ws_left -= n;
@@ -1006,4 +1009,22 @@ fn take_ws(
             return 0;
         },
     }
+}
+
+/// Copies `src`, which starts `offset` bytes into a payload, to `dest`
+/// unmasked: `websocket.apply_mask` fused with the copy, so each byte is
+/// read and written once.
+fn copy_masked(dest: []u8, src: []const u8, mask: [4]u8, offset: u64) void {
+    assert(dest.len == src.len);
+    const shift: u2 = @truncate(offset);
+    const lined: [4]u8 = .{ mask[shift], mask[shift +% 1], mask[shift +% 2], mask[shift +% 3] };
+    const lanes = 32;
+    const V = @Vector(lanes, u8);
+    const words: @Vector(lanes / 4, u32) = @splat(@bitCast(lined));
+    const wide: V = @bitCast(words);
+    var i: usize = 0;
+    while (i + lanes <= src.len) : (i += lanes) {
+        dest[i..][0..lanes].* = @as(V, src[i..][0..lanes].*) ^ wide;
+    }
+    for (dest[i..], src[i..], i..) |*d, b, j| d.* = b ^ lined[j % 4];
 }
