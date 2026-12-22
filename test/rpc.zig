@@ -9977,3 +9977,50 @@ fn test_vats_bursting_at_each_other(driver: Driver) !void {
 test "two vats bursting large replies at each other do not stall" {
     for (drivers) |driver| try test_vats_bursting_at_each_other(driver);
 }
+
+/// A peer that reads everything sends calls carrying many new capabilities
+/// while the vat's import table is full: each refused import costs a
+/// `Release`, and they fit the session's records, so it is not aborted.
+fn test_refused_imports_fit_the_records(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 8;
+    options.caps_max = 4;
+    options.caps_per_message_max = 64;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    var caps: [64]@typeInfo(@FieldType(CallSpec, "caps")).pointer.child = undefined;
+    const burst = 2 * options.calls_max;
+    {
+        cork(r.raw.stream, true);
+        defer cork(r.raw.stream, false);
+        for (0..burst) |k| {
+            for (&caps, 0..) |*c, i| c.* = .{ .sender_hosted = @intCast(1000 * (k + 1) + i) };
+            try r.call(io, .{
+                .question = @intCast(10 + k),
+                .target = 0,
+                .interface_id = MoreStuff.type_id,
+                .method_id = MoreStuff.Methods.echo.id,
+                .caps = &caps,
+            });
+        }
+    }
+    try r.raw.send_bootstrap(io, 999);
+    while (try r.raw.next()) |m| {
+        var msg = m;
+        defer msg.deinit();
+        const root = try msg.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .abort => return error.Aborted,
+            .@"return" => if ((try root.get_return()).get_answer_id() == 999) return,
+            else => {},
+        }
+    }
+    return error.ConnectionClosed;
+}
+
+test "refused imports' Releases fit a session's records" {
+    for (drivers) |driver| try test_refused_imports_fit_the_records(driver);
+}

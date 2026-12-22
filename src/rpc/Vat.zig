@@ -1119,12 +1119,15 @@ fn index_count(count: u64) u32 {
 /// that reads: a return per answer (`answers_per_session_max`), a finish
 /// per call out, a release per import and a resolve per export, a
 /// disembargo per embargo of either share, a reflection of each disembargo
-/// of a peer with as many embargoes as this vat, and a few more.
-/// Records past these come from a peer that sends faster than it reads,
-/// which aborts.
+/// of a peer with as many embargoes as this vat, a release per capability
+/// refused for a full import table in the calls and returns not yet
+/// written (`calls_max` each way), and a few more. Records past these come
+/// from a peer that sends faster than it reads, which aborts.
 fn records_per_session(o: Options) u32 {
     const c: u32 = o.calls_max;
-    return 4 * c + 2 * @as(u32, o.caps_max) + nodes_per_session(o) + 4 + answers_per_session_max(o);
+    const refused = 2 * c * @as(u32, o.caps_per_message_max);
+    return 4 * c + 2 * @as(u32, o.caps_max) + nodes_per_session(o) + 4 +
+        answers_per_session_max(o) + refused;
 }
 
 /// Most handles a driver takes from an outbox before it is done with them.
