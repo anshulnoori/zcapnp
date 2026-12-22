@@ -2844,6 +2844,16 @@ fn stream_ended(vat: *Vat, index: u32) void {
             if (p.failed and e.stream.failed == none) {
                 vat.promise_ref(index);
                 e.stream.failed = index;
+                // The server keeps only the failure: a tail call it ended
+                // with is done, and its question finishes now, as a
+                // window's does.
+                const t = p.tail;
+                if (t != none and vat.promises[t].state == .done) {
+                    assert(vat.promises[t].tail_of == index);
+                    p.tail = none;
+                    vat.promises[t].tail_of = none;
+                    vat.promise_unref(t);
+                }
             }
             vat.redeliver_uncanceled(&e.queued);
             // The reference `stream_serve` took.

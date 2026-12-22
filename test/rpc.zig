@@ -9171,6 +9171,86 @@ test "a server method posts while the inbox is full" {
     _ = try held.finish_all(io);
 }
 
+/// Fails method 0, and returns from any other.
+const FailZero = struct {
+    fn server(self: *FailZero) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(_: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        if (ctx.method_id == 0) return error.Failed;
+    }
+};
+
+/// A `-> stream` method that ends with a tail call to `remote`'s method 0.
+const StreamTailRemote = struct {
+    remote: rpc.Client,
+
+    fn server(self: *StreamTailRemote) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *StreamTailRemote = @ptrCast(@alignCast(ptr));
+        ctx.stream = true;
+        ctx.tail_call(try ctx.tail_request(self.remote, 1, 0));
+    }
+};
+
+// Gemini M4: a local stream server keeps its first failed call to fail
+// later ones. That call ended with a tail call to a peer, whose question
+// it held unfinished: at calls_max 1 every later call to the peer waited.
+// The server now keeps only the failure, as a window does since bce7f3b.
+test "a failed stream server's tail call to a peer finishes its question" {
+    for (drivers) |driver| try test_stream_server_tail_finishes(driver);
+}
+
+fn test_stream_server_tail_finishes(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 1;
+    var remote_impl: FailZero = .{};
+    var remote_options = options;
+    remote_options.bootstrap = remote_impl.server();
+    var actors: Io.Group = .init;
+    var remote: Node = undefined;
+    try remote.start(io, driver, remote_options, &actors);
+    defer remote.deinit();
+    var local: Node = undefined;
+    try local.start(io, driver, options, &actors);
+    defer local.deinit();
+    var connections: Io.Group = .init;
+    defer {
+        local.stop(io);
+        remote.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+    }
+    const a, const b = try loopback(io);
+    _ = try remote.attach(io, &connections, a);
+    const session = try local.attach(io, &connections, b);
+    const vat = &local.vat;
+    const boot = try vat.bootstrap(io, session);
+    defer boot.release(io);
+    var proxy: StreamTailRemote = .{ .remote = boot };
+    const cap = try vat.local_client(io, proxy.server());
+    defer cap.release(io);
+    {
+        var failed: struct { raw: rpc.Vat.RawPromise } = .{
+            .raw = try (try vat.request_start(io, cap, 1, 0)).send(io),
+        };
+        defer failed.raw.deinit(io);
+        try wait_bounded(io, &failed);
+        try testing.expectError(error.Failed, failed.raw.wait(io));
+    }
+    var next: struct { raw: rpc.Vat.RawPromise } = .{
+        .raw = try (try vat.request_start(io, boot, 1, 1)).send(io),
+    };
+    defer next.raw.deinit(io);
+    try wait_bounded(io, &next);
+    _ = try next.raw.wait(io);
+}
+
 /// Ends its call with a tail call to a pipeline on its own result, made
 /// in the method.
 const OwnPipelineTail = struct {
