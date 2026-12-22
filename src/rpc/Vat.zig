@@ -531,6 +531,8 @@ const ClientEntry = struct {
     /// of them can.
     refs: std.atomic.Value(u32) = .init(refs_free),
     kind: Kind = .free,
+    /// Sessions whose `exports` hold the node.
+    exported: u16 = 0,
     /// The session whose message made it, which it counts against: see
     /// `nodes_per_session`. `orphan_owner` once that session closed.
     owner: u16 = no_owner,
@@ -2347,7 +2349,7 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
     assert(e.queued.is_empty());
     assert(e.embargo == null);
     // Every export holds a reference.
-    for (0..vat.sessions.len) |s| assert(vat.export_refs(@intCast(s), index) == 0);
+    assert(e.exported == 0);
     if (e.owner != no_owner) vat.peer_nodes -= 1;
     if (e.owner < orphan_owner) vat.sessions[e.owner].nodes -= 1;
     vat.stream_node_free(index);
@@ -4691,6 +4693,7 @@ fn export_unref(vat: *Vat, session: u16, id: u32, count: u32) void {
     if (x.refs > 0) return;
     const removed = exports.swapRemove(id);
     assert(removed);
+    vat.clients[id].exported -= 1;
     vat.client_unref_index(id);
 }
 
@@ -5097,6 +5100,7 @@ fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
         if (s.exports.count() == vat.options.caps_max) return error.Overloaded;
         _ = vat.client_dup_index(index);
         s.exports.putAssumeCapacityNoClobber(index, .{ .promise = promise });
+        vat.clients[index].exported += 1;
         break :blk s.exports.getPtr(index).?;
     };
     // Only a peer that never releases what it is sent gets here, after
@@ -5432,6 +5436,7 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
 
 /// Client `index` resolved: exports of it as a promise tell their peers.
 fn export_resolved(vat: *Vat, index: u32) void {
+    if (vat.clients[index].exported == 0) return;
     for (vat.sessions, 0..) |*s, si| {
         if (s.state != .open) continue;
         const x = s.exports.get(index) orelse continue;
@@ -5568,6 +5573,7 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     }
     // A node freed here must find no export of it.
     for (s.exports.values()) |*x| x.refs = 0;
+    for (s.exports.keys()) |index| vat.clients[index].exported -= 1;
     for (s.exports.keys()) |index| vat.client_unref_index(index);
     s.exports.clearRetainingCapacity();
     assert(s.embargoes == 0);
