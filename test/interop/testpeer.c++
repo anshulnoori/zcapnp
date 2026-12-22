@@ -12,12 +12,20 @@
 //                                 the same, for TestStreaming
 //
 // The client's scenarios are ports of rpc-test.c++ cases that a TestMoreStuff
-// bootstrap can carry; test/interop/testpeer.zig runs the same ones.
+// bootstrap can carry; test/interop/testpeer.zig runs the same ones. Either
+// role runs over WebSocket or TLS too: see `transport`.
 
-#include <capnp/ez-rpc.h>
+#include <capnp/compat/websocket-rpc.h>
+#include <capnp/rpc-twoparty.h>
+#include <kj/compat/http.h>
+#include <kj/compat/tls.h>
+#include <kj/filesystem.h>
 #include <kj/async-io.h>
 #include <kj/debug.h>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <random>
 #include "test-util.h"
 
 namespace {
@@ -47,12 +55,151 @@ bool throws(kj::Promise<T>&& promise, kj::WaitScope& waitScope) {
       .wait(waitScope);
 }
 
+// The transport a peer runs over, from $TESTPEER_TRANSPORT: plain TCP
+// (unset), "ws" (WebSocket, as capnp/compat/websocket-rpc.h), "tls" (kj's
+// TlsContext), or "wss" (WebSocket over TLS). A TLS server reads its key
+// pair from $TESTPEER_TLS_CERT and $TESTPEER_TLS_KEY, and a TLS client
+// trusts the certificate in $TESTPEER_TLS_CA, issued for "localhost".
+struct Transport {
+  bool tls = false;
+  bool websocket = false;
+};
+
+Transport transport() {
+  Transport t;
+  kj::StringPtr name = getenv("TESTPEER_TRANSPORT") ?: "";
+  t.tls = name == "tls" || name == "wss";
+  t.websocket = name == "ws" || name == "wss";
+  KJ_REQUIRE(name == "" || t.tls || t.websocket, "unknown transport", name);
+  return t;
+}
+
+kj::String readFile(const char* var) {
+  const char* path = getenv(var);
+  KJ_REQUIRE(path != nullptr, "missing", var);
+  auto fs = kj::newDiskFilesystem();
+  return fs->getRoot().openFile(fs->getCurrentPath().eval(path))->readAllText();
+}
+
+// Masks for WebSocket frames, which kj's client needs a source for.
+class Entropy final: public kj::EntropySource {
+ public:
+  void generate(kj::ArrayPtr<kj::byte> buffer) override {
+    for (auto& b: buffer) b = static_cast<kj::byte>(device());
+  }
+
+ private:
+  std::random_device device;
+};
+
+// A connection to a peer, in place of EzRpcClient, over `transport()`.
+class Client {
+ public:
+  explicit Client(const char* address): io(kj::setupAsyncIo()), headerTable(kj::heap<kj::HttpHeaderTable>()) {
+    auto t = transport();
+    auto& scope = io.waitScope;
+    auto addr = io.provider->getNetwork().parseAddress(address).wait(scope);
+    stream = addr->connect().wait(scope);
+    if (t.tls) {
+      kj::TlsContext::Options options;
+      ca = kj::heap<kj::TlsCertificate>(readFile("TESTPEER_TLS_CA"));
+      options.trustedCertificates = kj::arrayPtr(ca.get(), 1);
+      tlsContext = kj::heap<kj::TlsContext>(kj::mv(options));
+      stream = tlsContext->wrapClient(kj::mv(stream), "localhost").wait(scope);
+    }
+    if (t.websocket) {
+      kj::HttpClientSettings settings;
+      settings.entropySource = entropy;
+      http = kj::newHttpClient(*headerTable, *stream, settings);
+      kj::HttpHeaders headers(*headerTable);
+      headers.set(kj::HttpHeaderId::HOST, "localhost");
+      auto response = http->openWebSocket("/", headers).wait(scope);
+      KJ_REQUIRE(response.statusCode == 101, response.statusCode);
+      socket = kj::mv(response.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+      messages = kj::heap<capnp::WebSocketMessageStream>(*socket);
+      network = kj::heap<capnp::TwoPartyVatNetwork>(
+          *messages, capnp::rpc::twoparty::Side::CLIENT);
+    } else {
+      network = kj::heap<capnp::TwoPartyVatNetwork>(
+          *stream, capnp::rpc::twoparty::Side::CLIENT);
+    }
+    rpc = kj::heap(capnp::makeRpcClient(*network));
+  }
+
+  template <typename T>
+  typename T::Client getMain() {
+    capnp::word scratch[4];
+    memset(scratch, 0, sizeof(scratch));
+    capnp::MallocMessageBuilder message(scratch);
+    auto vatId = message.getRoot<capnp::rpc::twoparty::VatId>();
+    vatId.setSide(capnp::rpc::twoparty::Side::SERVER);
+    return rpc->bootstrap(vatId).castAs<T>();
+  }
+
+  kj::WaitScope& getWaitScope() { return io.waitScope; }
+  kj::AsyncIoProvider& getIoProvider() { return *io.provider; }
+
+ private:
+  // Declared in the order they are built, so each is destroyed before
+  // what it uses.
+  kj::AsyncIoContext io;
+  Entropy entropy;
+  kj::Own<kj::HttpHeaderTable> headerTable;
+  kj::Own<kj::TlsCertificate> ca;
+  kj::Own<kj::TlsContext> tlsContext;
+  kj::Own<kj::AsyncIoStream> stream;
+  kj::Own<kj::HttpClient> http;
+  kj::Own<kj::WebSocket> socket;
+  kj::Own<capnp::WebSocketMessageStream> messages;
+  kj::Own<capnp::TwoPartyVatNetwork> network;
+  kj::Own<capnp::RpcSystem<capnp::rpc::twoparty::VatId>> rpc;
+};
+
+// One RPC session on a connection, as TwoPartyServer runs it.
+struct Session {
+  kj::Own<kj::WebSocket> socket;
+  kj::Own<capnp::WebSocketMessageStream> messages;
+  kj::Own<capnp::TwoPartyVatNetwork> network;
+  kj::Own<capnp::RpcSystem<capnp::rpc::twoparty::VatId>> rpc;
+};
+
+// Serves `bootstrap` on each WebSocket upgrade, for as long as its session
+// lasts.
+class WebSocketService final: public kj::HttpService {
+ public:
+  WebSocketService(kj::HttpHeaderTable& table, capnp::Capability::Client bootstrap)
+      : table(table), bootstrap(kj::mv(bootstrap)) {}
+
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+                            kj::AsyncInputStream&, Response& response) override {
+    KJ_REQUIRE(headers.isWebSocket(), "expected a WebSocket upgrade");
+    auto session = kj::heap<Session>();
+    session->socket = response.acceptWebSocket(kj::HttpHeaders(table));
+    session->messages = kj::heap<capnp::WebSocketMessageStream>(*session->socket);
+    session->network = kj::heap<capnp::TwoPartyVatNetwork>(
+        *session->messages, capnp::rpc::twoparty::Side::SERVER);
+    session->rpc = kj::heap(capnp::makeRpcServer(*session->network, bootstrap));
+    auto done = session->network->onDisconnect();
+    return done.attach(kj::mv(session));
+  }
+
+ private:
+  kj::HttpHeaderTable& table;
+  capnp::Capability::Client bootstrap;
+};
+
+class LogErrors final: public kj::TaskSet::ErrorHandler {
+ public:
+  void taskFailed(kj::Exception&& exception) override {
+    KJ_LOG(ERROR, "connection failed", exception);
+  }
+};
 void pass(const char* name) {
   std::cout << "PASS " << name << std::endl;
 }
 
 int runClient(const char* address) {
-  capnp::EzRpcClient rpc(address);
+  Client rpc(address);
   auto& waitScope = rpc.getWaitScope();
   auto client = rpc.getMain<test::TestMoreStuff>();
 
@@ -176,7 +323,7 @@ private:
 
 // Runs the event loop until `done` holds, for up to ten seconds.
 template <typename F>
-void waitUntil(capnp::EzRpcClient& rpc, F done) {
+void waitUntil(Client& rpc, F done) {
   auto& timer = rpc.getIoProvider().getTimer();
   for (int i = 0; i < 10000 && !done(); ++i) {
     timer.afterDelay(1 * kj::MILLISECONDS).wait(rpc.getWaitScope());
@@ -187,7 +334,7 @@ void waitUntil(capnp::EzRpcClient& rpc, F done) {
 // The rpc-test.c++ cases TailCall and TailCallCancel, against a peer
 // serving TestTailCallerImpl.
 int runTailClient(const char* address) {
-  capnp::EzRpcClient rpc(address);
+  Client rpc(address);
   auto& waitScope = rpc.getWaitScope();
   auto caller = rpc.getMain<test::TestTailCaller>();
 
@@ -232,7 +379,7 @@ int runTailClient(const char* address) {
 // The rpc-test.c++ case "RPC context.setPipeline", against a peer serving
 // TestPipelineImpl.
 int runPipelineClient(const char* address) {
-  capnp::EzRpcClient rpc(address);
+  Client rpc(address);
   auto& waitScope = rpc.getWaitScope();
   auto client = rpc.getMain<test::TestPipeline>();
   auto promise = client.getCapPipelineOnlyRequest().send();
@@ -289,7 +436,7 @@ bool streamThrows(kj::Promise<void>&& promise, kj::WaitScope& waitScope) {
 // checks the server ran them all, in order, before finishStream. Then
 // doStreamJ(0) fails, and so do the calls after it.
 int runStreamClient(const char* address) {
-  capnp::EzRpcClient rpc(address);
+  Client rpc(address);
   auto& waitScope = rpc.getWaitScope();
   auto client = rpc.getMain<test::TestStreaming>();
   {
@@ -321,12 +468,44 @@ int runStreamClient(const char* address) {
   return 0;
 }
 
+// Serves `main` on every connection, over `transport()`, as EzRpcServer.
 int runServer(const char* address, kj::Own<capnp::Capability::Server> main) {
-  capnp::EzRpcServer server(kj::mv(main), address);
-  auto& waitScope = server.getWaitScope();
-  uint port = server.getPort().wait(waitScope);
-  std::cout << "Listening on port " << port << "..." << std::endl;
-  kj::NEVER_DONE.wait(waitScope);
+  auto t = transport();
+  auto io = kj::setupAsyncIo();
+  auto& scope = io.waitScope;
+  capnp::Capability::Client bootstrap(kj::mv(main));
+  auto listener = io.provider->getNetwork().parseAddress(address).wait(scope)->listen();
+  std::cout << "Listening on port " << listener->getPort() << "..." << std::endl;
+
+  kj::Maybe<kj::TlsKeypair> keypair;
+  kj::Own<kj::TlsContext> tlsContext;
+  if (t.tls) {
+    keypair = kj::TlsKeypair{kj::TlsPrivateKey(readFile("TESTPEER_TLS_KEY")),
+                             kj::TlsCertificate(readFile("TESTPEER_TLS_CERT"))};
+    kj::TlsContext::Options options;
+    options.defaultKeypair = KJ_ASSERT_NONNULL(keypair);
+    tlsContext = kj::heap<kj::TlsContext>(kj::mv(options));
+  }
+  kj::HttpHeaderTable table;
+  WebSocketService service(table, bootstrap);
+  kj::HttpServer http(io.provider->getTimer(), table, service);
+  capnp::TwoPartyServer plain(bootstrap);
+  LogErrors errors;
+  kj::TaskSet tasks(errors);
+  for (;;) {
+    kj::Promise<kj::Own<kj::AsyncIoStream>> stream = listener->accept();
+    if (t.tls) {
+      stream = stream.then([&](kj::Own<kj::AsyncIoStream> s) {
+        return tlsContext->wrapServer(kj::mv(s));
+      });
+    }
+    auto ready = stream.wait(scope);
+    if (t.websocket) {
+      tasks.add(http.listenHttp(kj::mv(ready)));
+    } else {
+      plain.accept(kj::mv(ready));
+    }
+  }
 }
 
 }  // namespace

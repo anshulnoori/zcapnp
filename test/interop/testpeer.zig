@@ -17,6 +17,9 @@
 //! against a pipeline server, "RPC context.setPipeline"; and against a
 //! streaming server, a long stream under flow control and a stream call
 //! that fails.
+//!
+//! On the std.Io driver, either role runs over WebSocket or TLS too, as
+//! testpeer.c++ does: see `transport_from_env`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -60,6 +63,9 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 4 and driver != .uring) return usage();
     const address = try parse_address(args[args.len - 1]);
     const mode = args[1];
+    transport = try transport_from_env(init, std.mem.endsWith(u8, mode, "server"));
+    defer ca_bundle.deinit(init.gpa);
+    if (driver == .uring and (transport.tls != null or transport.websocket != null)) return usage();
     if (std.mem.eql(u8, mode, "server")) {
         var impl: TestMoreStuffImpl = .{ .io = io };
         return serve(io, address, driver, rpc.Server.of(MoreStuff, &impl));
@@ -82,6 +88,35 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, mode, "stream-client")) return run_stream_client(io, address, driver);
     return usage();
+}
+
+/// What `Node.attach` runs over, from `transport_from_env`.
+var transport: rpc.IoDriver.Transport = .{};
+var ca_bundle: std.crypto.Certificate.Bundle = .empty;
+var ca_lock: Io.RwLock = .init;
+
+/// The transport testpeer.c++ reads: $TESTPEER_TRANSPORT is unset for plain
+/// TCP, or "ws", "tls" or "wss". A client trusts the certificate in
+/// $TESTPEER_TLS_CA, issued for "localhost". TLS has no server here: Zig's
+/// std library has only its client.
+fn transport_from_env(init: std.process.Init, server: bool) !rpc.IoDriver.Transport {
+    const name = init.environ_map.get("TESTPEER_TRANSPORT") orelse return .{};
+    const tls = std.mem.eql(u8, name, "tls") or std.mem.eql(u8, name, "wss");
+    const ws = std.mem.eql(u8, name, "ws") or std.mem.eql(u8, name, "wss");
+    if (!tls and !ws) return error.Usage;
+    var chosen: rpc.IoDriver.Transport = .{};
+    if (ws) chosen.websocket = if (server) .server else .{ .client = .{ .host = "localhost" } };
+    if (tls) {
+        if (server) return error.Unsupported;
+        const path = init.environ_map.get("TESTPEER_TLS_CA") orelse return error.Usage;
+        const now = Io.Timestamp.now(init.io, .real);
+        try ca_bundle.addCertsFromFilePath(init.gpa, init.io, now, .cwd(), path);
+        chosen.tls = .{
+            .host = .{ .explicit = "localhost" },
+            .ca = .{ .bundle = .{ .gpa = init.gpa, .io = init.io, .lock = &ca_lock, .bundle = &ca_bundle } },
+        };
+    }
+    return chosen;
 }
 
 fn usage() error{Usage} {
@@ -129,7 +164,7 @@ const Node = struct {
 
     fn attach(node: *Node, io: Io, stream: Io.net.Stream) !u16 {
         return switch (node.driver) {
-            .io => rpc.IoDriver.attach(&node.vat, io, &node.connections, stream),
+            .io => rpc.IoDriver.attach_over(&node.vat, io, &node.connections, stream, transport),
             .uring => if (builtin.os.tag == .linux) node.uring.attach(io, stream) else unreachable,
         };
     }

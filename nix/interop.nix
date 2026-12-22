@@ -39,7 +39,7 @@
       buildPhase = ''
         cp ${../test/interop/testpeer.c++} capnp/testpeer.c++
         capnp compile -I. --src-prefix=. -oc++ capnp/test.capnp
-        flags="-std=c++20 -O2 -I. $(pkg-config --cflags --libs capnp-rpc kj-test)"
+        flags="-std=c++20 -O2 -I. $(pkg-config --cflags --libs capnp-rpc capnp-websocket kj-tls kj-test)"
         $CXX capnp/testpeer.c++ capnp/test-util.c++ capnp/test.capnp.c++ -o testpeer $flags
       '';
       installPhase = "install -Dm755 testpeer -t $out/bin";
@@ -57,7 +57,7 @@
     checks.zcapnp-interop = pkgs.stdenvNoCC.mkDerivation {
       name = "zcapnp-interop";
       inherit src;
-      nativeBuildInputs = [zig capnproto calculator-cpp testpeer-cpp];
+      nativeBuildInputs = [zig capnproto calculator-cpp testpeer-cpp pkgs.openssl];
       buildPhase = ''
         export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-cache ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
         patchShebangs test/interop/run.sh
