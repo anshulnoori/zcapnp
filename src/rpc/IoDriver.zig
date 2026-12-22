@@ -299,6 +299,9 @@ fn read_message(vat: *Vat, io: Io, link: *Link, role: websocket.Role, slot: u32)
                 // Cancelable: the writer may hold it, stalled on the peer.
                 try link.write_lock.lock(io);
                 defer link.write_lock.unlock(io);
+                // The writer ended first: RFC 6455 lets nothing follow
+                // its close.
+                if (link.ended) continue;
                 link.lock_tls(io);
                 defer link.unlock_tls(io);
                 try websocket.write_frame(link.out, .pong, ping, Link.mask(io, role));

@@ -13711,6 +13711,85 @@ fn test_ws_no_pong_after_close(driver: Driver) !void {
     try testing.expectError(error.EndOfStream, r.takeByte());
 }
 
+/// What a std.Io vat over WebSocket sent after its close, with pings
+/// coming all along as its writer ends the connection. The pings it never
+/// read make its hang-up a reset, which may drop what this side had yet
+/// to read, the close too: the round then shows nothing.
+fn ws_sent_after_close(io: Io) !enum { nothing, more, reset } {
+    var impl: LargeImpl = .{};
+    var peer: WsPeer = undefined;
+    try peer.init(io, .websocket, rpc.Server.of(t.TestExtends, &impl));
+    defer peer.deinit(io);
+    var bootstrap: capnp.MessageBuilder = try .init(testing.allocator);
+    defer bootstrap.deinit();
+    (try (try bootstrap.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try ws_send_message(&peer, io, &bootstrap);
+    _, const payload = try peer.next();
+    var in: Io.Reader = .fixed(payload);
+    var reply = try capnp.read_message(testing.allocator, &in, .{});
+    const results = try (try (try reply.get_root(rpc.wire.Message)).get_return()).get_results();
+    const cap = (try results.get_cap_table()).get(0).get_sender_hosted();
+    reply.deinit();
+    // Large results, then a violation, which ends the connection.
+    cork(peer.stream, true);
+    for (1..Pair.options.calls_max) |question| {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+        call.set_question_id(@intCast(question));
+        call.set_interface_id(t.TestExtends.type_id);
+        call.set_method_id(t.TestExtends.Methods.grault.id);
+        (try call.init_target()).set_imported_cap(cap);
+        _ = try (try call.init_params()).get_content().init_struct(0, 0);
+        try ws_send_message(&peer, io, &msg);
+    }
+    var violation: capnp.MessageBuilder = try .init(testing.allocator);
+    defer violation.deinit();
+    const ret = try (try violation.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(1234);
+    ret.set_canceled();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var pinger = try io.concurrent(ping_flood, .{ io, peer.stream, &stop });
+    defer {
+        stop.store(true, .release);
+        pinger.await(io);
+    }
+    try io.sleep(.fromMilliseconds(1), .awake);
+    try ws_send_message(&peer, io, &violation);
+    cork(peer.stream, false);
+    const r = &peer.reader.interface;
+    while (true) {
+        const header = ws.read_header(r, .client) catch return .reset;
+        r.discardAll(@intCast(header.len)) catch return .reset;
+        if (header.opcode == .close) break;
+    }
+    _ = ws.read_header(r, .client) catch return .nothing;
+    return .more;
+}
+
+/// Sends empty masked pings until `stop`, or the connection ends.
+fn ping_flood(io: Io, stream: Io.net.Stream, stop: *std.atomic.Value(bool)) void {
+    const frame = [_]u8{ 0x89, 0x80, 1, 2, 3, 4 };
+    var w = stream.writer(io, &.{});
+    while (!stop.load(.acquire)) w.interface.writeAll(&frame) catch return;
+}
+
+// The reader answered a ping under the write lock, which it could take
+// after the writer wrote the close and before it hung up. The window is
+// short: many rounds find it.
+test "a std.Io vat over WebSocket sends no pong after its close" {
+    var late: u32 = 0;
+    var seen: u32 = 0;
+    for (0..500) |_| switch (try ws_sent_after_close(testing.io)) {
+        .nothing => seen += 1,
+        .more => late += 1,
+        .reset => {},
+    };
+    try testing.expectEqual(0, late);
+    // Most rounds see the close.
+    try testing.expect(seen >= 250);
+}
+
 test "a vat over WebSocket on io_uring sends nothing after its close" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     try test_ws_no_pong_after_close(.uring_websocket);

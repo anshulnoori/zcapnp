@@ -62,6 +62,9 @@ pub const Link = struct {
     /// Held to write to `out` over a WebSocket, which the reader does too,
     /// to answer a ping.
     write_lock: Io.Mutex,
+    /// The WebSocket close is written, under `write_lock`: nothing may
+    /// follow it, not even the answer to a ping read meanwhile.
+    ended: bool,
     /// Held while a task uses TLS's state, with `share_tls`: reading a
     /// record may rewrite what writing uses, a KeyUpdate the keys. Neither
     /// holds it while it waits on the socket.
@@ -99,6 +102,7 @@ pub const Link = struct {
         link.out = &link.net_out.interface;
         link.websocket = null;
         link.write_lock = .init;
+        link.ended = false;
         link.tls_lock = .init;
         link.tls_shared = false;
         link.tls_writing = false;
@@ -158,6 +162,7 @@ pub const Link = struct {
     /// `end`, leaving the bytes in `out`'s writer.
     pub fn end_unflushed(link: *Link, io: Io) Io.Writer.Error!void {
         if (link.websocket) |role| {
+            link.ended = true;
             try websocket.write_frame(link.out, .close, &.{}, mask(io, role));
         }
         if (link.out == &link.tls.writer) try link.tls.end();
