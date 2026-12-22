@@ -55,6 +55,9 @@ sleeping: std.atomic.Value(bool) = .init(false),
 registered: bool = false,
 /// Set once the inbox closed: the loop ends when every connection closed.
 stopping: bool = false,
+/// Bytes copied out of held read slots, over the driver's life: at most
+/// the bytes read, as each moves once.
+moved_bytes: u64 = 0,
 
 const Connection = struct {
     state: enum { free, open, closing } = .free,
@@ -508,17 +511,22 @@ fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
     const vat = driver.vat;
     while (c.tail_slot != none and c.state == .open) {
         assert(c.read_slot == none);
+        // Held back, the rest stays in its slot: copying it out now would
+        // copy it again for each call that waits.
+        if (!vat.read_allowed(session)) return;
         const next = take_slot(vat) orelse return; // Retried next turn.
         const held = vat.slots[c.tail_slot].bytes[c.tail_start..][0..c.tail_bytes];
         const size = (vat.frame_bytes(held) catch null) orelse held.len;
-        if (size < held.len and vat.read_allowed(session)) {
+        if (size < held.len) {
             @memcpy(vat.slot_bytes(next)[0..size], held[0..size]);
+            driver.moved_bytes += size;
             c.tail_start += @intCast(size);
             c.tail_bytes -= @intCast(size);
             vat.apply(.{ .frame = .{ .session = session, .slot = next } });
             continue;
         }
         @memcpy(vat.slot_bytes(next)[0..held.len], held);
+        driver.moved_bytes += held.len;
         c.read_slot = next;
         c.read_bytes = @intCast(held.len);
         driver.release_tail(c);

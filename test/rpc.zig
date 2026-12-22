@@ -8236,3 +8236,55 @@ fn test_releases_pass_waiting_calls(driver: Driver) !void {
 test "Releases no waiting call names pass the calls waiting for a question" {
     for (drivers) |driver| try test_releases_pass_waiting_calls(driver);
 }
+
+/// Sends `n` calls to `foo` on `target`, from question `first` on, in one
+/// write, so the vat reads many in one piece.
+fn send_foo_burst(raw: *Raw, io: Io, first: u32, n: u32, target: u32) !void {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for (first..first + n) |question| {
+        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        defer msg.deinit();
+        const c = try (try msg.init_root(rpc.wire.Message)).init_call();
+        c.set_question_id(@intCast(question));
+        c.set_interface_id(TestInterface.type_id);
+        c.set_method_id(TestInterface.Methods.foo.id);
+        (try c.init_target()).set_imported_cap(target);
+        _ = try (try c.init_params()).get_content().init_struct(0, 0);
+        try capnp.write_message(&out.writer, &msg);
+    }
+    try raw.send(io, out.written());
+    raw.frames_sent += n;
+    raw.bytes_sent += out.written().len;
+}
+
+// Calls read in one piece wait while every answer is in flight. Each byte
+// the io_uring driver read is copied out of the held slot at most once,
+// however many times reading stops and goes on.
+test "a held io_uring read moves each byte once" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 4;
+    var impl: DeferFoo = .{};
+    var raw: Raw = undefined;
+    try raw.init_options(io, .uring, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const target = try raw.bootstrap_export(io);
+    const n = 200;
+    const before = raw.bytes_sent;
+    try send_foo_burst(&raw, io, 1, n, target);
+    const sent = raw.bytes_sent - before;
+    var returns: u32 = 0;
+    while (returns < n) {
+        while ((try raw.node.vat.sync(io)).deferred == 0) try io.sleep(.fromMilliseconds(1), .awake);
+        const held = impl.count;
+        try impl.finish_all(io);
+        for (0..held) |_| {
+            var m = try raw.next_kind(.@"return");
+            m.deinit();
+        }
+        returns += held;
+    }
+    try testing.expect(raw.node.uring.moved_bytes <= sent);
+}
