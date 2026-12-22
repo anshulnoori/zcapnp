@@ -712,7 +712,7 @@ const Session = struct {
     /// peer cannot fill this one's.
     embargoes_forwarded: u16 = 0,
     /// The peer's disembargoes waiting to be reflected: see `Probe`.
-    reflections: u16 = 0,
+    reflections: u32 = 0,
     /// Nodes its messages made: see `nodes_per_session`.
     nodes: u32 = 0,
     /// Slots queued in `outbox` and not yet written: see `slots_unwritten_max`.
@@ -978,6 +978,8 @@ tails: List = .{},
 ready: List = .{},
 /// Redeliveries running, one inside another.
 redelivering: u32 = 0,
+/// Peers' disembargoes waiting to be reflected: see `reflections_max`.
+reflections: u32 = 0,
 /// Frames queued for every peer, and frames handled from them.
 frames_sent: u64 = 0,
 frames_received: u64 = 0,
@@ -1063,10 +1065,22 @@ fn probes_local_max(o: Options) u32 {
     return index_count((@as(u64, o.sessions_max) + 1) * o.calls_max);
 }
 
-/// Probes of the whole vat: the local ones, and a reflection per call each
-/// way on each session, which more aborts.
+/// Probes of the whole vat: the local ones, and `reflections_max`.
+/// A peer's disembargoes waiting to be reflected, over all sessions. Each
+/// waits behind an embargo on an answer this vat forwarded to a far peer,
+/// which has `calls_max` such embargoes: one peer's paths may wait behind
+/// every other peer's. One peer may take all but `calls_max` of them, so
+/// the others keep a share.
+fn reflections_max(o: Options) u32 {
+    return index_count(@as(u64, o.sessions_max) * o.calls_max);
+}
+
+fn reflections_per_session_max(o: Options) u32 {
+    return @max(o.calls_max, reflections_max(o) - o.calls_max);
+}
+
 fn probes_count(o: Options) u32 {
-    return index_count(probes_local_max(o) + @as(u64, o.sessions_max) * o.calls_max);
+    return index_count(@as(u64, probes_local_max(o)) + reflections_max(o));
 }
 
 /// A count of entries named by `u32` indexes, which keep `none` free.
@@ -3362,6 +3376,7 @@ fn finish_probe(vat: *Vat, index: u32, at: ?u32) void {
         },
         .reflect => |r| {
             vat.sessions[r.session].reflections -= 1;
+            vat.reflections -= 1;
             if (at) |node| if (!vat.reflect(r.session, node, r.id)) {
                 vat.abort_later(r.session, .init(.failed, reflect_violation));
             };
@@ -4922,12 +4937,16 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
                 return;
             };
             const s = &vat.sessions[session];
-            if (s.reflections == vat.options.calls_max) {
+            if (s.reflections == reflections_per_session_max(vat.options) or
+                vat.reflections == reflections_max(vat.options))
+            {
                 return vat.violate("too many disembargoes waiting");
             }
-            // The session's share of probes is free: see `probes_count`.
+            // The share of probes for reflections is free: see
+            // `probes_count`.
             const i = vat.probe_take().?;
             s.reflections += 1;
+            vat.reflections += 1;
             const probe = &vat.probes[i];
             probe.target = c.dup();
             probe.then = .{ .reflect = .{ .session = session, .id = id } };

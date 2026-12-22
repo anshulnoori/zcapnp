@@ -9459,3 +9459,159 @@ fn test_waiting_finishes_raw(driver: Driver, calls: u32) !void {
 test "Finishes behind waiting calls do not abort a peer that keeps answers" {
     for (drivers) |driver| try test_waiting_finishes_raw(driver, 380);
 }
+
+/// Sends a sender-loopback `Disembargo` on field `field` of question
+/// `question`'s results.
+fn send_disembargo_field(raw: *Raw, io: Io, question: u32, field: u16, id: u32) !void {
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const d = try (try msg.init_root(rpc.wire.Message)).init_disembargo();
+    const target = try d.init_target();
+    const pa = try target.init_promised_answer();
+    pa.set_question_id(question);
+    (try pa.init_transform(1)).get(0).set_get_pointer_field(field);
+    d.get_context().set_sender_loopback(id);
+    try raw.send_message(io, &msg);
+}
+
+/// Z calls echo(Z's cap 3) on a capability of `y` through the vat as
+/// question `q` and pipelines one call on each of `paths` result fields.
+/// `y` answers with `paths` copies of Z's own cap: the vat embargoes up to
+/// its share of paths on `y`, and returns Z results that all point back to Z.
+fn forward_paths(z: *RawMoreStuff, y: *Raw, io: Io, held: u32, q: u32, paths: u16) !u32 {
+    try z.raw.send_call(io, &z.minter, .{
+        .question = q,
+        .target = held,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 3 }},
+    });
+    for (0..paths) |i| try z.raw.send_call(io, &z.minter, .{
+        .question = q + 1 + @as(u32, @intCast(i)),
+        .target = 0,
+        .promised = q,
+        .promised_field = @intCast(i),
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    var forwarded = try y.next_kind(.call);
+    const question, const z_at_y = blk: {
+        defer forwarded.deinit();
+        const call = try (try forwarded.get_root(rpc.wire.Message)).get_call();
+        const caps = try (try call.get_params()).get_cap_table();
+        break :blk .{ call.get_question_id(), caps.get(0).get_sender_hosted() };
+    };
+    var pipelined_ids: [64]u32 = undefined;
+    for (0..paths) |i| {
+        var pipelined = try y.next_kind(.call);
+        defer pipelined.deinit();
+        pipelined_ids[i] = (try (try pipelined.get_root(rpc.wire.Message)).get_call()).get_question_id();
+    }
+    var descriptors: [64]Descriptor = undefined;
+    for (descriptors[0..paths]) |*d| d.* = .{ .receiver_hosted = z_at_y };
+    try y.send_return_caps(io, &z.minter, question, descriptors[0..paths]);
+    var reply = try z.raw.next_return(q);
+    reply.deinit();
+    // Y answers the pipelined calls too, so Z's calls in flight end: Z
+    // still embargoes each path, as it made calls on it.
+    for (pipelined_ids[0..paths]) |pq| try y.send_return_caps(io, &z.minter, pq, &.{});
+    for (0..paths) |i| {
+        const zq = q + 1 + @as(u32, @intCast(i));
+        var r = try z.raw.next_return(zq);
+        r.deinit();
+        try z.raw.send_finish(io, zq, false);
+    }
+    return z_at_y;
+}
+
+// A peer whose pipelined paths go back to it through two other peers sends
+// a sender-loopback disembargo for each, and each waits behind the
+// embargo on its far peer, as rpc.c++ lets them: more than `calls_max`
+// from one peer, which is no violation.
+fn test_reflections_behind_two_peers(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 3;
+    const c = options.calls_max;
+    var z: RawMoreStuff = undefined;
+    try z.init(io, driver, options);
+    defer z.deinit(io);
+    const y1 = try z.second(io);
+    defer z.second_end(io, y1);
+    const y2 = try z.second(io);
+    defer z.second_end(io, y2);
+    // Z gets a capability of each Y through the vat.
+    var held: [2]u32 = undefined;
+    for ([_]*Raw{ y1, y2 }, 0..) |y, k| {
+        const b = try y.bootstrap_export(io);
+        try y.send_call(io, &z.minter, .{
+            .question = 1,
+            .target = b,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.hold.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        var r = try y.next_return(1);
+        r.deinit();
+        const q: u32 = 1 + @as(u32, @intCast(k));
+        try z.call(io, .{
+            .question = q,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.get_held.id,
+        });
+        r = try z.raw.next_return(q);
+        defer r.deinit();
+        const ret = try (try r.get_root(rpc.wire.Message)).get_return();
+        held[k] = (try (try ret.get_results()).get_cap_table()).get(0).get_sender_hosted();
+    }
+    // c paths each through Y1 and Y2: within each Y's share of forwarded
+    // embargoes, so each path is embargoed and Y has not reflected yet.
+    const p = c - 1;
+    const at1 = try forward_paths(&z, y1, io, held[0], 100, p);
+    const at2 = try forward_paths(&z, y2, io, held[1], 200, p);
+    // Z, as rpc.c++ does for each pipelined path that resolved back to
+    // it, embargoes each path and sends a sender-loopback Disembargo.
+    var id: u32 = 0;
+    for ([_]u32{ 100, 200 }) |q| for (0..p) |i| {
+        try send_disembargo_field(&z.raw, io, q, @intCast(i), id);
+        id += 1;
+    };
+    // Y1 and Y2 now reflect the vat's disembargoes.
+    var aborted: ?[]const u8 = null;
+    var abort_msg: ?capnp.Message = null;
+    defer if (abort_msg) |*m| m.deinit();
+    try z.raw.send_bootstrap(io, 999);
+    while (true) {
+        var m = (try z.raw.next()) orelse break;
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .abort) {
+            aborted = try (try root.get_abort()).get_reason();
+            abort_msg = m;
+            break;
+        }
+        const done = root.which() == .@"return" and (try root.get_return()).get_answer_id() == 999;
+        m.deinit();
+        if (done) break;
+    }
+    if (aborted != null) return error.Aborted;
+    // Each Y reflects the vat's disembargoes; then Z gets every reflection.
+    for ([_]*Raw{ y1, y2 }, [_]u32{ at1, at2 }) |y, at| {
+        for (0..p) |_| {
+            var m = try y.next_kind(.disembargo);
+            defer m.deinit();
+            const d = try (try m.get_root(rpc.wire.Message)).get_disembargo();
+            try y.send_disembargo(io, .{ .receiver_loopback = .{ .target = at, .id = d.get_context().get_sender_loopback() } });
+        }
+    }
+    var reflected: u32 = 0;
+    while (reflected < 2 * p) {
+        var m = try z.raw.next_kind(.disembargo);
+        m.deinit();
+        reflected += 1;
+    }
+}
+
+test "disembargoes behind two forwarding peers are reflected" {
+    for (drivers) |driver| try test_reflections_behind_two_peers(driver);
+}
