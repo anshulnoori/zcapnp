@@ -163,12 +163,15 @@ connection on one io_uring: reads land in registered message buffers and are
 parsed in place, and writes go out in batches. When the buffers exceed the
 memory-lock limit or 1 GiB, it falls back to plain reads and writes.
 
-`rpc.IoDriver.attach_over` runs a connection over the transports the C++
-reference offers besides TCP. With `.websocket`, each message travels as one
-binary WebSocket message, as capnp's `WebSocketMessageStream` sends it, in
-either role. With `.tls`, the connection runs over TLS 1.2 or 1.3, as kj's
-`TlsContext` wraps a stream, but only as the client: Zig's std library has
-no TLS server. Both together give WebSocket over TLS.
+`attach_over`, on either driver, runs a connection over the transports the
+C++ reference offers besides TCP. With `.websocket`, each message travels as
+one binary WebSocket message, as capnp's `WebSocketMessageStream` sends it,
+in either role. With `.tls`, the connection runs over TLS 1.2 or 1.3, as
+kj's `TlsContext` wraps a stream, but only as the client: Zig's std library
+has no TLS server, so terminate TLS in front of a Zig server. Both together
+give WebSocket over TLS. `UringDriver.attach_over` runs the handshakes in
+the task that calls it, then the loop decrypts and unframes what it reads
+into message buffers.
 
 ```zig
 _ = try rpc.IoDriver.attach_over(&vat, io, &group, stream, .{
@@ -184,7 +187,7 @@ _ = try rpc.IoDriver.attach_over(&vat, io, &group, stream, .{
 test peer that serves and calls the C++ `test-util.c++` interfaces through
 `rpc-test.c++` scenarios. `nix build .#checks.<system>.zcapnp-interop` runs
 both against their C++ counterparts in every pairing, and the test peer over
-WebSocket, TLS, and WebSocket over TLS too.
+WebSocket, TLS, and WebSocket over TLS too, on both drivers.
 
 ## Untrusted input
 
@@ -231,8 +234,9 @@ larger `calls_max` makes a stall unlikely.
 A vat serves `sessions_max` connections at once (4 by default), and C++
 has no such limit. A driver's `attach` waits for a free session, so a
 server whose accept loop calls it stops accepting while that many peers
-stay connected, even idle ones. `attach_or_refuse` fails with
-`error.Overloaded` instead, and the server closes the stream; a server
+stay connected, even idle ones. `attach_or_refuse`, which takes a
+transport as `attach_over` does, fails with `error.Overloaded` instead,
+and the server closes the stream; a server
 for untrusted peers should use it, and size `sessions_max` for them.
 
 ## Testing

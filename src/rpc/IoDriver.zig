@@ -9,160 +9,21 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
-const TlsClient = std.crypto.tls.Client;
 
 const Vat = @import("Vat.zig");
 const rpc = @import("../rpc.zig");
 const websocket = @import("websocket.zig");
+const transport_ = @import("transport.zig");
+const Link = transport_.Link;
+
+/// What a connection runs over: see `attach_over`.
+pub const Transport = transport_.Transport;
 
 /// Bytes a reader buffers. While a call of the peer waits for an answer to
 /// end, the reader watches for the peer going only until what the peer sent
 /// after that call fills them: past that, only a failed write or `shutdown`
 /// ends a stall.
 pub const read_buffer_bytes = 16 * 1024;
-
-/// Bytes a writer buffers.
-const write_buffer_bytes = 16 * 1024;
-
-/// What a connection runs over its socket, as the C++ reference offers:
-/// TLS as kj's `TlsContext` wraps a stream, and WebSocket as capnp's
-/// `WebSocketMessageStream` frames messages. Both may be set, for
-/// WebSocket over TLS. Each layer's handshake runs in the connection's
-/// task. What `Transport` points to must stay valid until the connection
-/// ends.
-pub const Transport = struct {
-    /// TLS 1.2 or 1.3, as its client (`std.crypto.tls.Client`). The std
-    /// library has no TLS server.
-    tls: ?Tls = null,
-    /// Each message travels as one binary WebSocket message.
-    websocket: ?WebSocket = null,
-
-    pub const Tls = struct {
-        /// The name the server's certificate must be for.
-        host: @FieldType(TlsClient.Options, "host"),
-        /// What the server's certificate must be signed by.
-        ca: @FieldType(TlsClient.Options, "ca"),
-    };
-
-    pub const WebSocket = union(websocket.Role) {
-        /// Sends the upgrade request for `path` on `host`.
-        client: struct { host: []const u8, path: []const u8 = "/" },
-        /// Answers an upgrade request for any path.
-        server,
-    };
-};
-
-/// A connection's byte streams, with the layers of its `Transport`. It
-/// stays where it is made: its streams point into it.
-const Link = struct {
-    stream: Io.net.Stream,
-    net_in: Io.net.Stream.Reader,
-    net_out: Io.net.Stream.Writer,
-    tls: TlsClient,
-    /// What frames are read from and written to: the socket's streams, or
-    /// TLS's.
-    in: *Io.Reader,
-    out: *Io.Writer,
-    websocket: ?websocket.Role,
-    /// Held to write to `out` over a WebSocket, which the reader does too,
-    /// to answer a ping.
-    write_lock: Io.Mutex = .init,
-    net_in_buffer: [TlsClient.min_buffer_len]u8,
-    net_out_buffer: [TlsClient.min_buffer_len]u8,
-    tls_in_buffer: [read_buffer_bytes]u8,
-    tls_out_buffer: [write_buffer_bytes]u8,
-
-    /// Runs the transport's handshakes.
-    fn open(link: *Link, io: Io, stream: Io.net.Stream, transport: Transport) !void {
-        link.stream = stream;
-        // Without TLS, the reader buffers `read_buffer_bytes`, as documented.
-        const in_bytes = if (transport.tls == null) read_buffer_bytes else link.net_in_buffer.len;
-        link.net_in = stream.reader(io, link.net_in_buffer[0..in_bytes]);
-        link.net_out = stream.writer(io, &link.net_out_buffer);
-        link.in = &link.net_in.interface;
-        link.out = &link.net_out.interface;
-        link.websocket = null;
-        link.write_lock = .init;
-        if (transport.tls) |tls| {
-            var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
-            try io.randomSecure(&entropy);
-            link.tls = try .init(link.in, link.out, .{
-                .host = tls.host,
-                .ca = tls.ca,
-                .read_buffer = &link.tls_in_buffer,
-                .write_buffer = &link.tls_out_buffer,
-                .entropy = &entropy,
-                .realtime_now = Io.Timestamp.now(io, .real),
-            });
-            link.in = &link.tls.reader;
-            link.out = &link.tls.writer;
-        }
-        if (transport.websocket) |ws| {
-            switch (ws) {
-                .client => |c| {
-                    var nonce: [16]u8 = undefined;
-                    try io.randomSecure(&nonce);
-                    const key = websocket.client_key(nonce);
-                    try websocket.write_request(link.out, c.host, c.path, key);
-                    try link.flush_out();
-                    try websocket.read_response(link.in, key);
-                },
-                .server => {
-                    try websocket.accept(link.in, link.out);
-                    try link.flush_out();
-                },
-            }
-            link.websocket = ws;
-        }
-    }
-
-    /// Writes one framed message.
-    fn write(link: *Link, io: Io, frame: []const u8) Io.Writer.Error!void {
-        const role = link.websocket orelse return link.out.writeAll(frame);
-        return websocket.write_frame(link.out, .binary, frame, mask(io, role));
-    }
-
-    /// Sends what was written. TLS's flush only encrypts into the socket's
-    /// writer.
-    fn flush_out(link: *Link) Io.Writer.Error!void {
-        try link.out.flush();
-        if (link.out != &link.net_out.interface) try link.net_out.interface.flush();
-    }
-
-    /// Tells the peer the connection ends, as C++'s `end` does: a
-    /// WebSocket close, then TLS's `close_notify`.
-    fn end(link: *Link, io: Io) void {
-        if (link.websocket) |role| {
-            websocket.write_frame(link.out, .close, &.{}, mask(io, role)) catch return;
-        }
-        if (link.out == &link.tls.writer) link.tls.end() catch return;
-        link.flush_out() catch {};
-    }
-
-    /// Takes `write_lock`, which only a WebSocket needs.
-    fn lock(link: *Link, io: Io) void {
-        if (link.websocket != null) link.write_lock.lockUncancelable(io);
-    }
-
-    fn unlock(link: *Link, io: Io) void {
-        if (link.websocket != null) link.write_lock.unlock(io);
-    }
-
-    /// Whether reading failed with `err` because the task was canceled.
-    fn canceled(link: *const Link, err: anyerror) bool {
-        if (err != error.ReadFailed) return false;
-        const cause = link.net_in.err orelse return false;
-        return cause == error.Canceled;
-    }
-
-    /// A client masks each frame it sends; a server does not.
-    fn mask(io: Io, role: websocket.Role) ?[4]u8 {
-        if (role == .server) return null;
-        var m: [4]u8 = undefined;
-        io.random(&m);
-        return m;
-    }
-};
 
 /// The actor: applies commands until the inbox closes or the task is
 /// canceled. Run it in its own task, on the vat's `io`.
@@ -340,7 +201,7 @@ fn watch_end(vat: *Vat, io: Io, session: u16, link: *Link) void {
     const r = link.in;
     // A watch canceled before left its cause behind.
     link.net_in.err = null;
-    while (r.bufferedLen() < r.buffer.len) {
+    while (!link.in_full()) {
         r.fillMore() catch |err| {
             if (link.canceled(err)) return;
             return vat.post_uncancelable(io, .{ .hung_up = session });

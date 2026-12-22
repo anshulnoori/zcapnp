@@ -13,6 +13,11 @@
 //! Tasks on other threads post to the vat as with any driver. A post writes
 //! the eventfd, which the ring keeps a read queued on, only while the loop
 //! may sleep.
+//!
+//! A connection over WebSocket or TLS (`attach_over`) reads into a buffer
+//! of its own instead: the loop decrypts TLS records and takes WebSocket
+//! frames from it into fresh slots, and encodes each batch it writes into
+//! one buffer.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -23,6 +28,10 @@ const IoUring = linux.IoUring;
 
 const Vat = @import("Vat.zig");
 const rpc = @import("../rpc.zig");
+const websocket = @import("websocket.zig");
+const transport_ = @import("transport.zig");
+const Link = transport_.Link;
+const Transport = transport_.Transport;
 
 const UringDriver = @This();
 
@@ -87,18 +96,42 @@ const Connection = struct {
     polling: bool = false,
     /// The watch saw the peer hang up, which the vat was told.
     hung_up: bool = false,
-    /// Entries of the write in flight, and an iovec for each entry's frame:
-    /// see `Vat.records_limit`. The frames of its records are in the
-    /// driver's `records`, off the connection, so a step over every
-    /// connection stays small.
+    /// Entries of the write in flight, and an iovec for each entry's frame,
+    /// or one for all of them once encoded: see `Vat.records_limit`. The
+    /// frames of its records are in the driver's `records`, off the
+    /// connection, so a step over every connection stays small.
     write_entries: [Vat.write_batch_max]u32 = undefined,
     write_count: u32 = 0,
     iovecs: [Vat.write_batch_max]posix.iovec_const = undefined,
+    iovec_count: u32 = 0,
     /// The first iovec not yet fully written.
     iovec_at: u32 = 0,
     writing: bool = false,
     write_failed: bool = false,
     outbox_closed: bool = false,
+    /// Over WebSocket or TLS. Reading goes through it instead of
+    /// `read_slot`'s buffer, and a message is put together in `read_slot`.
+    layer: ?*Layer = null,
+};
+
+/// The state of a connection over WebSocket or TLS.
+const Layer = struct {
+    link: Link,
+    /// The bytes of the write being encoded or in flight.
+    out: Io.Writer.Allocating,
+    /// The latest ping's payload, which the next write answers.
+    pong: [websocket.control_bytes_max]u8 = undefined,
+    pong_len: ?u8 = null,
+    /// Where a WebSocket message being read is: at a frame's header, in
+    /// its payload, or whole.
+    ws: enum { header, payload, whole } = .header,
+    ws_started: bool = false,
+    ws_fin: bool = false,
+    ws_mask: ?[4]u8 = null,
+    ws_left: u64 = 0,
+    ws_offset: u64 = 0,
+    /// The WebSocket close and TLS `close_notify` are encoded.
+    ended: bool = false,
 };
 
 /// Prepares the driver for `vat`, which must not be running on another
@@ -156,25 +189,67 @@ fn wake(ctx: *anyopaque) void {
 /// `Vat.bootstrap`. After an error the stream is the caller's. Waits for a
 /// free session while `sessions_max` are open.
 pub fn attach(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16 {
-    return driver.attach_session(io, stream, try driver.vat.session_take(io));
+    return driver.attach_with(io, stream, .{}, .wait);
 }
 
-/// As `attach`, but fails `Overloaded` at once while `sessions_max` are
-/// open, so idle peers cannot hold up an accept loop.
-pub fn attach_or_refuse(driver: *UringDriver, io: Io, stream: Io.net.Stream) rpc.Error!u16 {
-    return driver.attach_session(io, stream, try driver.vat.session_try_take(io));
+/// `attach`, over the layers of `transport`, whose handshakes run first,
+/// in the calling task, before the loop serves the connection. A failed
+/// handshake returns `error.Disconnected`, and the stream stays the
+/// caller's.
+pub fn attach_over(
+    driver: *UringDriver,
+    io: Io,
+    stream: Io.net.Stream,
+    transport: Transport,
+) rpc.Error!u16 {
+    return driver.attach_with(io, stream, transport, .wait);
 }
 
-fn attach_session(driver: *UringDriver, io: Io, stream: Io.net.Stream, session: u16) rpc.Error!u16 {
+/// As `attach_over`, but fails `Overloaded` at once while `sessions_max`
+/// are open, so idle peers cannot hold up an accept loop.
+pub fn attach_or_refuse(
+    driver: *UringDriver,
+    io: Io,
+    stream: Io.net.Stream,
+    transport: Transport,
+) rpc.Error!u16 {
+    return driver.attach_with(io, stream, transport, .refuse);
+}
+
+fn attach_with(
+    driver: *UringDriver,
+    io: Io,
+    stream: Io.net.Stream,
+    transport: Transport,
+    full: enum { wait, refuse },
+) rpc.Error!u16 {
     const vat = driver.vat;
     rpc.no_delay(stream);
+    var layer: ?*Layer = null;
+    errdefer if (layer) |l| {
+        l.out.deinit();
+        driver.gpa.destroy(l);
+    };
+    if (transport.tls != null or transport.websocket != null) {
+        const l = try driver.gpa.create(Layer);
+        l.* = .{ .link = undefined, .out = .init(driver.gpa) };
+        layer = l;
+        l.link.open(io, stream, transport) catch return error.Disconnected;
+        l.link.redirect(&l.out.writer);
+    }
+    const session = switch (full) {
+        .wait => try vat.session_take(io),
+        .refuse => try vat.session_try_take(io),
+    };
     const c = &driver.connections[session];
     // The session was free, so the loop reads only the entry's state until
     // it applies `.open`, which the inbox orders after this write. Until
     // then the entry stays free, so a failed post leaves it as it was.
     assert(c.state == .free);
     c.fd = stream.socket.handle;
+    c.layer = layer;
     vat.post(io, .{ .open = session }) catch |err| {
+        c.layer = null;
         vat.session_free.putOneUncancelable(io, session) catch {};
         return err;
     };
@@ -334,12 +409,20 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     // is read: the frames left in the buffer go once it has one.
     const allowed = driver.vat.read_allowed(session);
     if (c.state == .open and allowed and !c.reading and c.tail_slot == none) {
-        driver.deliver_frames(c, session);
+        if (c.layer) |layer| {
+            driver.decode(c, layer, session);
+        } else {
+            driver.deliver_frames(c, session);
+        }
     }
     if (c.state == .open and driver.vat.read_allowed(session) and !c.reading and
         !c.read_ended and c.tail_slot == none and !c.held_back)
     {
-        try driver.queue_read(ring, c, session);
+        if (c.layer) |layer| {
+            try queue_wire_read(ring, c, layer, session);
+        } else {
+            try driver.queue_read(ring, c, session);
+        }
     }
     // Held back, the loop reads nothing that would show the peer hung up,
     // and that may be all that ends the wait.
@@ -351,7 +434,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         c.polling = true;
     }
     if (!c.writing) {
-        if (c.write_count > 0) {
+        if (c.iovec_count > 0) {
             // The rest of a short write.
             try driver.submit_write(ring, c, session);
         } else {
@@ -359,8 +442,9 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         }
     }
     // The vat ended the session, itself or after the peer's end of stream,
-    // and its last frames are out.
-    if (c.state == .open and c.outbox_closed and c.write_count == 0) {
+    // and its last frames are out, with a layer's end after them.
+    const layer_ended = if (c.layer) |layer| layer.ended else true;
+    if (c.state == .open and c.outbox_closed and c.iovec_count == 0 and layer_ended) {
         driver.disconnect(c, session);
     }
     if (c.state == .closing and !c.reading and !c.writing and !c.polling and c.outbox_closed) {
@@ -419,22 +503,62 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
         c.iovecs[at] = .{ .base = frame.ptr, .len = frame.len };
         c.write_count += 1;
     }
-    if (c.write_count == 0) return false;
     if (c.write_failed) {
+        if (c.layer) |layer| {
+            layer.pong_len = null;
+            layer.ended = true;
+        }
+        if (c.write_count == 0) return false;
         driver.write_done(c, session);
         return true;
+    }
+    if (c.layer) |layer| {
+        driver.encode(c, layer) catch {
+            // Out of memory: the connection ends as after a failed write.
+            c.write_failed = true;
+            driver.write_done(c, session);
+            return true;
+        };
+        const bytes = layer.out.written();
+        if (bytes.len == 0) return false;
+        c.iovecs[0] = .{ .base = bytes.ptr, .len = bytes.len };
+        c.iovec_count = 1;
+    } else {
+        if (c.write_count == 0) return false;
+        c.iovec_count = c.write_count;
     }
     try driver.submit_write(ring, c, session);
     return false;
 }
 
+/// Encodes the batch's frames into the layer's buffer, after a pong the
+/// read side asked for, and before the end once the outbox closed.
+fn encode(driver: *UringDriver, c: *Connection, layer: *Layer) Io.Writer.Error!void {
+    const io = driver.vat.io;
+    const link = &layer.link;
+    assert(layer.out.written().len == 0);
+    if (link.websocket) |role| if (layer.pong_len) |n| {
+        try websocket.write_frame(link.out, .pong, layer.pong[0..n], Link.mask(io, role));
+        layer.pong_len = null;
+    };
+    for (c.iovecs[0..c.write_count]) |v| try link.write(io, v.base[0..v.len]);
+    if (c.outbox_closed and !layer.ended) {
+        try link.end_unflushed(io);
+        layer.ended = true;
+    }
+    // Over TLS, encrypts what is left into `out`.
+    try link.out.flush();
+}
+
 fn submit_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
-    assert(c.iovec_at < c.write_count);
-    const rest = c.iovecs[c.iovec_at..c.write_count];
+    assert(c.iovec_at < c.iovec_count);
+    const rest = c.iovecs[c.iovec_at..c.iovec_count];
     const data = user_data(.write, session);
-    // A record's frame is outside the registered buffer.
-    const slot = driver.vat.handle_slot(c.write_entries[c.iovec_at]) != null;
-    if (rest.len == 1 and driver.registered and slot) {
+    // A record's frame, and a layer's buffer, are outside the registered
+    // buffer.
+    const fixed = rest.len == 1 and driver.registered and c.layer == null and
+        driver.vat.handle_slot(c.write_entries[c.iovec_at]) != null;
+    if (fixed) {
         var iovec: posix.iovec = .{ .base = @constCast(rest[0].base), .len = rest[0].len };
         _ = try ring.write_fixed(data, c.fd, &iovec, 0, 0);
     } else {
@@ -468,7 +592,7 @@ fn written(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     }
     var left: usize = @intCast(res);
     while (left > 0) {
-        assert(c.iovec_at < c.write_count);
+        assert(c.iovec_at < c.iovec_count);
         const v = &c.iovecs[c.iovec_at];
         if (left < v.len) {
             v.base += left;
@@ -480,7 +604,7 @@ fn written(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
         }
     }
     // A short write leaves the batch in place: `step` submits the rest.
-    if (c.iovec_at == c.write_count) driver.write_done(c, session);
+    if (c.iovec_at == c.iovec_count) driver.write_done(c, session);
 }
 
 fn write_done(driver: *UringDriver, c: *Connection, session: u16) void {
@@ -491,7 +615,9 @@ fn write_done(driver: *UringDriver, c: *Connection, session: u16) void {
     const returns = vat.records_written(session, c.write_entries[0..c.write_count]);
     if (returns > 0) vat.apply(.{ .returns_written = .{ .session = session, .count = returns } });
     c.write_count = 0;
+    c.iovec_count = 0;
     c.iovec_at = 0;
+    if (c.layer) |layer| layer.out.clearRetainingCapacity();
     if (c.write_failed) {
         // Nothing more goes out. A reader may not see the end: none runs
         // while every slot is held, or while reading is held back.
@@ -509,12 +635,17 @@ fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void 
     if (res <= 0) {
         c.read_ended = true;
         driver.release_read_slot(c);
+        if (c.layer) |layer| layer.ws = .header;
         // The vat ends the session once its parked frames are handled
         // (`Vat.input_ended`). What it queued, its `Abort` last, goes out
         // first, as C++ writes before it shuts the stream: `step`
         // disconnects once the outbox closed.
         if (c.state == .open) driver.vat.apply(.{ .read_ended = session });
         return;
+    }
+    if (c.layer) |layer| {
+        layer.link.net_in.interface.end += @intCast(res);
+        return driver.decode(c, layer, session);
     }
     c.read_bytes += @intCast(res);
     driver.deliver_frames(c, session);
@@ -631,6 +762,202 @@ fn close(driver: *UringDriver, c: *Connection, session: u16) void {
     driver.release_read_slot(c);
     driver.release_tail(c);
     _ = linux.close(c.fd);
+    if (c.layer) |layer| {
+        layer.out.deinit();
+        driver.gpa.destroy(layer);
+    }
     c.* = .{};
     driver.vat.apply(.{ .closed = session });
+}
+
+/// Reads more of a layered connection's bytes, after what it holds.
+fn queue_wire_read(ring: *IoUring, c: *Connection, layer: *Layer, session: u16) !void {
+    const wire = &layer.link.net_in.interface;
+    const held = wire.buffered();
+    if (wire.seek > 0) {
+        @memmove(wire.buffer[0..held.len], held);
+        wire.seek = 0;
+        wire.end = held.len;
+    }
+    // Full: what it holds goes first, into the vat or TLS's buffer.
+    if (wire.end == wire.buffer.len) return;
+    _ = try ring.read(user_data(.read, session), c.fd, .{ .buffer = wire.buffer[wire.end..] }, 0);
+    c.reading = true;
+}
+
+/// Hands the vat each whole message a layered connection read, while it
+/// may take more, and answers what else the peer sent.
+fn decode(driver: *UringDriver, c: *Connection, layer: *Layer, session: u16) void {
+    const vat = driver.vat;
+    const link = &layer.link;
+    while (c.state == .open and !c.read_ended and vat.read_allowed(session)) {
+        const tls = link.in == &link.tls.reader;
+        if (tls) decrypt(link) catch return driver.ended(c, session);
+        const step_result = if (link.websocket) |role|
+            driver.take_ws(c, layer, role, session)
+        else
+            driver.take_frame(c, session, link.in.buffered());
+        // As the std.Io driver: only a message too large is refused, and a
+        // stream that breaks otherwise ends as if the peer hung up.
+        const used = step_result catch |err| switch (err) {
+            error.Refused => return driver.refuse(c, session),
+            else => return driver.ended(c, session),
+        } orelse break;
+        link.in.toss(used);
+    }
+    // The peer's TLS ended, and every message it sent before.
+    if (c.state == .open and !c.read_ended and link.in == &link.tls.reader and
+        link.tls.received_close_notify and link.in.bufferedLen() == 0)
+    {
+        driver.ended(c, session);
+    }
+}
+
+/// The peer ended the stream: as after a read of none.
+fn ended(driver: *UringDriver, c: *Connection, session: u16) void {
+    assert(c.state == .open);
+    c.read_ended = true;
+    driver.release_read_slot(c);
+    driver.vat.apply(.{ .read_ended = session });
+}
+
+/// Decrypts the whole TLS records read, while TLS's buffer has room.
+fn decrypt(link: *Link) !void {
+    const wire = &link.net_in.interface;
+    const r = &link.tls.reader;
+    while (!link.tls.received_close_notify and !link.in_full()) {
+        const held = wire.buffered();
+        if (held.len < 5) return;
+        const size = 5 + @as(usize, std.mem.readInt(u16, held[3..5], .big));
+        if (size > wire.buffer.len) return error.TlsRecordOverflow;
+        if (held.len < size) return;
+        // One record. Only after a whole one, so TLS never reads the socket.
+        var none_: [0][]u8 = .{};
+        _ = try r.vtable.readVec(r, &none_);
+    }
+}
+
+/// A slot for the message being put together, or null when none is free,
+/// to retry on a later turn.
+fn message_slot(driver: *UringDriver, c: *Connection) ?[]u8 {
+    if (c.read_slot == none) {
+        c.read_slot = take_slot(driver.vat) orelse return null;
+        c.read_bytes = 0;
+    }
+    return driver.vat.slot_bytes(c.read_slot);
+}
+
+/// Hands the vat the message in `read_slot`. Returns false when it may
+/// take no more this turn.
+fn deliver_message(driver: *UringDriver, c: *Connection, session: u16) bool {
+    if (c.budget == 0) {
+        c.held_back = true;
+        return false;
+    }
+    c.budget -= 1;
+    const slot = c.read_slot;
+    c.read_slot = none;
+    c.read_bytes = 0;
+    driver.vat.apply(.{ .frame = .{ .session = session, .slot = slot } });
+    return true;
+}
+
+/// Copies what it can of one framed message from `bytes` to `read_slot`,
+/// as the std.Io driver's `read_frame` reads it. Returns how many bytes it
+/// took, or null when it can go no further now.
+fn take_frame(driver: *UringDriver, c: *Connection, session: u16, bytes: []const u8) !?usize {
+    const vat = driver.vat;
+    const slot = driver.message_slot(c) orelse return null;
+    const have: usize = c.read_bytes;
+    // The bytes the message needs so far: its first word, then its
+    // segment table, then all of it.
+    const want: usize = if (have < 8) 8 else (try vat.frame_bytes(slot[0..have])) orelse blk: {
+        const count: usize = std.mem.readInt(u32, slot[0..4], .little) + 1;
+        break :blk std.mem.alignForward(usize, 4 + 4 * count, 8);
+    };
+    assert(want >= have and want <= slot.len);
+    if (want == have) {
+        // Whole: `frame_bytes` gave its size.
+        return if (driver.deliver_message(c, session)) 0 else null;
+    }
+    const n = @min(want - have, bytes.len);
+    if (n == 0) return null;
+    @memcpy(slot[have..][0..n], bytes[0..n]);
+    c.read_bytes += @intCast(n);
+    return n;
+}
+
+/// Takes what it can of the WebSocket frames read, putting a message's
+/// payload together in `read_slot`, as the std.Io driver's
+/// `read_message` does. Returns how many bytes it took, or null when it
+/// can go no further now.
+fn take_ws(
+    driver: *UringDriver,
+    c: *Connection,
+    layer: *Layer,
+    role: websocket.Role,
+    session: u16,
+) !?usize {
+    const bytes = layer.link.in.buffered();
+    switch (layer.ws) {
+        .header => {
+            var r: Io.Reader = .fixed(bytes);
+            const header = websocket.read_header(&r, role) catch |err| switch (err) {
+                error.EndOfStream => return null,
+                else => return err,
+            };
+            const head = r.seek;
+            switch (header.opcode) {
+                .ping, .pong => {
+                    const len: usize = @intCast(header.len);
+                    if (bytes.len < head + len) return null;
+                    if (header.opcode == .ping) {
+                        const payload = layer.pong[0..len];
+                        @memcpy(payload, bytes[head..][0..len]);
+                        if (header.mask) |m| websocket.apply_mask(payload, m, 0);
+                        layer.pong_len = @intCast(len);
+                    }
+                    return head + len;
+                },
+                .close => return error.EndOfStream,
+                .binary => if (layer.ws_started) return error.ProtocolError,
+                .continuation => if (!layer.ws_started) return error.ProtocolError,
+                .text => return error.ProtocolError,
+                _ => unreachable,
+            }
+            layer.ws_started = true;
+            layer.ws_fin = header.fin;
+            layer.ws_mask = header.mask;
+            layer.ws_left = header.len;
+            layer.ws_offset = 0;
+            layer.ws = .payload;
+            return head;
+        },
+        .payload => {
+            const slot = driver.message_slot(c) orelse return null;
+            if (layer.ws_left > slot.len - c.read_bytes) return error.Refused;
+            const n: usize = @intCast(@min(layer.ws_left, bytes.len));
+            if (n == 0 and layer.ws_left > 0) return null;
+            const part = slot[c.read_bytes..][0..n];
+            @memcpy(part, bytes[0..n]);
+            if (layer.ws_mask) |m| websocket.apply_mask(part, m, layer.ws_offset);
+            c.read_bytes += @intCast(n);
+            layer.ws_offset += n;
+            layer.ws_left -= n;
+            if (layer.ws_left == 0) layer.ws = if (layer.ws_fin) .whole else .header;
+            return n;
+        },
+        .whole => {
+            const slot = driver.message_slot(c) orelse return null;
+            // Bytes past the frame are ignored, as by C++'s
+            // `FlatArrayMessageReader`.
+            const size = (try driver.vat.frame_bytes(slot[0..c.read_bytes])) orelse
+                return error.Refused;
+            if (size > c.read_bytes) return error.Refused;
+            if (!driver.deliver_message(c, session)) return null;
+            layer.ws = .header;
+            layer.ws_started = false;
+            return 0;
+        },
+    }
 }
