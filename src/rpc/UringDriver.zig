@@ -528,7 +528,8 @@ fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
 /// rest into the read slot.
 fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
     const vat = driver.vat;
-    while (c.tail_slot != none and c.state == .open) {
+    assert(c.state == .open);
+    while (c.tail_slot != none) {
         assert(c.read_slot == none);
         // Held back, the rest stays in its slot: copying it out now would
         // copy it again for each call that waits.

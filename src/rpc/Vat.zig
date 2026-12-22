@@ -2199,6 +2199,10 @@ fn promise_init(vat: *Vat, index: u32, refs: u32) void {
     // The actor scans every entry, this one too while a task initializes
     // it, so a task writes only `state` and `refs`: `promise_free_one`
     // reset the rest.
+    assert(p.route == .none and p.answer == null and !p.canceled);
+    assert(p.result == none and p.params == none and p.pipeline == none);
+    assert(p.tail == none and p.tail_of == none and p.pipelines == none);
+    assert(p.queue == null and p.queued.is_empty());
     @atomicStore(@TypeOf(p.state), &p.state, .pending, .monotonic);
     p.refs.store(refs, .monotonic);
 }
