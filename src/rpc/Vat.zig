@@ -5064,8 +5064,7 @@ fn resolve_pipeline(vat: *Vat, index: u32) void {
             // One `Disembargo` along a path follows every call made on it:
             // later nodes on the path wait behind the first one's embargo,
             // as in `embargo_forwarded`, instead of each taking one.
-            vat.client_unref_index(e.kind.forward);
-            assert(vat.link(index, vat.client_dup_index(q.embargo).index));
+            vat.follow_embargo(index, q.embargo);
         } else {
             const target: WireTarget = .{ .promised = .{ .question = pl.promise, .ops = pl.ops } };
             // The embargo keeps the promise, and so its question, open.
@@ -5098,6 +5097,20 @@ fn reaches_session(vat: *Vat, index: u32, session: u16) bool {
 /// wait for them too.
 fn pass_received_call(vat: *Vat, index: u32) void {
     vat.clients[vat.walk(index)].received_call = true;
+}
+
+/// Moves node `index`, which just linked to a path's capability, behind
+/// `embargo`, the path's first node, which forwards to the same one. The
+/// link holds as the first did: it walks the same forwards. `embargo` is
+/// not `index`, and nothing relinks it while its embargo, which holds a
+/// reference to it, lasts.
+fn follow_embargo(vat: *Vat, index: u32, embargo: u32) void {
+    const to = vat.clients[index].kind.forward;
+    assert(embargo != index);
+    assert(vat.clients[embargo].embargo != null);
+    assert(vat.clients[embargo].kind.forward == to);
+    vat.client_unref_index(to);
+    assert(vat.link(index, vat.client_dup_index(embargo).index));
 }
 
 /// Holds calls to `client` until the peer reflects a disembargo sent along
@@ -5224,11 +5237,7 @@ fn embargo_forwarded(vat: *Vat, session: u16, index: u32, p: u32, ops: Ops) void
     // A broken or null result orders nothing.
     const e = &vat.clients[index];
     if (e.kind != .forward) return;
-    if (q.embargo != none and q.embargo_ops.eql(ops)) {
-        vat.client_unref_index(e.kind.forward);
-        assert(vat.link(index, vat.client_dup_index(q.embargo).index));
-        return;
-    }
+    if (q.embargo != none and q.embargo_ops.eql(ops)) return vat.follow_embargo(index, q.embargo);
     if (q.embargo == none and !q.pipelined) return;
     if (vat.clients[vat.walk(index)].embargo != null) return;
     // Calls that go back over the far session follow the earlier ones.
