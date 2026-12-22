@@ -7833,7 +7833,7 @@ test "waiting calls that each free the next one's question go in a loop" {
 /// Defers every `foo` call it gets while `hold`, and answers it otherwise.
 const DeferFoo = struct {
     hold: bool = true,
-    held: [16]rpc.Deferred(TestInterface.Methods.foo) = undefined,
+    held: [64]rpc.Deferred(TestInterface.Methods.foo) = undefined,
     count: u32 = 0,
     mutex: Io.Mutex = .init,
 
@@ -8337,4 +8337,48 @@ test "a client of another vat is refused" {
     defer p.client.raw.release(io);
     p.resolver.resolve(io, foreign.raw);
     try testing.expectError(error.Failed, expect_foo(io, p.client));
+}
+
+// A deferred call's handle ends its call once: used again after `finish`,
+// it does nothing, and a later call that reuses its promise entry is left
+// alone.
+test "a deferred handle used again after finish does nothing" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .calls_max = 2, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: DeferFoo = .{};
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var promises: [64]rpc.Promise(TestInterface.Methods.foo) = undefined;
+    promises[0] = try (try client.foo(io)).send(io);
+    while ((try node.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+    var first = impl.held[0];
+    try (try first.results(io)).set_x("first");
+    first.finish(io);
+    _ = try promises[0].wait(io);
+    promises[0].deinit(io);
+    // Calls, left deferred, until one takes the first call's entry.
+    var i: u32 = 1;
+    while (i < promises.len) : (i += 1) {
+        promises[i] = try (try client.foo(io)).send(io);
+        while ((try node.vat.sync(io)).deferred < i) try io.sleep(.fromMilliseconds(1), .awake);
+        if (impl.held[i].raw.ctx.promise.index == impl.held[0].raw.ctx.promise.index) break;
+    } else return error.NoReuse;
+    first.fail(io, .init(.failed, "late"));
+    impl.count = 1;
+    for (impl.held[1 .. i + 1]) |*d| {
+        try (try d.results(io)).set_x("later");
+        d.finish(io);
+    }
+    for (promises[1 .. i + 1]) |*p| {
+        var response = try p.wait(io);
+        try testing.expectEqualStrings("later", try (try response.results()).get_x());
+        p.deinit(io);
+    }
 }

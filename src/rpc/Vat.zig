@@ -2922,6 +2922,9 @@ pub const RawDeferred = struct {
     /// `request_start`: as `CallContext.tail_call` does.
     pub fn tail_call(self: *RawDeferred, io: Io, request: RawRequest) void {
         assert(!request.actor);
+        // The handle ends its call once: see `finish`.
+        if (self.ctx.promise.index == none) return request.discard(io);
+        defer self.ctx.promise.index = none;
         assert(self.ctx.results_slot == none);
         self.drop_pipeline(io);
         const vat = self.ctx.vat;
@@ -2938,6 +2941,10 @@ pub const RawDeferred = struct {
     /// Hands the results, or `failure`, to the actor. The promise is the
     /// deferred call's until the command arrives, so writing it here is safe.
     pub fn finish(self: *RawDeferred, io: Io, failure: ?Failure) void {
+        // The handle ends its call once: used again, it would end another
+        // call that took its promise entry since.
+        if (self.ctx.promise.index == none) return;
+        defer self.ctx.promise.index = none;
         const vat = self.ctx.vat;
         const p = &vat.promises[self.ctx.promise.index];
         self.drop_pipeline(io);

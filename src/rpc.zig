@@ -397,7 +397,10 @@ fn check_tail(comptime M: type, comptime N: type) void {
     }
 }
 
-/// A call whose method returned without finishing it.
+/// A call whose method returned without finishing it. `finish`, `fail` and
+/// `tail_call` end it once: later ones on the same handle do nothing, and
+/// after one, only those may be called. Copies of a handle are one handle:
+/// end the call through one of them only.
 pub fn Deferred(comptime M: type) type {
     return struct {
         raw: Vat.RawDeferred,
@@ -428,7 +431,7 @@ pub fn Deferred(comptime M: type) type {
         }
 
         /// Ends the call with `request`, from `Client.request`, as
-        /// `Call.tail_call` does. Use the handle no further.
+        /// `Call.tail_call` does.
         pub fn tail_call(self: *Self, io: Io, request: anytype) void {
             comptime check_tail(M, @TypeOf(request).Method);
             self.raw.tail_call(io, request.raw);
