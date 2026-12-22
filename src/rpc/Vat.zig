@@ -3403,7 +3403,15 @@ fn deliver(vat: *Vat, index: u32) void {
     if (index >= vat.slots.len) return vat.deliver_probe(index);
     const at = vat.walk(vat.slots[index].target.index);
     const e = &vat.clients[at];
-    if (e.embargo != null) return vat.list_push(&e.queued, index);
+    if (e.embargo != null) {
+        // The embargo forwards, once it lifts, to where the call goes: a
+        // pipeline on the call's own result, or on a call that waits for
+        // it, would leave it waiting on itself, as in the pipeline case.
+        if (vat.pipeline_promise(at)) |pipe| if (vat.waits_on_itself(index, pipe)) {
+            return vat.fail_call(index, .init(.failed, "call waits for its own result"));
+        };
+        return vat.list_push(&e.queued, index);
+    }
     switch (e.kind) {
         .free, .forward => unreachable,
         // `shutdown` broke every local promise it found, as nothing would
@@ -3447,11 +3455,7 @@ fn deliver(vat: *Vat, index: u32) void {
                     // tail call to a pipeline on the call it ends, never
                     // runs: it fails, as a peer's call on its own answer
                     // does.
-                    const own = vat.slots[index].promise.index;
-                    const own_list = &vat.promises[own].queued;
-                    // A new call is often waited on by nothing: no walk then.
-                    const waits = !own_list.is_empty() and vat.call_waits_in(pl.promise, own_list);
-                    if (pl.promise == own or waits) {
+                    if (vat.waits_on_itself(index, pl.promise)) {
                         const failure: Failure = .init(.failed, "call waits for its own result");
                         return vat.fail_call(index, failure);
                     }
@@ -3460,6 +3464,18 @@ fn deliver(vat: *Vat, index: u32) void {
             }
         },
     }
+}
+
+/// Whether call `index`, routed to a pipeline on promise `pipe`, would
+/// wait for its own result: `pipe` is its promise, or that of a call that
+/// waits for it.
+fn waits_on_itself(vat: *Vat, index: u32, pipe: u32) bool {
+    assert(index < vat.slots.len);
+    const own = vat.slots[index].promise.index;
+    if (pipe == own) return true;
+    const own_list = &vat.promises[own].queued;
+    // A new call is often waited on by nothing: no walk then.
+    return !own_list.is_empty() and vat.call_waits_in(pipe, own_list);
 }
 
 /// A free probe, if there is one now. Any task.

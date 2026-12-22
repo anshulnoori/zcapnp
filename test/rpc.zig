@@ -9080,6 +9080,89 @@ test "a server method posts while the inbox is full" {
     _ = try held.finish_all(io);
 }
 
+/// Holds the two capabilities its call's params name, calls the first,
+/// and defers its return.
+const EmbargoCycleServer = struct {
+    deferred: ?rpc.Vat.RawDeferred = null,
+    a: rpc.Client = .{},
+    x: rpc.Client = .{},
+
+    fn server(self: *EmbargoCycleServer) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *EmbargoCycleServer = @ptrCast(@alignCast(ptr));
+        const io = ctx.vat.io;
+        const s = try (try ctx.params_content()).get_struct(null);
+        self.a = (try s.get_pointer(0).get_capability()).dup();
+        self.x = (try s.get_pointer(1).get_capability()).dup();
+        const request = try ctx.vat.request_start(io, self.a, 1, 0);
+        var promise = try request.send(io);
+        promise.deinit(io);
+        self.deferred = ctx.defer_return();
+    }
+};
+
+// Gemini H4: a peer's promise resolves to a pipeline on a call, the call
+// then queues behind that promise's embargo, and a second promise resolves
+// to the same pipeline. The call waited for its own result, and the walk
+// for the second link reached `unreachable`. The call now fails instead.
+test "a call queued behind an embargo on its own result fails" {
+    for (drivers) |driver| try test_embargo_on_own_result(driver);
+}
+
+fn test_embargo_on_own_result(driver: Driver) !void {
+    const io = testing.io;
+    var impl: EmbargoCycleServer = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, impl.server());
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    try raw.send_bootstrap(io, 0);
+    var boot = try raw.next_return(0);
+    boot.deinit();
+    // Promises A (1) and X (2); the server calls A, so A gets an embargo.
+    try raw.send_call(io, &minter, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = 1,
+        .method_id = 0,
+        .promised = 0,
+        .promised_field = null,
+        .caps = &.{ .{ .sender_promise = 1 }, .{ .sender_promise = 2 } },
+    });
+    _ = try raw.sync(io, 1);
+    // Call 10 waits for the deferred call 1; A resolves to its pipeline.
+    try raw.send_call(io, &minter, .{
+        .question = 10,
+        .target = 0,
+        .interface_id = 1,
+        .method_id = 0,
+        .promised = 1,
+        .promised_field = null,
+    });
+    try raw.send_resolve(io, 1, .{ .receiver_answer = 10 });
+    _ = try raw.sync(io, 1);
+    // Call 1 returns A: call 10 goes to A, and would queue behind its embargo.
+    var deferred = impl.deferred.?;
+    try (try deferred.results_content(io)).set_capability(impl.a);
+    deferred.finish(io, null);
+    _ = try raw.sync(io, 0);
+    try raw.send_resolve(io, 2, .{ .receiver_answer = 10 });
+    _ = try raw.sync(io, 0);
+    impl.a.release(io);
+    impl.x.release(io);
+    var reply = try raw.next_return(10);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+    const reason = try (try ret.get_exception()).get_reason();
+    try testing.expectEqualStrings("call waits for its own result", reason);
+}
+
 /// Calls `target` once, waits until the inbox is full, and calls it again.
 const OrderedFullInboxFoo = struct {
     io: Io,
