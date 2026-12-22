@@ -266,10 +266,15 @@ fn apply_commands(driver: *UringDriver) void {
     var batch: [64]Vat.Command = undefined;
     while (true) {
         const n = vat.inbox.getUncancelable(vat.io, &batch, 0) catch {
+            // After the close, nothing posts to `later`: it drains.
+            while (vat.later_count > 0) vat.apply_later();
             driver.stop();
             return;
         };
-        if (n == 0) return vat.drain_dropped();
+        if (n == 0) {
+            vat.apply_later();
+            return vat.drain_dropped();
+        }
         for (batch[0..n]) |command| {
             if (command == .open) {
                 const c = &driver.connections[command.open];

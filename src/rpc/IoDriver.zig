@@ -24,12 +24,19 @@ pub fn run(vat: *Vat) Io.Cancelable!void {
     var batch: [64]Vat.Command = undefined;
     // An event loop: it ends only through cancelation or `shutdown`.
     while (true) {
-        const n = vat.inbox.get(io, &batch, 1) catch |err| switch (err) {
-            error.Closed => return,
+        // While methods' posts wait in `later`, the inbox gets a turn
+        // without waiting.
+        const min: usize = @intFromBool(vat.later_count == 0);
+        const n = vat.inbox.get(io, &batch, min) catch |err| switch (err) {
+            // After the close, nothing posts to `later`: it drains.
+            error.Closed => {
+                while (vat.later_count > 0) vat.apply_later();
+                return;
+            },
             error.Canceled => return error.Canceled,
         };
-        assert(n > 0);
         for (batch[0..n]) |command| vat.apply(command);
+        vat.apply_later();
         vat.drain_dropped();
         vat.slots_spill();
         vat.flush_wakes();

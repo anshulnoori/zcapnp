@@ -972,8 +972,8 @@ inbox: Io.Queue(Command),
 later: []Command = &.{},
 later_head: u32 = 0,
 later_count: u32 = 0,
-/// Whether `apply_later` runs: the commands it applies drain the rest in
-/// its loop, not in nested ones.
+/// Whether `apply_later` runs: commands it applies post for the next
+/// one, not for nested ones.
 later_applying: bool = false,
 /// Orders a task ending a deferred call before or after a shutdown: see
 /// `PromiseEntry.deferred_held`.
@@ -1364,15 +1364,18 @@ fn post_in_method(vat: *Vat, command: Command) error{Closed}!void {
     vat.later_count += 1;
 }
 
-/// Applies what methods and hooks posted to `later`. Actor only, outside
-/// any method: the commands may end the calls and free the lists that a
-/// method runs inside.
-fn apply_later(vat: *Vat) void {
+/// Applies what methods and hooks had posted to `later` when it began.
+/// What they post meanwhile waits for the next call, after the inbox has
+/// had a turn: a method that posts to itself would starve it. Drivers
+/// call it after each batch and do not sleep while `later_count > 0`.
+/// Actor only, outside any method: the commands may end the calls and
+/// free the lists that a method runs inside.
+pub fn apply_later(vat: *Vat) void {
     if (vat.in_method() or vat.later_applying) return;
     vat.later_applying = true;
     defer vat.later_applying = false;
     const len: u32 = @intCast(vat.later.len);
-    while (vat.later_count > 0) {
+    for (0..vat.later_count) |_| {
         const command = vat.later[vat.later_head];
         vat.later_head = (vat.later_head + 1) % len;
         vat.later_count -= 1;
@@ -1403,10 +1406,11 @@ pub fn read_allowed(vat: *Vat, session: u16) bool {
     return vat.sessions[session].parked.is_empty();
 }
 
-/// Whether commands wait in the inbox, for a driver about to sleep. Taking
-/// the inbox's lock orders this look against every post. Only the actor
-/// closes the inbox, so a close needs no wake.
+/// Whether commands wait in the inbox or in `later`, for a driver about
+/// to sleep. Taking the inbox's lock orders this look against every post.
+/// Only the actor closes the inbox, so a close needs no wake.
 pub fn inbox_pending(vat: *Vat) bool {
+    if (vat.later_count > 0) return true;
     const q = &vat.inbox.type_erased;
     q.mutex.lockUncancelable(vat.io);
     defer q.mutex.unlock(vat.io);

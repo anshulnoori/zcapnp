@@ -9628,6 +9628,57 @@ fn test_method_calls_keep_their_order(driver: Driver) !void {
     try testing.expectEqual(1, try sequence_of(io, &impl.second.?));
 }
 
+/// Calls itself again from each call, while `again` is set.
+const SelfCaller = struct {
+    io: Io,
+    me: TestInterface.Client = .{ .raw = .{} },
+    again: std.atomic.Value(bool) = .init(true),
+
+    pub const partial = true;
+
+    pub fn foo(self: *SelfCaller, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = call;
+        if (!self.again.load(.monotonic)) return;
+        const request = try self.me.foo(self.io);
+        var promise = request.send(self.io) catch |err| {
+            request.deinit(self.io);
+            return err;
+        };
+        promise.deinit(self.io);
+    }
+};
+
+// Merge review L1: the actor applied what methods posted until none was
+// left, so a method that called itself again kept it from the inbox for
+// good, and no other task's call ran. What a method posts now waits until
+// the inbox has had a turn.
+test "a method that calls itself again leaves the inbox a turn" {
+    for (drivers) |driver| try test_self_caller(driver);
+}
+
+fn test_self_caller(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: SelfCaller = .{ .io = io };
+    impl.me = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer impl.me.raw.release(io);
+    var first = try (try impl.me.foo(io)).send(io);
+    first.deinit(io);
+    var second = try (try impl.me.foo(io)).send(io);
+    defer second.deinit(io);
+    const outcome = wait_bounded(io, &second);
+    // Ends the loop either way, so the vat can stop.
+    impl.again.store(false, .monotonic);
+    try outcome;
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {
