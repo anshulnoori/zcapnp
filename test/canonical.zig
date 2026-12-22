@@ -48,7 +48,7 @@ fn expect_canonicalizes_to(comptime bytes: []const u8, comptime expected: []cons
 }
 
 test "canonicalize yields canonical message" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try conformance.init_test_message(try mb.init_root(t.TestAllTypes));
     const segs = [_][]const u8{mb.segment(0)};
@@ -62,7 +62,7 @@ test "canonicalize yields canonical message" {
 }
 
 test "canonicalize succeeds on empty struct" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     _ = try mb.init_root(t.TestAllTypes);
     const segs = [_][]const u8{mb.segment(0)};
@@ -188,7 +188,7 @@ test "bit list with nonzero padding" {
 }
 
 test "total_size counts every word a value takes" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try conformance.init_test_message(try mb.init_root(t.TestAllTypes));
     const segs = [_][]const u8{mb.segment(0)};

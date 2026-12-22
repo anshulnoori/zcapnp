@@ -699,10 +699,12 @@ pub const ListReader = struct {
 
 const Loc = struct { seg: u32, word: u32 };
 
-/// A message being built. All segments come from `allocator`, except the
-/// first when `init_buffer` supplies it. Builders created from it keep a
-/// pointer to it, so it must not move while they are in use.
-pub const MessageBuilder = struct {
+/// The state of a message being built. All segments come from `allocator`,
+/// except the first when `init_buffer` supplies it. Builders created from
+/// it keep a pointer to it, so it must not move while they are in use:
+/// `MessageBuilder` keeps it on the heap. The RPC vat keeps one in each
+/// message slot, which never moves.
+pub const BuilderArena = struct {
     allocator: Allocator,
     segments: std.ArrayList(Segment) = .empty,
     /// Size in words of the next segment allocated.
@@ -721,38 +723,38 @@ pub const MessageBuilder = struct {
     /// Growth stops at 512 MiB segments, as in the C++ implementation.
     const max_grown_words: u32 = 1 << 26;
 
-    pub fn init(allocator: Allocator) MessageBuilder {
+    pub fn init(allocator: Allocator) BuilderArena {
         return .{ .allocator = allocator };
     }
 
     /// Uses `buffer` as the first segment, so small messages allocate only
     /// the segment list. `buffer` must be at least one word.
-    pub fn init_buffer(allocator: Allocator, buffer: []align(word_bytes) u8) MessageBuilder {
+    pub fn init_buffer(allocator: Allocator, buffer: []align(word_bytes) u8) BuilderArena {
         assert(buffer.len >= word_bytes);
         return .{ .allocator = allocator, .first_buffer = buffer };
     }
 
-    pub fn deinit(self: *MessageBuilder) void {
+    pub fn deinit(self: *BuilderArena) void {
         for (self.segments.items) |s| if (s.owned) self.allocator.free(s.bytes);
         self.segments.deinit(self.allocator);
         self.* = undefined;
     }
 
-    pub fn segment_count(self: *const MessageBuilder) usize {
+    pub fn segment_count(self: *const BuilderArena) usize {
         return self.segments.items.len;
     }
 
     /// The written part of segment `i`.
-    pub fn segment(self: *const MessageBuilder, i: usize) []const u8 {
+    pub fn segment(self: *const BuilderArena, i: usize) []const u8 {
         const s = self.segments.items[i];
         return word_slice(s.bytes, 0, s.used_words);
     }
 
-    fn bytes(self: *MessageBuilder, seg: u32) []u8 {
+    fn bytes(self: *BuilderArena, seg: u32) []u8 {
         return self.segments.items[seg].bytes;
     }
 
-    fn new_segment(self: *MessageBuilder, min_words: u32) Error!u32 {
+    fn new_segment(self: *BuilderArena, min_words: u32) Error!u32 {
         assert(min_words <= max_segment_words);
         self.segments.ensureUnusedCapacity(self.allocator, 1) catch return self.out_of_room();
         const first = if (self.segments.items.len == 0) self.first_buffer else null;
@@ -774,16 +776,16 @@ pub const MessageBuilder = struct {
         return @intCast(self.segments.items.len - 1);
     }
 
-    fn out_of_room(self: *const MessageBuilder) Error {
+    fn out_of_room(self: *const BuilderArena) Error {
         return if (self.bounded) error.MessageTooLarge else error.OutOfMemory;
     }
 
-    fn has_room(self: *MessageBuilder, seg: u32, size_words: u64) bool {
+    fn has_room(self: *BuilderArena, seg: u32, size_words: u64) bool {
         const s = self.segments.items[seg];
         return s.used_words + size_words <= seg_words(s.bytes);
     }
 
-    fn bump(self: *MessageBuilder, seg: u32, size_words: u32) Loc {
+    fn bump(self: *BuilderArena, seg: u32, size_words: u32) Loc {
         assert(self.has_room(seg, size_words));
         const s = &self.segments.items[seg];
         const at = s.used_words;
@@ -796,7 +798,7 @@ pub const MessageBuilder = struct {
     }
 
     /// Allocates zeroed words, in the last segment when they fit.
-    fn allocate(self: *MessageBuilder, size_words: u64) Error!Loc {
+    fn allocate(self: *BuilderArena, size_words: u64) Error!Loc {
         if (size_words > max_segment_words) return error.MessageTooLarge;
         const n = self.segments.items.len;
         if (n > 0 and self.has_room(@intCast(n - 1), size_words)) {
@@ -807,7 +809,7 @@ pub const MessageBuilder = struct {
     }
 
     /// The struct a builder target describes.
-    fn struct_at(self: *MessageBuilder, t: BuilderTarget) StructBuilder {
+    fn struct_at(self: *BuilderArena, t: BuilderTarget) StructBuilder {
         const sp: StructPointer = @bitCast(t.tag);
         assert(sp.kind == .@"struct");
         return .{
@@ -820,7 +822,7 @@ pub const MessageBuilder = struct {
     }
 
     /// The list a builder target describes.
-    fn list_at(self: *MessageBuilder, t: BuilderTarget) ListBuilder {
+    fn list_at(self: *BuilderArena, t: BuilderTarget) ListBuilder {
         const lp: ListPointer = @bitCast(t.tag);
         assert(lp.kind == .list);
         if (lp.element_size != .inline_composite) {
@@ -831,24 +833,81 @@ pub const MessageBuilder = struct {
         return .init(self, t.seg, t.start + 1, shape);
     }
 
-    pub fn root_pointer(self: *MessageBuilder) Error!PointerBuilder {
+    pub fn root_pointer(self: *BuilderArena) Error!PointerBuilder {
         if (self.segments.items.len == 0) _ = try self.allocate(1);
         return .{ .msg = self, .seg = 0, .word = 0 };
     }
 
     /// Starts the root as an empty struct of type `T`, a generated struct.
-    pub fn init_root(self: *MessageBuilder, comptime T: type) Error!T.Builder {
+    pub fn init_root(self: *BuilderArena, comptime T: type) Error!T.Builder {
         return .{ ._b = try (try self.root_pointer()).init_struct(T.data_words, T.ptr_count) };
     }
 
-    pub fn get_root(self: *MessageBuilder, comptime T: type) Error!T.Builder {
+    pub fn get_root(self: *BuilderArena, comptime T: type) Error!T.Builder {
         const p = try self.root_pointer();
         return .{ ._b = try p.get_struct(T.data_words, T.ptr_count, null) };
     }
 
     /// Sets the root to a deep copy of `value`.
-    pub fn set_root(self: *MessageBuilder, comptime T: type, value: T.Reader) Error!void {
+    pub fn set_root(self: *BuilderArena, comptime T: type, value: T.Reader) Error!void {
         try (try self.root_pointer()).set_struct(value._r);
+    }
+};
+
+/// A message being built. Its state is on the heap, as `Message` keeps its
+/// reader there, so builders made from it stay valid however it moves.
+pub const MessageBuilder = struct {
+    arena: *BuilderArena,
+
+    pub fn init(allocator: Allocator) Allocator.Error!MessageBuilder {
+        const arena = try allocator.create(BuilderArena);
+        arena.* = .init(allocator);
+        return .{ .arena = arena };
+    }
+
+    /// Uses `buffer` as the first segment, so small messages allocate only
+    /// the state and the segment list. `buffer` must be at least one word.
+    pub fn init_buffer(allocator: Allocator, buffer: []align(word_bytes) u8) Allocator.Error!MessageBuilder {
+        const arena = try allocator.create(BuilderArena);
+        arena.* = .init_buffer(allocator, buffer);
+        return .{ .arena = arena };
+    }
+
+    pub fn deinit(self: *MessageBuilder) void {
+        const allocator = self.arena.allocator;
+        self.arena.deinit();
+        allocator.destroy(self.arena);
+        self.* = undefined;
+    }
+
+    /// Where capability pointers written into the message are recorded.
+    pub fn set_cap_table(self: *MessageBuilder, table: ?*CapTable) void {
+        self.arena.cap_table = table;
+    }
+
+    pub fn segment_count(self: *const MessageBuilder) usize {
+        return self.arena.segment_count();
+    }
+
+    /// The written part of segment `i`.
+    pub fn segment(self: *const MessageBuilder, i: usize) []const u8 {
+        return self.arena.segment(i);
+    }
+
+    pub fn root_pointer(self: *MessageBuilder) Error!PointerBuilder {
+        return self.arena.root_pointer();
+    }
+
+    pub fn init_root(self: *MessageBuilder, comptime T: type) Error!T.Builder {
+        return self.arena.init_root(T);
+    }
+
+    pub fn get_root(self: *MessageBuilder, comptime T: type) Error!T.Builder {
+        return self.arena.get_root(T);
+    }
+
+    pub fn set_root(self: *MessageBuilder, comptime T: type, value: T.Reader) Error!void {
+        return self.arena.set_root(T, value);
     }
 };
 
@@ -878,7 +937,7 @@ fn object_words(t: BuilderTarget) u32 {
 
 /// A pointer in a message being built.
 pub const PointerBuilder = struct {
-    msg: *MessageBuilder,
+    msg: *BuilderArena,
     seg: u32,
     word: u32,
 
@@ -1367,7 +1426,7 @@ pub fn canonicalize(allocator: Allocator, src: PointerReader) Error![]align(8) u
     if (src.msg) |m| m.traversal_remaining_words +|= size;
     const size_words = size + 1;
     if (size_words > max_segment_words) return error.MessageTooLarge;
-    var mb = MessageBuilder.init(allocator);
+    var mb = BuilderArena.init(allocator);
     defer mb.deinit();
     mb.next_size = @intCast(size_words);
     try (try mb.root_pointer()).copy(src, true);
@@ -1395,7 +1454,7 @@ fn upgrade_element(new: StructBuilder, old: ElementView) Error!void {
 /// An element of a list being built, or a struct, located to the byte so
 /// that it also describes elements of lists of primitives.
 const ElementView = struct {
-    msg: *MessageBuilder,
+    msg: *BuilderArena,
     seg: u32,
     data_byte: usize,
     data_bytes: u32,
@@ -1414,7 +1473,7 @@ const ElementView = struct {
 
 /// A struct in a message being built.
 pub const StructBuilder = struct {
-    msg: *MessageBuilder,
+    msg: *BuilderArena,
     seg: u32,
     data_word: u32,
     data_words: u16,
@@ -1484,7 +1543,7 @@ pub const StructBuilder = struct {
 
 /// A list in a message being built.
 pub const ListBuilder = struct {
-    msg: *MessageBuilder,
+    msg: *BuilderArena,
     seg: u32,
     /// Word index of the first element.
     start: u32,
@@ -1494,7 +1553,7 @@ pub const ListBuilder = struct {
     ptr_count: u16,
     elem: ElementSize,
 
-    fn init(msg: *MessageBuilder, seg: u32, start: u32, layout: ListShape) ListBuilder {
+    fn init(msg: *BuilderArena, seg: u32, start: u32, layout: ListShape) ListBuilder {
         return .{
             .msg = msg,
             .seg = seg,

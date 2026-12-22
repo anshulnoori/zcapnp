@@ -1992,7 +1992,7 @@ fn test_tail_call_redirects_to_the_caller(driver: Driver) !void {
             const ret = try (try m.get_root(rpc.wire.Message)).get_return();
             try testing.expectEqual(tail, ret.get_take_from_other_question());
         }
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(tail);
@@ -2178,7 +2178,7 @@ const Raw = struct {
     }
 
     fn send_bootstrap(raw: *Raw, io: Io, question: u32) !void {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(question);
         try raw.send_message(io, &msg);
@@ -2214,7 +2214,7 @@ const Raw = struct {
     }
 
     fn send_finish(raw: *Raw, io: Io, question: u32, release: bool) !void {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const finish = try (try msg.init_root(rpc.wire.Message)).init_finish();
         finish.set_question_id(question);
@@ -2225,11 +2225,11 @@ const Raw = struct {
     /// Sends a call on export `target` whose params are a struct with one
     /// capability pointer for each of `caps`, in order.
     fn send_call(raw: *Raw, io: Io, minter: *Minter, call: CallSpec) !void {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         var buffer: [64]rpc.Client = undefined;
         var table: capnp.CapTable = .{ .clients = &buffer };
-        msg.cap_table = &table;
+        msg.set_cap_table(&table);
         defer for (table.items()) |c| c.release(io);
         const c = try (try msg.init_root(rpc.wire.Message)).init_call();
         c.set_question_id(call.question);
@@ -2272,7 +2272,7 @@ const Raw = struct {
     /// Sends a `Resolve` of promise `id` to the capability `to`, or to an
     /// exception when `to` is null.
     fn send_resolve(raw: *Raw, io: Io, id: u32, to: ?Descriptor) !void {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const r = try (try msg.init_root(rpc.wire.Message)).init_resolve();
         r.set_promise_id(id);
@@ -2298,11 +2298,11 @@ const Raw = struct {
         question: u32,
         caps: []const Descriptor,
     ) !void {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         var buffer: [64]rpc.Client = undefined;
         var table: capnp.CapTable = .{ .clients = &buffer };
-        msg.cap_table = &table;
+        msg.set_cap_table(&table);
         defer for (table.items()) |c| c.release(io);
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(question);
@@ -2326,11 +2326,11 @@ const Raw = struct {
 
     /// Answers question `question` with the one capability `cap`.
     fn send_return_cap(raw: *Raw, io: Io, minter: *Minter, question: u32, cap: Descriptor) !void {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         var buffer: [1]rpc.Client = undefined;
         var table: capnp.CapTable = .{ .clients = &buffer };
-        msg.cap_table = &table;
+        msg.set_cap_table(&table);
         defer for (table.items()) |c| c.release(io);
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(question);
@@ -2364,7 +2364,7 @@ const Raw = struct {
         sender_loopback: struct { question: u32, id: u32 },
         receiver_loopback: struct { target: u32, id: u32 },
     }) !void {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const d = try (try msg.init_root(rpc.wire.Message)).init_disembargo();
         const target = try d.init_target();
@@ -2493,7 +2493,7 @@ fn test_abort(driver: Driver) !void {
     defer raw.deinit(io);
 
     // A Return to a question that was never asked.
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(1234);
@@ -2548,7 +2548,7 @@ fn test_finish_releases_result_caps(driver: Driver) !void {
         const id = try raw.bootstrap_export(io);
         try raw.send_finish(io, 0, release);
 
-        var release_msg: capnp.MessageBuilder = .init(testing.allocator);
+        var release_msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer release_msg.deinit();
         const rel = try (try release_msg.init_root(rpc.wire.Message)).init_release();
         rel.set_id(id);
@@ -2574,7 +2574,7 @@ fn test_untrusted_peer_call_to_an_unknown_import(driver: Driver) !void {
     try raw.init(io, driver, null);
     defer raw.deinit(io);
 
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const call = try (try msg.init_root(rpc.wire.Message)).init_call();
     call.set_question_id(0);
@@ -2596,7 +2596,7 @@ fn test_untrusted_peer_release_of_an_unknown_export(driver: Driver) !void {
     // Releasing no references releases nothing, even of an id never
     // exported; releasing one of it is a protocol error.
     for ([_]u32{ 0, 1 }) |count| {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const release = try (try msg.init_root(rpc.wire.Message)).init_release();
         release.set_id(5);
@@ -2871,7 +2871,7 @@ fn test_take_from_other_question_names_an_untaken_redirect(driver: Driver) !void
         }
         defer for (clients) |c| c.release(io);
         for (questions, 0..) |question, i| {
-            var msg: capnp.MessageBuilder = .init(testing.allocator);
+            var msg: capnp.MessageBuilder = try .init(testing.allocator);
             defer msg.deinit();
             const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
             ret.set_answer_id(question);
@@ -2938,7 +2938,7 @@ fn test_take_from_other_question_cannot_close_a_cycle(driver: Driver) !void {
         .yourself = true,
     });
     const tail = try r.raw.next_call();
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(tail);
@@ -2960,7 +2960,7 @@ fn test_returned_question_outlives_its_session(driver: Driver) !void {
 
     const client = try raw.node.vat.bootstrap(io, raw.session);
     const question = try raw.next_bootstrap();
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(question);
@@ -3049,7 +3049,7 @@ fn test_rejected_return_fails_its_promise(driver: Driver) !void {
     var promise = try (try client.foo(io)).send(io);
     defer promise.deinit(io);
     const question = try raw.next_call();
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(question);
@@ -3085,7 +3085,7 @@ fn test_return_aborts_its_session_midway(driver: Driver) !void {
     defer client.release(io);
     const question = try raw.next_bootstrap();
 
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(question);
@@ -3472,7 +3472,7 @@ const Fuzzer = struct {
                     f.r.bootstrap
                 else
                     random.uintLessThan(u32, id_max);
-                var msg: capnp.MessageBuilder = .init(testing.allocator);
+                var msg: capnp.MessageBuilder = try .init(testing.allocator);
                 defer msg.deinit();
                 const release = try (try msg.init_root(rpc.wire.Message)).init_release();
                 release.set_id(id);
@@ -3665,7 +3665,7 @@ const Fuzzer = struct {
     /// imports, so the vat's import table and its releases overflow.
     fn answer_with_imports(f: *Fuzzer, q: u32) !void {
         const random = f.random;
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(q);
@@ -3697,7 +3697,7 @@ const Fuzzer = struct {
             1 => return f.answer_with_imports(q),
             else => {},
         }
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(q);
@@ -3714,7 +3714,7 @@ const Fuzzer = struct {
 
     fn disembargo(f: *Fuzzer) !void {
         const random = f.random;
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const d = try (try msg.init_root(rpc.wire.Message)).init_disembargo();
         const target = try d.init_target();
@@ -4396,10 +4396,10 @@ fn test_peer_that_stops_reading_is_aborted(driver: Driver) !void {
     // each, since the stream sends without delay.
     var buffer: [64 * 1024]u8 = undefined;
     var w = raw.stream.writer(io, &buffer);
-    var bootstrap_msg: capnp.MessageBuilder = .init(testing.allocator);
+    var bootstrap_msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer bootstrap_msg.deinit();
     const bootstrap = try (try bootstrap_msg.init_root(rpc.wire.Message)).init_bootstrap();
-    var finish_msg: capnp.MessageBuilder = .init(testing.allocator);
+    var finish_msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer finish_msg.deinit();
     const finish = try (try finish_msg.init_root(rpc.wire.Message)).init_finish();
     var sent: u32 = 0;
@@ -5701,7 +5701,7 @@ test "Streaming over RPC then unwrap with CapabilitySet" {
 /// params hold `copies` capability pointers that all name cap table entry
 /// 0, a senderHosted `cap`. Copying it adds one table entry per pointer.
 fn send_call_repeated_cap(r: *RawMoreStuff, io: Io, question: u32, on: u32, cap: u32, copies: u32) !void {
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const c = try (try msg.init_root(rpc.wire.Message)).init_call();
     c.set_question_id(question);
@@ -5713,7 +5713,7 @@ fn send_call_repeated_cap(r: *RawMoreStuff, io: Io, question: u32, on: u32, cap:
     const params = try c.init_params();
     var buffer: [1]rpc.Client = undefined;
     var table: capnp.CapTable = .{ .clients = &buffer };
-    msg.cap_table = &table;
+    msg.set_cap_table(&table);
     const list = try params.get_content().init_list(.pointer, copies);
     for (0..copies) |i| {
         for (table.items()) |cl| cl.release(io);
@@ -5810,7 +5810,7 @@ fn test_return_frees_held_question(driver: Driver, unimplemented: bool) !void {
     promises[0].deinit(io);
     _ = try raw.sync(io, 0);
 
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const root = try msg.init_root(rpc.wire.Message);
     if (unimplemented) {
@@ -6201,7 +6201,7 @@ fn test_release_param_caps(driver: Driver) !void {
         break :blk .{ call.get_question_id(), caps.get(0).get_sender_hosted() };
     };
     {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(question);
@@ -6210,7 +6210,7 @@ fn test_release_param_caps(driver: Driver) !void {
         try raw.send_message(io, &msg);
     }
     _ = try promise.wait(io);
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const release = try (try msg.init_root(rpc.wire.Message)).init_release();
     release.set_id(exported);
@@ -6225,7 +6225,7 @@ test "a Return with releaseParamCaps releases the params' exports" {
 
 /// Echoes `m` back to the vat as `unimplemented`, as a Level 0 peer does.
 fn echo_unimplemented(raw: *Raw, io: Io, m: *capnp.Message) !void {
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     try (try msg.init_root(rpc.wire.Message)).set_unimplemented(try m.get_root(rpc.wire.Message));
     try raw.send_message(io, &msg);
@@ -6282,7 +6282,7 @@ fn test_echoed_resolve(driver: Driver) !void {
     const cap = try (try (try resolve.get_root(rpc.wire.Message)).get_resolve()).get_cap();
     try testing.expectEqual(rpc.wire.CapDescriptor.Which.sender_hosted, cap.which());
     try echo_unimplemented(b, io, &resolve);
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const release = try (try msg.init_root(rpc.wire.Message)).init_release();
     release.set_id(cap.get_sender_hosted());
@@ -6351,7 +6351,7 @@ fn test_over_release(driver: Driver) !void {
     try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
     defer raw.deinit(io);
     const id = try raw.bootstrap_export(io);
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const rel = try (try msg.init_root(rpc.wire.Message)).init_release();
     rel.set_id(id);
@@ -6373,7 +6373,7 @@ fn test_pipeline_path_too_long(driver: Driver) !void {
     try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
     defer raw.deinit(io);
     _ = try raw.bootstrap_export(io);
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const call = try (try msg.init_root(rpc.wire.Message)).init_call();
     call.set_question_id(1);
@@ -6534,7 +6534,7 @@ fn test_unimplemented_echo(driver: Driver) !void {
     try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
     defer raw.deinit(io);
     const id = try raw.bootstrap_export(io);
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
     provide.set_question_id(3);
@@ -6575,7 +6575,7 @@ fn test_unimplemented_call(driver: Driver) !void {
         .method_id = t.TestCallOrder.Methods.get_call_sequence.id,
     });
     const forwarded = try r.raw.next_call();
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const inner = try (try msg.init_root(rpc.wire.Message)).init_unimplemented();
     const call = try inner.init_call();
@@ -6899,7 +6899,7 @@ fn test_take_chain_frees(driver: Driver) !void {
     }
     // q_k takes its results from b_{k+1}: promise b_k's tail is b_{k+1}.
     for (0..n - 1) |k| {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(qs[k]);
@@ -6909,7 +6909,7 @@ fn test_take_chain_frees(driver: Driver) !void {
     }
     // The last returns: the whole chain completes, in a loop.
     {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(qs[n - 1]);
@@ -7227,7 +7227,7 @@ test "a call on a local promise fails at shutdown" {
 }
 
 fn send_results_sent_elsewhere(raw: *Raw, io: Io, question: u32) !void {
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(question);
@@ -7303,7 +7303,7 @@ test "a waiting call that frees a question goes first" {
 }
 
 fn send_return_exception(raw: *Raw, io: Io, question: u32) !void {
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(question);
@@ -7419,7 +7419,7 @@ fn test_take_from_a_freed_answer(driver: Driver) !void {
     try p.send_finish(io, 4, false);
     // R2 takes O's results, and needs no Finish.
     {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
         ret.set_answer_id(r2);
@@ -7589,10 +7589,10 @@ fn test_multi_segment_frame(driver: Driver) !void {
     var raw: Raw = undefined;
     try raw.init(io, driver, rpc.Server.of(Streaming, &impl));
     defer raw.deinit(io);
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
-    msg.next_size = 1;
-    msg.grow = false;
+    msg.arena.next_size = 1;
+    msg.arena.grow = false;
     (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
     try testing.expect(msg.segment_count() > 1);
     try raw.send_message(io, &msg);
@@ -7662,9 +7662,9 @@ test "set_capability zeroes what it replaces" {
     defer local.release(io);
     var clients: [1]rpc.Client = undefined;
     var table: capnp.CapTable = .{ .clients = &clients };
-    var mb = capnp.MessageBuilder.init(testing.allocator);
+    var mb = try capnp.MessageBuilder.init(testing.allocator);
     defer mb.deinit();
-    mb.cap_table = &table;
+    mb.set_cap_table(&table);
     const root = try mb.root_pointer();
     const sb = try root.init_struct(0, 1);
     const p = sb.get_pointer(0);
@@ -7676,7 +7676,7 @@ test "set_capability zeroes what it replaces" {
 }
 
 fn send_take_from_other(raw: *Raw, io: Io, question: u32, other: u32) !void {
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(question);
@@ -7932,7 +7932,7 @@ fn test_refused_frame_after_bootstrap(driver: Driver, too_many_segments: bool) !
     defer raw.deinit(io);
     var buffer: [4096]u8 = undefined;
     var w = raw.stream.writer(io, &buffer);
-    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
     try capnp.write_message(&w.interface, &msg);
@@ -8226,7 +8226,7 @@ fn send_foo_burst(raw: *Raw, io: Io, first: u32, n: u32, target: u32) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     for (first..first + n) |question| {
-        var msg: capnp.MessageBuilder = .init(testing.allocator);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
         const c = try (try msg.init_root(rpc.wire.Message)).init_call();
         c.set_question_id(@intCast(question));

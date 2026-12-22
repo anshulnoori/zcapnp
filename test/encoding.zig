@@ -60,7 +60,7 @@ fn new_root(mb: *capnp.MessageBuilder) !capnp.PointerBuilder {
 }
 
 test "ListUpgrade" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const any = try new_root(&mb);
     try set_list(u16, any, &.{ 12, 34, 56 });
@@ -97,7 +97,7 @@ test "ListUpgrade" {
 }
 
 test "BitListDowngrade" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const any = try new_root(&mb);
     try set_list(u16, any, &.{ 0x1201, 0x3400, 0x5601, 0x7801 });
@@ -128,7 +128,7 @@ test "BitListDowngrade" {
 }
 
 test "BitListDowngradeFromStruct" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const any = try new_root(&mb);
     {
@@ -149,7 +149,7 @@ test "BitListDowngradeFromStruct" {
 }
 
 test "BitListUpgrade" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const any = try new_root(&mb);
     try set_list(bool, any, &.{ true, false, true, true });
@@ -255,27 +255,27 @@ fn segment_count(mb: *capnp.MessageBuilder) usize {
 }
 
 test "UpgradeStructInBuilder" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try upgrade_struct_in_builder(&mb, first_segment_words, false);
 }
 
 test "UpgradeStructInBuilderMultiSegment" {
     // Every object gets its own segment, so every pointer is a far pointer.
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    mb.next_size = 0;
-    mb.grow = false;
+    mb.arena.next_size = 0;
+    mb.arena.grow = false;
     _ = try new_root(&mb);
     try testing.expectEqual(2, mb.segment_count());
     try upgrade_struct_in_builder(&mb, segment_count, true);
 }
 
 test "UpgradeStructInBuilderFarPointers" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    mb.next_size = 7;
-    mb.grow = false;
+    mb.arena.next_size = 7;
+    mb.arena.grow = false;
     const any = try new_root(&mb);
     try (try capnp.init_as(Old, any)).set_old2("foo");
     try testing.expectEqual(1, mb.segment_count());
@@ -289,10 +289,10 @@ test "UpgradeStructInBuilderFarPointers" {
 }
 
 test "UpgradeStructInBuilderDoubleFarPointers" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    mb.next_size = 6;
-    mb.grow = false;
+    mb.arena.next_size = 6;
+    mb.arena.grow = false;
     const any = try new_root(&mb);
     try (try capnp.init_as(Old, any)).set_old2("foo");
     try testing.expectEqual(1, mb.segment_count());
@@ -361,7 +361,7 @@ fn check_readable_as(any: capnp.PointerBuilder, ok: [7]bool) !void {
 }
 
 test "UpgradeListInBuilder" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const any = try new_root(&mb);
     var snap: Snapshot = .{};
@@ -480,7 +480,7 @@ test "UpgradeListInBuilder" {
 }
 
 test "UpgradeUnion" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     (try mb.get_root(t.TestOldUnionVersion)).set_b(123);
     const root = try mb.get_root(t.TestNewUnionVersion);
@@ -504,7 +504,7 @@ fn check_all_zero(r: t.TestAllTypes.Reader) !void {
 }
 
 test "ZeroOldObject" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try conformance.init_test_message(try mb.init_root(t.TestAllTypes));
     var snap: Snapshot = .{};
@@ -526,7 +526,7 @@ test "ZeroOldObject" {
 }
 
 test "Has" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const root = try mb.init_root(t.TestAllTypes);
     try testing.expect(!root.has_text_field() and !root.has_data_field() and !root.has_struct_field() and !root.has_int32_list());
@@ -535,7 +535,7 @@ test "Has" {
 }
 
 test "HasEmptyStruct, HasEmptyList, HasEmptyStructList" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const any = try new_root(&mb);
     try testing.expect(any.is_null());
@@ -551,7 +551,7 @@ test "HasEmptyStruct, HasEmptyList, HasEmptyStructList" {
 }
 
 test "VoidListAmplification" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     _ = try capnp.init_list(void, try new_root(&mb), 1 << 28);
     try testing.expectEqual(1, mb.segment_count());
@@ -560,13 +560,13 @@ test "VoidListAmplification" {
     var snap: Snapshot = .{};
     try snap.init(&mb);
     try expect_fails(capnp.read_as(List(t.TestAllTypes), try snap.any()));
-    var copy = capnp.MessageBuilder.init(gpa);
+    var copy = try capnp.MessageBuilder.init(gpa);
     defer copy.deinit();
     try expect_fails((try copy.root_pointer()).copy_from(snap.reader.root()));
 }
 
 test "EmptyStructListAmplification" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const outer = try capnp.init_list(List(t.TestEmptyStruct), try new_root(&mb), 500);
     for (0..500) |i| _ = try outer.init(@intCast(i), 1 << 28);

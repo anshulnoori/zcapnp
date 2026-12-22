@@ -214,7 +214,7 @@ fn encode_header(buffer: *[max_header_bytes]u8, segments: []const []const u8) []
 
 /// The written segments of `msg`, which gets a root pointer when it has none.
 fn built_segments(
-    msg: *layout.MessageBuilder,
+    msg: *layout.BuilderArena,
     buffer: *[max_segments][]const u8,
 ) layout.Error![]const []const u8 {
     _ = try msg.root_pointer();
@@ -237,7 +237,7 @@ pub fn write_message(
     msg: *layout.MessageBuilder,
 ) (Io.Writer.Error || layout.Error)!void {
     var buffer: [max_segments][]const u8 = undefined;
-    try write_segments(w, try built_segments(msg, &buffer));
+    try write_segments(w, try built_segments(msg.arena, &buffer));
 }
 
 // ---------------------------------------------------------------------------
@@ -359,7 +359,7 @@ pub fn write_packed_message(
     msg: *layout.MessageBuilder,
 ) (Io.Writer.Error || layout.Error)!void {
     var buffer: [max_segments][]const u8 = undefined;
-    const segments = try built_segments(msg, &buffer);
+    const segments = try built_segments(msg.arena, &buffer);
     var header: [max_header_bytes]u8 = undefined;
     try pack(w, encode_header(&header, segments));
     for (segments) |s| try pack(w, s);

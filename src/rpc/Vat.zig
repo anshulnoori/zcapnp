@@ -481,7 +481,7 @@ pub const Slot = struct {
     caps: layout.CapTable,
     segments: [][]const u8,
     reader: layout.MessageReader = undefined,
-    builder: layout.MessageBuilder = undefined,
+    builder: layout.BuilderArena = undefined,
     /// Room for the builder's list of segments.
     list_bytes: []align(word_bytes) u8,
     list_fba: std.heap.FixedBufferAllocator = undefined,
@@ -1784,7 +1784,7 @@ pub fn handle_frame(vat: *Vat, session: u16, out: u32, buffer: *RecordBuffer) []
 /// Builds a record's frame: one segment, behind its segment table.
 pub fn encode_record(record: *const Record, buffer: *RecordBuffer) []const u8 {
     var fba: std.heap.FixedBufferAllocator = .init(&buffer.list);
-    var builder: layout.MessageBuilder = .init_buffer(fba.allocator(), buffer.frame[word_bytes..]);
+    var builder: layout.BuilderArena = .init_buffer(fba.allocator(), buffer.frame[word_bytes..]);
     builder.bounded = true;
     const ok = blk: {
         const root = builder.init_root(wire.Message) catch break :blk false;

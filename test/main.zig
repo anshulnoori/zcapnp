@@ -31,7 +31,7 @@ fn read_chunked(bytes: []const u8, chunk: usize, options: capnp.ReaderOptions) !
 }
 
 test "ani-tui: request and response round trip over a byte-at-a-time stream" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const resp = try mb.init_root(ani.Response);
     resp.set_id(99);
@@ -93,7 +93,7 @@ test "ani-tui: request and response round trip over a byte-at-a-time stream" {
 }
 
 test "ani-tui: request union members, and copying a change from a reader" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const req = try mb.init_root(ani.Request);
     req.set_id(1);
@@ -104,7 +104,7 @@ test "ani-tui: request union members, and copying a change from a reader" {
     try testing.expectEqual(ani.Request.Which.changes_after, req.which());
 
     // Build a change elsewhere, then copy it in as a sync server forwards one.
-    var src = capnp.MessageBuilder.init(gpa);
+    var src = try capnp.MessageBuilder.init(gpa);
     defer src.deinit();
     const ch = try src.init_root(ani.Change);
     ch.set_seq(77);
@@ -240,11 +240,11 @@ fn check_all_types(r: all.AllTypes.Reader) !void {
 
 test "every field type round trips, in one segment and across many" {
     for ([_]u32{ 1024, 1 }) |segment_words| {
-        var mb = capnp.MessageBuilder.init(gpa);
+        var mb = try capnp.MessageBuilder.init(gpa);
         defer mb.deinit();
         // One-word segments put nearly every object behind a far pointer.
-        mb.next_size = segment_words;
-        mb.grow = false;
+        mb.arena.next_size = segment_words;
+        mb.arena.grow = false;
         try fill_all_types(try mb.init_root(all.AllTypes));
         if (segment_words == 1) try testing.expect(mb.segment_count() > 20);
         const bytes = try frame(&mb);
@@ -254,7 +254,7 @@ test "every field type round trips, in one segment and across many" {
         try check_all_types(try msg.get_root(all.AllTypes));
 
         // A deep copy keeps every value.
-        var copy = capnp.MessageBuilder.init(gpa);
+        var copy = try capnp.MessageBuilder.init(gpa);
         defer copy.deinit();
         try copy.set_root(all.AllTypes, try msg.get_root(all.AllTypes));
         const copy_bytes = try frame(&copy);
@@ -268,7 +268,7 @@ test "every field type round trips, in one segment and across many" {
 test "init_buffer writes the first segment into the caller's buffer" {
     var buf: [64]u64 align(8) = undefined;
     const bytes = std.mem.sliceAsBytes(&buf);
-    var mb = capnp.MessageBuilder.init_buffer(gpa, bytes);
+    var mb = try capnp.MessageBuilder.init_buffer(gpa, bytes);
     defer mb.deinit();
     const h = try mb.init_root(ani.Hlc);
     h.set_counter(5);
@@ -303,7 +303,7 @@ test "defaults: empty structs read schema defaults, and setting zero is not defa
     try testing.expect(std.math.isNan(r.get_nan_field()));
     try testing.expect(std.math.isNegativeInf(r.get_inf_field()));
 
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const b = try mb.init_root(all.Defaults);
     try testing.expectEqual(-123, b.get_int8_field());
@@ -329,7 +329,7 @@ test "defaults: empty structs read schema defaults, and setting zero is not defa
 }
 
 test "groups and named unions" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const g = try mb.init_root(all.Groups);
     try testing.expectEqual(9, g.get_point().get_y());
@@ -372,7 +372,7 @@ test "constants, nested types, keyword names, imports, and generic fields" {
     try testing.expectEqualStrings("", try o.get_error());
     try testing.expectEqual(0, o.get_type());
 
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const w = try mb.init_root(imp.Wrapper);
     (try w.init_inner()).set_n(3);
@@ -396,7 +396,7 @@ test "constants, nested types, keyword names, imports, and generic fields" {
 }
 
 test "evolution: an old reader reads a new message" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const rec = try mb.init_root(v2.Record);
     rec.set_id(1);
@@ -427,7 +427,7 @@ test "evolution: an old reader reads a new message" {
     try testing.expectEqualStrings("second", try old_items.get(1).get_name());
 
     // An old server forwarding the message keeps the fields it cannot see.
-    var fwd = capnp.MessageBuilder.init(gpa);
+    var fwd = try capnp.MessageBuilder.init(gpa);
     defer fwd.deinit();
     try fwd.set_root(v1.Record, old);
     const fwd_bytes = try frame(&fwd);
@@ -441,7 +441,7 @@ test "evolution: an old reader reads a new message" {
 }
 
 test "evolution: a new reader reads an old message, and a new builder upgrades it" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const rec = try mb.init_root(v1.Record);
     rec.set_id(2);
@@ -476,10 +476,10 @@ test "evolution: a new reader reads an old message, and a new builder upgrades i
 }
 
 fn upgrade_copy(r: v2.Record.Reader, segment_words: u32) !void {
-    var nb = capnp.MessageBuilder.init(gpa);
+    var nb = try capnp.MessageBuilder.init(gpa);
     defer nb.deinit();
-    nb.next_size = segment_words;
-    nb.grow = false;
+    nb.arena.next_size = segment_words;
+    nb.arena.grow = false;
     try nb.set_root(v2.Record, r);
     const b = try nb.get_root(v2.Record);
     try testing.expectEqual(77, b.get_added());
@@ -511,7 +511,7 @@ test "evolution: a list of primitives upgrades to a list of structs" {
     // List(UInt32) was written; a reader may read it as List(Item) whose
     // first field is wider. Here the element is too narrow for Item.id, so it
     // reads as zero, while the list length survives.
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const rec = try mb.init_root(v1.Record);
     const small = try rec.init_small(3);
@@ -529,9 +529,9 @@ test "evolution: a list of primitives upgrades to a list of structs" {
 }
 
 test "framing: frame_size and parse_frame read a message in place" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    mb.next_size = 2;
+    mb.arena.next_size = 2;
     try fill_all_types(try mb.init_root(all.AllTypes));
     const bytes = try frame(&mb);
     defer gpa.free(bytes);
@@ -546,10 +546,10 @@ test "framing: frame_size and parse_frame read a message in place" {
 }
 
 test "framing: two messages back to back, then a clean end of stream" {
-    var a = capnp.MessageBuilder.init(gpa);
+    var a = try capnp.MessageBuilder.init(gpa);
     defer a.deinit();
     (try a.init_root(ani.Hlc)).set_counter(1);
-    var b = capnp.MessageBuilder.init(gpa);
+    var b = try capnp.MessageBuilder.init(gpa);
     defer b.deinit();
     (try b.init_root(ani.Hlc)).set_counter(2);
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -650,7 +650,7 @@ test "hostile: many pointers to one object hit the traversal limit" {
 }
 
 test "limits: text in a struct at the nesting limit reads, as in C++" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const root = try mb.init_root(all.AllTypes);
     try (try root.init_struct_field()).set_label("deep");
@@ -665,7 +665,7 @@ test "limits: text in a struct at the nesting limit reads, as in C++" {
 }
 
 test "limits: a struct in a list takes a nesting level, as in C++" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const list = try (try mb.init_root(all.AllTypes)).init_struct_list(1);
     try list.get(0).set_label("element");
@@ -724,9 +724,9 @@ test "hostile: framing refuses absurd segment tables before allocating" {
 }
 
 test "hostile: random corruption of a valid message never crashes" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    mb.next_size = 16;
+    mb.arena.next_size = 16;
     try fill_all_types(try mb.init_root(all.AllTypes));
     const bytes = try frame(&mb);
     defer gpa.free(bytes);
@@ -856,7 +856,7 @@ test "hostile: pack writes the longest zero run C++ writes" {
 }
 
 test "a message moved after get_root still reads" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try fill_all_types(try mb.init_root(all.AllTypes));
     const bytes = try frame(&mb);
@@ -901,7 +901,7 @@ test "limits: canonicalize spends one nesting level per list, as in C++" {
         .{ .structs = true, .depth = 3, .nesting = 5 },
     };
     for (cases) |c| {
-        var mb = capnp.MessageBuilder.init(gpa);
+        var mb = try capnp.MessageBuilder.init(gpa);
         defer mb.deinit();
         try nested_lists(&mb, c.structs, c.depth);
         const bytes = try frame(&mb);
@@ -916,7 +916,7 @@ test "limits: canonicalize spends one nesting level per list, as in C++" {
 // C++ totalSize gives back what it read, since the copy reads it again: a
 // message within the traversal limit canonicalizes.
 test "limits: canonicalize charges the traversal limit once, as in C++" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const root = try (try mb.root_pointer()).init_struct(0, 1);
     const data: [600 * 8]u8 = @splat(0xab);
@@ -961,10 +961,10 @@ test "pack splits a verbatim run at 255 words, as C++ does" {
 
 // a builder of more segments than framing allows fails to write.
 test "writing a message of 512 or more segments fails" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    mb.next_size = 1;
-    mb.grow = false;
+    mb.arena.next_size = 1;
+    mb.arena.grow = false;
     var p = try mb.root_pointer();
     for (0..600) |_| {
         const sb = try p.init_struct(0, 1);
@@ -980,10 +980,10 @@ test "writing a message of 512 or more segments fails" {
 // clearing a pointer through a double-far pad zeroes both pad
 // words, as C++ zeroObject does.
 test "clearing a double-far pointer zeroes its landing pad" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
-    mb.next_size = 6;
-    mb.grow = false;
+    mb.arena.next_size = 6;
+    mb.arena.grow = false;
     const any = (try mb.init_root(t.TestAnyPointer)).get_any_pointer_field();
     try (try capnp.init_as(t.TestOldVersion, any)).set_old2("foo");
     _ = try capnp.get_as(t.TestNewVersion, any);
@@ -994,7 +994,7 @@ test "clearing a double-far pointer zeroes its landing pad" {
 
 // a zero-sized struct written over a struct zeroes the old one.
 test "init_struct of a zero-sized struct zeroes what it replaces" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const root = try mb.root_pointer();
     const sb = try root.init_struct(1, 0);
@@ -1021,7 +1021,7 @@ test "canonicalize truncates a struct inside a pointer list" {
 
 // a struct list's canonical data size is its largest element's.
 test "canonicalize keeps data only an early list element has" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const l = try (try mb.root_pointer()).init_struct_list(2, 2, 0);
     std.mem.writeInt(u64, l.get_struct(0).data()[8..16], 0xaa, .little);
@@ -1051,7 +1051,7 @@ test "canonicalize refuses a capability" {
 // a list of primitives read as a list of structs takes a level for
 // its elements, as C++ getStructElement does.
 test "a primitive list read as structs at the nesting limit fails" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const rec = try mb.init_root(v1.Record);
     (try rec.init_small(3)).set(2, 5);
@@ -1066,7 +1066,7 @@ test "generator: a -0.0 default reads as -0.0 and +0.0 is encoded as C++ does" {
     const empty: gaps.NegZero.Reader = .{ ._r = .{} };
     try testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(empty.get_f32())));
     try testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), @as(u64, @bitCast(empty.get_f64())));
-    var mb = capnp.MessageBuilder.init(testing.allocator);
+    var mb = try capnp.MessageBuilder.init(testing.allocator);
     defer mb.deinit();
     const b = try mb.init_root(gaps.NegZero);
     b.set_f32(0.0);
@@ -1090,7 +1090,7 @@ test "generator: acronyms in names become their own snake_case word" {
 
 // setting an interface member of a union selects it.
 test "generator: set_ of an interface union member sets the discriminant" {
-    var mb = capnp.MessageBuilder.init(testing.allocator);
+    var mb = try capnp.MessageBuilder.init(testing.allocator);
     defer mb.deinit();
     const b = try mb.init_root(gaps.CapUnion);
     b.set_n(5);
@@ -1105,7 +1105,7 @@ test "generator: a Bool constant keeps its value" {
 
 // init_<group> resets nested groups, enums, and bools.
 test "generator: init of a group resets its nested group's enum and bool" {
-    var mb = capnp.MessageBuilder.init(testing.allocator);
+    var mb = try capnp.MessageBuilder.init(testing.allocator);
     defer mb.deinit();
     const b = try mb.init_root(gaps.Nested);
     const inner = b.get_outer().get_inner();
@@ -1118,7 +1118,7 @@ test "generator: init of a group resets its nested group's enum and bool" {
 
 // init_ of a Data member and set_ of a List member select them.
 test "generator: init_ of Data and set_ of List union members set the discriminant" {
-    var mb = capnp.MessageBuilder.init(testing.allocator);
+    var mb = try capnp.MessageBuilder.init(testing.allocator);
     defer mb.deinit();
     const b = try mb.init_root(gaps.Nested);
     const u = b.get_u();
@@ -1138,7 +1138,7 @@ test "generator: init_ of Data and set_ of List union members set the discrimina
 // as C++'s `List<T>::Reader()` does and as an unset field reads: a VOID
 // list would not read back as the field's type.
 test "a default list reader copies as an empty list of its type" {
-    var src_mb = capnp.MessageBuilder.init(gpa);
+    var src_mb = try capnp.MessageBuilder.init(gpa);
     defer src_mb.deinit();
     _ = try src_mb.init_root(t.TestAllTypes);
     const bytes = try frame(&src_mb);
@@ -1146,14 +1146,14 @@ test "a default list reader copies as an empty list of its type" {
     var src_msg = try read_chunked(bytes, bytes.len, .{});
     defer src_msg.deinit();
     const src = try src_msg.get_root(t.TestAllTypes);
-    var from_null = capnp.MessageBuilder.init(gpa);
+    var from_null = try capnp.MessageBuilder.init(gpa);
     defer from_null.deinit();
     const a = try from_null.init_root(t.TestAllTypes);
     try a.set_bool_list(try src.get_bool_list());
     try a.set_int32_list(try src.get_int32_list());
     try a.set_text_list(try src.get_text_list());
     try a.set_struct_list(try src.get_struct_list());
-    var from_default = capnp.MessageBuilder.init(gpa);
+    var from_default = try capnp.MessageBuilder.init(gpa);
     defer from_default.deinit();
     const b = try from_default.init_root(t.TestAllTypes);
     try b.set_bool_list(.{});
@@ -1167,7 +1167,7 @@ test "a default list reader copies as an empty list of its type" {
 // partway through a message, in its table or its segments and in either
 // encoding, is truncated, as C++ reports "Premature EOF".
 test "framing: a stream cut inside a message is truncated" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     (try mb.init_root(ani.Hlc)).set_counter(7);
     const bytes = try frame(&mb);
@@ -1188,4 +1188,27 @@ test "framing: a stream cut inside a message is truncated" {
         r = .fixed(packed_bytes[0..cut]);
         try testing.expectError(error.TruncatedMessage, capnp.read_packed_message(gpa, &r, .{}));
     }
+}
+
+// A message builder keeps its state on the heap: one moved, or copied
+// into a list that grows, while builders made from it are in use still
+// builds the message they point into.
+test "a message builder moved while building still builds" {
+    var builders: std.ArrayList(capnp.MessageBuilder) = .empty;
+    defer {
+        for (builders.items) |*b| b.deinit();
+        builders.deinit(gpa);
+    }
+    var mb = try capnp.MessageBuilder.init(gpa);
+    const root = try mb.init_root(ani.Hlc);
+    try builders.append(gpa, mb);
+    // Growing the list moves the builder it holds.
+    for (0..64) |_| try builders.append(gpa, try capnp.MessageBuilder.init(gpa));
+    @memset(std.mem.asBytes(&mb), 0xaa);
+    root.set_counter(42);
+    const bytes = try frame(&builders.items[0]);
+    defer gpa.free(bytes);
+    var msg = try read_chunked(bytes, bytes.len, .{});
+    defer msg.deinit();
+    try testing.expectEqual(42, (try msg.get_root(ani.Hlc)).get_counter());
 }

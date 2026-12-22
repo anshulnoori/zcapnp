@@ -62,8 +62,8 @@ their number.
 const capnp = @import("capnp");
 const ani = @import("schema");
 
-// Write. Builders point at the MessageBuilder: keep it in place.
-var mb = capnp.MessageBuilder.init(allocator);
+// Write. The builder's state is on the heap, so it may move.
+var mb = try capnp.MessageBuilder.init(allocator);
 defer mb.deinit();
 const req = try mb.init_root(ani.Request);
 req.set_id(1);

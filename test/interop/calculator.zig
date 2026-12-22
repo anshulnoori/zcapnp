@@ -164,8 +164,8 @@ const FunctionImpl = struct {
     param_count: u32 = 0,
     /// The body's one segment. A larger body fails to define.
     bytes: [function_body_bytes]u8 align(8) = undefined,
-    /// The builder's list of segments.
-    list_bytes: [256]u8 align(8) = undefined,
+    /// The builder's state and list of segments.
+    list_bytes: [512]u8 align(8) = undefined,
     fba: std.heap.FixedBufferAllocator = undefined,
     builder: capnp.MessageBuilder = undefined,
     caps_buffer: [function_caps_max]rpc.Client = undefined,
@@ -180,9 +180,9 @@ const FunctionImpl = struct {
     ) capnp.Error!void {
         self.param_count = param_count;
         self.fba = .init(&self.list_bytes);
-        self.builder = .init_buffer(self.fba.allocator(), &self.bytes);
+        self.builder = try .init_buffer(self.fba.allocator(), &self.bytes);
         self.caps = .{ .clients = &self.caps_buffer };
-        self.builder.cap_table = &self.caps;
+        self.builder.set_cap_table(&self.caps);
         try self.builder.set_root(Expression, expression);
     }
 

@@ -219,7 +219,7 @@ test "reads the reference message: binary, segmented, and flat" {
 }
 
 test "writes the reference message byte for byte" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try init_test_message(try mb.init_root(t.TestAllTypes));
     try check_test_message(try mb.get_root(t.TestAllTypes));
@@ -231,7 +231,7 @@ test "writes the reference message byte for byte" {
 test "a deep copy of the reference message is byte for byte the same" {
     var msg = try read_framed(segmented);
     defer msg.deinit();
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try mb.set_root(t.TestAllTypes, try msg.get_root(t.TestAllTypes));
     const bytes = try frame(&mb);
@@ -257,7 +257,7 @@ test "reads the packed reference messages: packed, segmented-packed, and packedf
 }
 
 test "writes the packed reference message byte for byte" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try init_test_message(try mb.init_root(t.TestAllTypes));
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -296,7 +296,7 @@ test "packed: random corruption never crashes" {
 
 test "TestDefaults: schema defaults equal the reference message" {
     try check_test_message(t.TestDefaults.Reader{ ._r = .{} });
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     try check_test_message(try mb.init_root(t.TestDefaults));
 }
@@ -307,10 +307,10 @@ test "writes segmented messages for the C++ decoder" {
     const io = testing.io;
     try std.Io.Dir.cwd().createDirPath(io, "zig-out/conformance");
     for ([_]u32{ 1, 3, 1024 }, 0..) |words, i| {
-        var mb = capnp.MessageBuilder.init(gpa);
+        var mb = try capnp.MessageBuilder.init(gpa);
         defer mb.deinit();
-        mb.next_size = words;
-        mb.grow = false;
+        mb.arena.next_size = words;
+        mb.arena.grow = false;
         try init_test_message(try mb.init_root(t.TestAllTypes));
         const bytes = try frame(&mb);
         defer gpa.free(bytes);
@@ -345,7 +345,7 @@ test {
 }
 
 test "initializing a group resets its union, as C++ does" {
-    var mb = capnp.MessageBuilder.init(testing.allocator);
+    var mb = try capnp.MessageBuilder.init(testing.allocator);
     defer mb.deinit();
     const root = try mb.init_root(t.TestUnion);
     try root.get_union0().set_u0f0sp("abc");
@@ -359,7 +359,7 @@ test "initializing a group resets its union, as C++ does" {
 // the canonical size of a struct list is the largest element's, not
 // the last one's: a pointer only the first element has must survive.
 test "canonicalize keeps a pointer only an early list element has" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const root = try mb.init_root(t.TestAllTypes);
     const l = try root.init_struct_list(2);
@@ -380,7 +380,7 @@ test "canonicalize keeps a pointer only an early list element has" {
 // encoding-test.c++ SetListToEmpty: a list set from an empty reader keeps
 // the field's element size, so it reads back as the field's type.
 test "a list field set from an empty list reads back" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const root = try mb.init_root(t.TestAllTypes);
     const empty: t.TestAllTypes.Reader = .{ ._r = .{} };
@@ -409,7 +409,7 @@ test "a list field set from an empty list reads back" {
 // `if (which() != X) return false;`: the member that shares its pointer
 // slot does not make it present.
 test "has_ is false for an inactive union member" {
-    var mb = capnp.MessageBuilder.init(gpa);
+    var mb = try capnp.MessageBuilder.init(gpa);
     defer mb.deinit();
     const root = try mb.init_root(t.TestUnion);
     try root.get_union0().set_u0f1sp("hi");
