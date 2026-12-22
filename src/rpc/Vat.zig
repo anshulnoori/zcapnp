@@ -1696,7 +1696,8 @@ fn slots_unwritten_max(o: Options) u32 {
 fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
     // The bound `outbox_count` computes: a full outbox would block the
     // actor.
-    assert(vat.queue_len(&s.outbox) < s.outbox_buffer.len);
+    // `queue_len` locks the outbox, which `assert` would do in release builds too.
+    if (std.debug.runtime_safety) assert(vat.queue_len(&s.outbox) < s.outbox_buffer.len);
     const out: u32 = switch (entry) {
         .slot => |index| index,
         .record => |record| blk: {
