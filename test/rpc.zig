@@ -10037,6 +10037,76 @@ fn test_released_pipeline_resolves(driver: Driver) !void {
     try settle(io, &pair, 0);
 }
 
+/// Sends `count` large messages the vat echoes as `Unimplemented`, never
+/// reading them, then a frame the vat refuses: the vat aborts the session
+/// while its writer is blocked on this peer, which stays connected.
+fn flood_then_refused(io: Io, raw: *Raw, count: u32) !void {
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const root = try msg.init_root(rpc.wire.Message);
+    @memset(try root.get_obsolete_save().init_data(60 * 1024), 0x5a);
+    for (0..count) |_| try raw.send_message(io, &msg);
+    // 1000 segments: refused before its table is read.
+    var bad: [8]u8 = undefined;
+    std.mem.writeInt(u32, bad[0..4], 999, .little);
+    std.mem.writeInt(u32, bad[4..8], 1, .little);
+    try raw.send(io, &bad);
+}
+
+/// Whether `done` is set within 5 s.
+fn within_5s(io: Io, done: *const std.atomic.Value(bool)) !bool {
+    for (0..500) |_| {
+        if (done.load(.acquire)) return true;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return false;
+}
+
+// Round 5 r5-12 F1: `shutdown` hung up only open sessions' streams. A
+// session the vat had aborted while its std.Io writer was blocked on a peer
+// that does not read kept that writer, so the connection never ended and a
+// shutdown that awaits connections hung until the peer hung up.
+test "shutdown ends a connection whose session ended with its writer blocked" {
+    for (drivers) |driver| try test_shutdown_after_abort(driver);
+}
+
+fn test_shutdown_after_abort(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    // A small receive window, so the vat's writes block soon.
+    const small: c_int = 4096;
+    const fd = raw.stream.socket.handle;
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small));
+    const vat = &raw.node.vat;
+    try flood_then_refused(io, &raw, 120);
+    const state = &vat.sessions[raw.session].state;
+    while (@atomicLoad(@TypeOf(state.*), state, .acquire) == .open) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var done: std.atomic.Value(bool) = .init(false);
+    const group = switch (driver) {
+        .io => group: {
+            rpc.IoDriver.shutdown(vat, io);
+            break :group &raw.connections;
+        },
+        .uring => group: {
+            raw.node.stop(io);
+            break :group &raw.actors;
+        },
+    };
+    var waiter = try io.concurrent(await_group, .{ io, group, &done });
+    const ended = try within_5s(io, &done);
+    // Either way the peer hangs up, so the group ends.
+    raw.stream.close(io);
+    try waiter.await(io);
+    const spare, const other = try loopback(io);
+    other.close(io);
+    raw.stream = spare;
+    try testing.expect(ended);
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {

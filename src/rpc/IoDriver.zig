@@ -79,8 +79,9 @@ fn attach_session(
     };
     group.concurrent(io, connection, .{ vat, io, session, stream }) catch {
         vat.post_uncancelable(io, .{ .disconnected = session });
-        // Once the outbox closed, the actor no longer hangs up the stream,
-        // which goes back to the caller. This waits for the actor.
+        // The stream goes back to the caller: `shutdown` must not hang it
+        // up. This waits for the actor to close the outbox.
+        vat.stream_forget(session);
         drain(vat, io, session);
         vat.post_uncancelable(io, .{ .closed = session });
         return error.Overloaded;
@@ -92,6 +93,7 @@ fn connection(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancela
     var writer = io.concurrent(write_loop, .{ vat, io, session, stream }) catch {
         vat.post_uncancelable(io, .{ .disconnected = session });
         drain(vat, io, session);
+        vat.stream_forget(session);
         stream.close(io);
         vat.post_uncancelable(io, .{ .closed = session });
         return;
@@ -103,6 +105,7 @@ fn connection(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancela
     // writer stops after draining it.
     vat.post_uncancelable(io, .{ .read_ended = session });
     writer.await(io);
+    vat.stream_forget(session);
     stream.close(io);
     vat.post_uncancelable(io, .{ .closed = session });
 }

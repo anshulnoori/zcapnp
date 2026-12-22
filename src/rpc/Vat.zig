@@ -773,6 +773,8 @@ const Session = struct {
     /// The std.Io driver's stream, which `shutdown` hangs up: a reader or
     /// writer blocked on the peer would not end otherwise.
     stream: ?Io.net.Stream = null,
+    /// Orders `shutdown`'s hang-up before the driver closes `stream`.
+    stream_lock: Io.Mutex = .init,
 };
 
 /// Holds a std.Io reader back while its session has a call parked, and
@@ -1515,6 +1517,22 @@ fn end_session(vat: *Vat, session: u16, failure: Failure) void {
     s.outbox.close(vat.io);
 }
 
+/// Shuts `s`'s std.Io stream down, unless its driver closed it or handed
+/// it back.
+fn stream_hang_up(vat: *Vat, s: *Session) void {
+    s.stream_lock.lockUncancelable(vat.io);
+    defer s.stream_lock.unlock(vat.io);
+    if (s.stream) |stream| stream.shutdown(vat.io, .both) catch {};
+}
+
+/// The driver is about to close the stream or hand it back.
+pub fn stream_forget(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    s.stream_lock.lockUncancelable(vat.io);
+    defer s.stream_lock.unlock(vat.io);
+    s.stream = null;
+}
+
 /// Fails what depended on each connection, ends every writer, and closes
 /// the inbox: see `Command.shutdown`.
 fn shutdown(vat: *Vat) void {
@@ -1522,15 +1540,14 @@ fn shutdown(vat: *Vat) void {
     vat.stopping = true;
     for (vat.sessions, 0..) |*s, i| {
         // What depended on the session fails now, as when the
-        // io_uring driver stops: a `disconnected` its reader posts
-        // later finds the inbox closed.
+        // io_uring driver stops: what its reader posts later, such as
+        // `read_ended`, finds the inbox closed.
         const failure: Failure = .init(.disconnected, "vat shut down");
-        if (s.state == .open) {
-            // While it is open, its writer has not ended, so the
-            // stream has not closed.
-            if (s.stream) |stream| stream.shutdown(vat.io, .both) catch {};
-            vat.abort_session(@intCast(i), failure);
-        }
+        // A writer blocked on a peer that does not read ends only with
+        // the stream, also after its session ended. A free session's
+        // stream, if any, goes back to `attach`'s caller.
+        if (s.state != .free) vat.stream_hang_up(s);
+        if (s.state == .open) vat.abort_session(@intCast(i), failure);
         s.outbox.close(vat.io);
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
     }
