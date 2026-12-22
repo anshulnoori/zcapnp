@@ -13525,6 +13525,40 @@ test "a vat over TLS reads every message before a close_notify" {
     for (drivers) |driver| try test_tls_messages_before_close_notify(driver);
 }
 
+// A Bootstrap and, in the same write, a TLS alert std fails on
+// (user_canceled, which RFC 8446 has precede close_notify): the Bootstrap
+// was decrypted before the alert failed, and is answered, as one before a
+// close_notify or a reset is.
+test "a vat over TLS answers a message before an alert that fails TLS" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var count: Counter = .init(0);
+        var impl: TestInterfaceImpl = .{ .call_count = &count };
+        var peer: TlsVatPeer = undefined;
+        try peer.init(io, driver, rpc.Server.of(TestInterface, &impl), false);
+        defer peer.deinit(io);
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+        try capnp.write_message(&peer.out.writer, &msg);
+        var wire: Io.Writer.Allocating = .init(testing.allocator);
+        defer wire.deinit();
+        try TlsVatPeer.write_record(&wire.writer, &peer.keys[0], .application_data, peer.out.written());
+        peer.out.clearRetainingCapacity();
+        // A warning-level user_canceled alert.
+        try TlsVatPeer.write_record(&wire.writer, &peer.keys[0], .alert, &.{ 1, 90 });
+        var w = peer.stream.writer(io, &.{});
+        try w.interface.writeAll(wire.written());
+        var reply = (try peer.next()) orelse return error.ConnectionClosed;
+        defer reply.deinit();
+        const root = try reply.get_root(rpc.wire.Message);
+        if (root.which() == .abort) {
+            std.debug.print("{t}: Abort: {s}\n", .{ driver, try (try root.get_abort()).get_reason() });
+        }
+        try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+    }
+}
+
 /// A message read while every slot is taken goes to the vat once one is
 /// free, without waiting for the peer to send more.
 fn test_ws_waits_for_a_slot(driver: Driver) !void {

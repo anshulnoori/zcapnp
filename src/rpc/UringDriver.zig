@@ -139,6 +139,17 @@ const Layer = struct {
     /// A read of the socket found its end, or failed: the messages before
     /// it, which the layer may still hold, go to the vat first.
     wire_ended: bool = false,
+    /// A TLS record failed to decrypt, or was an alert TLS fails on:
+    /// nothing more is decrypted, and the messages decrypted before it go
+    /// to the vat first, as after `wire_ended`.
+    tls_failed: bool = false,
+
+    /// Whether the peer will send nothing more that the vat can read.
+    fn input_done(layer: *const Layer) bool {
+        const link = &layer.link;
+        const closed = link.in == &link.tls.reader and link.tls.received_close_notify;
+        return layer.wire_ended or layer.tls_failed or closed;
+    }
 };
 
 /// Prepares the driver for `vat`, which must not be running on another
@@ -435,7 +446,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
             driver.deliver_frames(c, session);
         }
     }
-    const wire_ended = if (c.layer) |layer| layer.wire_ended else false;
+    const wire_ended = if (c.layer) |layer| layer.wire_ended or layer.tls_failed else false;
     if (c.state == .open and driver.vat.read_allowed(session) and !c.reading and
         !c.read_ended and !wire_ended and c.tail_slot == none and !c.held_back and !c.starved)
     {
@@ -452,8 +463,13 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         !c.read_ended and !c.hung_up)
     {
         const tls = if (c.layer) |layer| layer.link.in == &layer.link.tls.reader else false;
-        if (tls and !c.reading) try queue_wire_read(ring, c, c.layer.?, session);
-        if (!tls or !c.reading) {
+        if (c.layer != null and c.layer.?.input_done()) {
+            // The layer saw the end while reading went on: a read would
+            // wait for a peer that may send nothing more.
+            c.hung_up = true;
+            driver.vat.apply(.{ .hung_up = session });
+        } else if (tls and !c.reading) try queue_wire_read(ring, c, c.layer.?, session);
+        if (!c.hung_up and (!tls or !c.reading)) {
             const hangup = linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
             _ = try ring.poll_add(user_data(.poll, session), c.fd, hangup);
             c.polling = true;
@@ -827,16 +843,15 @@ fn decode(driver: *UringDriver, c: *Connection, layer: *Layer, session: u16) voi
     if (!vat.read_allowed(session)) {
         // Held back, the loop reads on over TLS to see the peer end it,
         // which a poll cannot: see `Vat.hung_up`.
-        if (tls) decrypt(link) catch return driver.ended(c, session);
-        const closed = tls and link.tls.received_close_notify;
-        if ((layer.wire_ended or closed) and !c.hung_up) {
+        if (tls) decrypt_more(layer);
+        if (layer.input_done() and !c.hung_up) {
             c.hung_up = true;
             vat.apply(.{ .hung_up = session });
         }
         return;
     }
     while (c.state == .open and !c.read_ended and vat.read_allowed(session)) {
-        if (tls) decrypt(link) catch return driver.ended(c, session);
+        if (tls) decrypt_more(layer);
         const step_result = if (link.websocket) |role|
             driver.take_ws(c, layer, role, session)
         else
@@ -851,14 +866,13 @@ fn decode(driver: *UringDriver, c: *Connection, layer: *Layer, session: u16) voi
         } orelse break;
         link.in.toss(used);
     }
-    // The peer's stream or TLS ended, and every whole message it sent
-    // before went to the vat: what is left, a frame cut short, can never
-    // be whole. The loop stopped for want of bytes, not for a message held
-    // back for the next turn, which has left the buffer but not reached
-    // the vat.
-    const closed = layer.wire_ended or (tls and link.tls.received_close_notify);
+    // The peer's stream or TLS ended, or TLS failed, and every whole
+    // message it sent before went to the vat: what is left, a frame cut
+    // short, can never be whole. The loop stopped for want of bytes, not
+    // for a message held back for the next turn, which has left the buffer
+    // but not reached the vat.
     if (c.state == .open and !c.read_ended and !c.held_back and !c.starved and
-        vat.read_allowed(session) and closed)
+        vat.read_allowed(session) and layer.input_done())
     {
         driver.ended(c, session);
     }
@@ -870,6 +884,14 @@ fn ended(driver: *UringDriver, c: *Connection, session: u16) void {
     c.read_ended = true;
     driver.release_read_slot(c);
     driver.vat.apply(.{ .read_ended = session });
+}
+
+/// Decrypts as `decrypt` does, until a record fails: see `Layer.tls_failed`.
+fn decrypt_more(layer: *Layer) void {
+    if (layer.tls_failed) return;
+    decrypt(&layer.link) catch {
+        layer.tls_failed = true;
+    };
 }
 
 /// Decrypts the whole TLS records read, while TLS's buffer has room.
