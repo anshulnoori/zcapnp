@@ -2542,9 +2542,14 @@ pub fn pipeline_client(vat: *Vat, io: Io, promise: Handle, ops: Ops) Error!Clien
     const index = vat.client_take() orelse return error.Overloaded;
     vat.promise_ref(promise.index);
     vat.client_init(index, .{ .pipeline = .{ .promise = promise.index, .ops = ops } });
-    // Every use of the client is posted after this, so the actor links it
-    // first.
-    vat.post_uncancelable(io, .{ .link = vat.client_handle(index) });
+    // A method, on the actor, may return the client in its results, which
+    // forward to it before `later` is applied: it links it now. A task
+    // posts every use after this, so the actor links it first.
+    if (vat.in_method()) {
+        vat.link_posted(vat.client_handle(index));
+    } else {
+        vat.post_uncancelable(io, .{ .link = vat.client_handle(index) });
+    }
     return vat.client_handle(index);
 }
 
@@ -3624,9 +3629,14 @@ fn deliver_pipeline(vat: *Vat, index: u32, at: u32) void {
 fn waits_on_itself(vat: *Vat, index: u32, pipe: u32) bool {
     assert(index < vat.slots.len);
     const own = vat.slots[index].promise.index;
-    // The walk may come back to `own` through a node that forwards to a
-    // pipeline on it, while nothing waits in `own`'s list yet.
-    return vat.call_waits_in(pipe, &vat.promises[own].queued, none, own);
+    if (pipe == own) return true;
+    // The walk comes back to `own` only through a call in its list, or a
+    // node that forwards to a pipeline on it, which is on its `pipelines`
+    // once anything can forward to it (see `pipeline_client`). A new call
+    // has neither, and skipping the walk keeps a chain of D calls O(D).
+    const p = &vat.promises[own];
+    if (p.queued.is_empty() and p.pipelines == none) return false;
+    return vat.call_waits_in(pipe, &p.queued, none, own);
 }
 
 /// A free probe, if there is one now. Any task.
@@ -5047,9 +5057,13 @@ fn waits_for(vat: *Vat, from: u32, index: u32) bool {
 /// behind calls and embargoes that do, or at a node that forwards to node
 /// `node`, which is about to forward too, or for promise `own`, whose call
 /// is being delivered.
+/// Tests only: the steps `call_waits_in` walked, on the actor.
+pub var test_walk_steps: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+
 fn call_waits_in(vat: *Vat, start: u32, list: *const List, node: u32, own: u32) bool {
     var p = start;
     for (0..vat.promises.len + vat.clients.len) |_| {
+        if (builtin.is_test) test_walk_steps += 1;
         if (p == own) return true;
         const queue = vat.promises[p].queue orelse return false;
         if (queue == list) return true;

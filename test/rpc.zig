@@ -12157,3 +12157,49 @@ test "a pipeline set through a handle after its finish is dropped" {
         try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
     }
 }
+
+fn test_pipelined_chain_walks_little(driver: Driver) !void {
+    const io = testing.io;
+    const n = 64;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, .{
+        .sessions_max = 1,
+        .calls_max = n,
+        .message_bytes_max = 16 * 1024,
+        .caps_max = 16,
+    }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const vat = &node.vat;
+    const promise = try rpc.new_promise(MoreStuff.Client, vat);
+    defer promise.client.raw.release(io);
+    var promises: [n]rpc.Promise(MoreStuff.Methods.echo) = undefined;
+    var c = promise.client.raw.dup();
+    _ = try vat.sync(io);
+    rpc.Vat.test_walk_steps = 0;
+    // Each call waits on the one before, down to the unresolved promise.
+    for (&promises) |*p| {
+        p.* = try send_now(try c.request(io, MoreStuff.Methods.echo), io);
+        const next = try p.pipeline().get_cap(io);
+        c.release(io);
+        c = next.raw;
+    }
+    _ = try vat.sync(io);
+    const steps = rpc.Vat.test_walk_steps;
+    c.release(io);
+    promise.resolver.reject(io, .init(.failed, "done"));
+    for (&promises) |*p| {
+        _ = p.wait(io) catch {};
+        p.deinit(io);
+    }
+    // A walk per call to the chain's root would take n(n-1)/2 = 2016.
+    try testing.expect(steps < 4 * n);
+}
+
+test "a chain of pipelined local calls is not walked once per call" {
+    for (drivers) |driver| try test_pipelined_chain_walks_little(driver);
+}
