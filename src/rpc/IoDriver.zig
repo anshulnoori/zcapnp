@@ -45,7 +45,7 @@ pub fn shutdown(vat: *Vat, io: Io) void {
 
 /// Serves the peer on `stream` until the connection ends, in a task of
 /// `group`. Returns the session, for `Vat.bootstrap`. The stream is closed
-/// when the connection ends.
+/// when the connection ends; after an error it is the caller's.
 pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Error!u16 {
     rpc.no_delay(stream);
     const session = try vat.session_take(io);
@@ -56,6 +56,9 @@ pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Er
     };
     group.concurrent(io, connection, .{ vat, io, session, stream }) catch {
         vat.post_uncancelable(io, .{ .disconnected = session });
+        // Once the outbox closed, the actor no longer hangs up the stream,
+        // which goes back to the caller. This waits for the actor.
+        drain(vat, io, session);
         vat.post_uncancelable(io, .{ .closed = session });
         return error.Overloaded;
     };

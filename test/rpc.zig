@@ -9726,3 +9726,43 @@ fn test_reflections_behind_two_peers(driver: Driver) !void {
 test "disembargoes behind two forwarding peers are reflected" {
     for (drivers) |driver| try test_reflections_behind_two_peers(driver);
 }
+
+/// Posts a shutdown the first time the vat wakes: another task's, landing
+/// right after an attach's `.open`.
+const ShutdownOnWake = struct {
+    vat: *rpc.Vat,
+    io: Io,
+    fired: bool = false,
+
+    fn wake(ctx: *anyopaque) void {
+        const h: *ShutdownOnWake = @ptrCast(@alignCast(ctx));
+        if (h.fired) return;
+        h.fired = true;
+        rpc.IoDriver.shutdown(h.vat, h.io);
+    }
+};
+
+// A std.Io attach whose connection task cannot start gives the stream
+// back to its caller, who closes it: a shutdown the actor applies while
+// the session is open must not hang it up after that.
+test "a failed attach racing a shutdown leaves the stream to its caller" {
+    const io = testing.io;
+    for (0..200) |_| {
+        var vat: rpc.Vat = undefined;
+        try vat.init(testing.allocator, io, Pair.options);
+        defer vat.deinit();
+        var limited: Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+        defer limited.deinit();
+        var hook: ShutdownOnWake = .{ .vat = &vat, .io = io };
+        vat.wake = .{ .ctx = &hook, .function = ShutdownOnWake.wake };
+        const a, const b = try loopback(io);
+        defer a.close(io);
+        var connections: Io.Group = .init;
+        var actor = try io.concurrent(rpc.IoDriver.run, .{&vat});
+        const result = rpc.IoDriver.attach(&vat, limited.io(), &connections, b);
+        vat.wake = null;
+        b.close(io);
+        actor.await(io) catch {};
+        try testing.expectError(error.Overloaded, result);
+    }
+}
