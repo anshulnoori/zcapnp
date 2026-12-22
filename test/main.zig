@@ -929,6 +929,22 @@ test "limits: canonicalize charges the traversal limit once, as in C++" {
     try testing.expect(try msg.reader.is_canonical(gpa));
 }
 
+// A list of empty structs costs a word per element to read, which C++
+// charges only as the copy reads it (`copyPointer`); sizing gives it back.
+test "limits: canonicalize charges an empty-struct list once" {
+    var mb = try capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    _ = try (try mb.root_pointer()).init_struct_list(600, 0, 0);
+    const bytes = try frame(&mb);
+    defer gpa.free(bytes);
+    var r: std.Io.Reader = .fixed(bytes);
+    var msg = try capnp.read_message(gpa, &r, .{ .traversal_limit_words = 1000 });
+    defer msg.deinit();
+    const canonical = try capnp.canonicalize(gpa, msg.reader.root());
+    defer gpa.free(canonical);
+    try testing.expectEqualSlices(u8, bytes[8..], canonical);
+}
+
 fn expect_zero_after_root(mb: *capnp.MessageBuilder) !void {
     for (0..mb.segment_count()) |s| {
         const seg = mb.segment(s);

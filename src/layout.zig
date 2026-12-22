@@ -1456,10 +1456,11 @@ pub fn total_size(p: PointerReader) Error!u64 {
 /// signed. Returns the segment, root pointer included; free it with
 /// `allocator`.
 pub fn canonicalize(allocator: Allocator, src: PointerReader) Error![]align(8) u8 {
+    // As C++ `totalSize` does, give back what sizing read, lists of empty
+    // structs included: the copy reads it again.
+    const remaining = if (src.msg) |m| m.traversal_remaining_words else 0;
     const size = try total_size(src);
-    // As C++ `totalSize` does, give back what sizing read: the copy reads
-    // it again.
-    if (src.msg) |m| m.traversal_remaining_words +|= size;
+    if (src.msg) |m| m.traversal_remaining_words = remaining;
     const size_words = size + 1;
     if (size_words > max_segment_words) return error.MessageTooLarge;
     var mb = BuilderArena.init(allocator);
