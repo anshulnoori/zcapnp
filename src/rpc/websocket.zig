@@ -55,18 +55,29 @@ pub fn client_key(nonce: [16]u8) [24]u8 {
 }
 
 /// Writes a client's upgrade request for `path` on `host`, which the
-/// caller flushes through every layer below.
+/// caller flushes through every layer below. Fails `HandshakeFailed` for
+/// a `host` or `path` that would not stay one token of its line: empty,
+/// or with a space or a control byte, or a `path` not starting with `/`.
 pub fn write_request(
     out: *Io.Writer,
     host: []const u8,
     path: []const u8,
     key: [24]u8,
-) Io.Writer.Error!void {
+) HandshakeError!void {
+    if (!token(host) or !token(path) or path[0] != '/') return error.HandshakeFailed;
     try out.print(
         "GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
             "Sec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
         .{ path, host, key },
     );
+}
+
+/// Whether `bytes` are one token of an HTTP line: not empty, and only
+/// printable ASCII but the space.
+fn token(bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes) |b| if (b <= ' ' or b >= 0x7f) return false;
+    return true;
 }
 
 /// Reads the server's answer to the request that sent `key`. As C++'s

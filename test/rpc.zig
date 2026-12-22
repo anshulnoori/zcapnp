@@ -12512,6 +12512,25 @@ test "a client refuses an answer of another status or with a header twice, as C+
     try ws.read_response(&in, key);
 }
 
+test "a client writes no request for a host or path that would break its lines" {
+    const key = ws.client_key(@splat(0));
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "h\r\nX-Injected: 1", "/" },
+        .{ "h", "/ HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET /" },
+        .{ "", "/" },
+        .{ "h", "rpc" },
+        .{ "h", "" },
+        .{ "h h", "/" },
+    };
+    for (cases) |case| {
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        const result = ws.write_request(&out.writer, case[0], case[1], key);
+        try testing.expectError(error.HandshakeFailed, result);
+        try testing.expectEqual(0, out.written().len);
+    }
+}
+
 test "a server refuses an upgrade to another WebSocket version, as C++" {
     const head = "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
