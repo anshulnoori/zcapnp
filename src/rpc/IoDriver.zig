@@ -92,8 +92,9 @@ fn connection(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancela
     // Canceled: a writer blocked on a peer that does not read would never
     // end, so the connection ends here.
     read_loop(vat, io, session, stream) catch stream.shutdown(io, .both) catch {};
-    // The actor closes the outbox, and the writer stops after draining it.
-    vat.post_uncancelable(io, .{ .disconnected = session });
+    // The actor closes the outbox once it handled what was read, and the
+    // writer stops after draining it.
+    vat.post_uncancelable(io, .{ .read_ended = session });
     writer.await(io);
     stream.close(io);
     vat.post_uncancelable(io, .{ .closed = session });
@@ -129,9 +130,9 @@ fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancelab
 }
 
 /// Waits while a call of the peer waits for an answer to end, and watches
-/// the connection meanwhile: a peer that hangs up then ends the session,
-/// which may be all that ends the wait. Returns whether to read on, with
-/// the frame counted as by `Vat.read_wait`.
+/// the connection meanwhile: a peer that hangs up may end the session,
+/// which may be all that ends the wait (see `Vat.hung_up`). Returns
+/// whether to read on, with the frame counted as by `Vat.read_wait`.
 fn read_held(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) Io.Cancelable!bool {
     var watch = io.concurrent(watch_end, .{ vat, io, session, reader }) catch {
         // No task to watch with: the session ends only with this side.
@@ -141,27 +142,23 @@ fn read_held(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) Io.
         _ = watch.cancel(io);
         return err;
     };
-    const ended = watch.cancel(io);
-    if (go and ended) vat.read_unpost(session);
-    return go and !ended;
+    _ = watch.cancel(io);
+    return go;
 }
 
 /// Reads ahead into the reader's buffer until it is full, the read is
-/// canceled, or the connection ends, which it reports to the vat. Frames
-/// sent after the held call are dropped with the session, as the
-/// disconnect would cancel their calls. Returns whether the connection
-/// ended.
-fn watch_end(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) bool {
+/// canceled, or the connection ends, which it reports to the vat: see
+/// `Vat.hung_up`. The reader reads what it buffered once the vat lets
+/// it go on.
+fn watch_end(vat: *Vat, io: Io, session: u16, reader: *Io.net.Stream.Reader) void {
     const r = &reader.interface;
     while (r.bufferedLen() < r.buffer.len) {
         r.fillMore() catch |err| {
-            if (err == error.ReadFailed and reader.err.? == error.Canceled) return false;
-            vat.post_uncancelable(io, .{ .disconnected = session });
-            return true;
+            if (err == error.ReadFailed and reader.err.? == error.Canceled) return;
+            return vat.post_uncancelable(io, .{ .hung_up = session });
         };
     }
     // Full: see `read_buffer_bytes`.
-    return false;
 }
 
 /// Reads one framed message into a slot's buffer.
@@ -204,7 +201,7 @@ fn write_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) void {
             failed = true;
         };
         for (batch[0..n]) |handle| written(vat, io, handle);
-        vat.records_written(session, batch[0..n]);
+        records_written(vat, io, session, batch[0..n]);
         // A failed write ends the connection, and the session with it: a
         // reader held back would not see the end.
         if (failed and !ended) {
@@ -224,8 +221,15 @@ fn drain(vat: *Vat, io: Io, session: u16) void {
     while (true) {
         const n = outbox.getUncancelable(io, &batch, 1) catch return;
         for (batch[0..n]) |handle| written(vat, io, handle);
-        vat.records_written(session, batch[0..n]);
+        records_written(vat, io, session, batch[0..n]);
     }
+}
+
+/// Hands records back to the vat once out, and tells it of the `Return`s.
+fn records_written(vat: *Vat, io: Io, session: u16, handles: []const u32) void {
+    const count = vat.records_written(session, handles);
+    if (count == 0) return;
+    vat.post_uncancelable(io, .{ .returns_written = .{ .session = session, .count = count } });
 }
 
 /// Hands a slot back to the vat once its frame is out. Records hold nothing.

@@ -182,8 +182,14 @@ protocol gets `Abort`, as in C++.
 A peer that sends more than `calls_max` calls at once is held back, not
 refused: the call over the limit waits until one of the peer's calls
 returns, and the vat reads nothing more from that peer meanwhile, as C++'s
-`RpcSystem::setFlowLimit` stops reading. A call counts until its `Return`,
-as in C++. Returned answers stay until their `Finish`, for calls pipelined
+`RpcSystem::setFlowLimit` stops reading. A call counts until its `Return`
+is written, so a peer that reads slowly, or not at all, holds back its own
+calls instead of every reply the vat has written for it; C++ counts it
+until the `Return` is queued, and queues output without bound. A zcapnp
+peer counts its calls until their `Return`s arrive, so it has no more in
+flight than the vat allows, save for a `Return` written whose write the
+driver has not reported yet, and two zcapnp peers never stall each other.
+Returned answers stay until their `Finish`, for calls pipelined
 on them. Each connection keeps `calls_max` answers, in flight or returned,
 of its own, and takes more from a pool of `sessions_max * calls_max` (64
 with the defaults) that all connections share, as a client that holds many

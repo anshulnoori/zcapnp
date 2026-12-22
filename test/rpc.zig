@@ -4378,65 +4378,64 @@ fn test_shutdown_with_a_full_outbox(driver: Driver) !void {
     raw.stream = spare;
 }
 
-/// A peer that sends without reading makes the vat's unwritten messages
-/// pile up once the socket buffers fill: the vat aborts it, after the
-/// message it is handling, and frees everything it held for it. The peer
-/// may never see the `Abort`: it is still sending when the vat closes,
-/// and closing with its messages unread resets the connection.
-fn test_peer_that_stops_reading_is_aborted(driver: Driver) !void {
+/// Sends `Bootstrap`s, each finished at once, until the stream fails.
+fn send_bootstraps(io: Io, stream: Io.net.Stream) void {
+    // Each `Return` is several times the `Bootstrap` it answers, so the
+    // replies fill both socket buffers long before the requests do. The
+    // two messages are built once and go out in large writes: a write
+    // each would cost a packet each, since the stream sends without delay.
+    var buffer: [64 * 1024]u8 = undefined;
+    var w = stream.writer(io, &buffer);
+    var bootstrap_msg: capnp.MessageBuilder = capnp.MessageBuilder.init(testing.allocator) catch return;
+    defer bootstrap_msg.deinit();
+    var finish_msg: capnp.MessageBuilder = capnp.MessageBuilder.init(testing.allocator) catch return;
+    defer finish_msg.deinit();
+    const bootstrap = (bootstrap_msg.init_root(rpc.wire.Message) catch return).init_bootstrap() catch return;
+    const finish = (finish_msg.init_root(rpc.wire.Message) catch return).init_finish() catch return;
+    var sent: u32 = 0;
+    while (true) : (sent += 1) {
+        bootstrap.set_question_id(sent);
+        capnp.write_message(&w.interface, &bootstrap_msg) catch return;
+        finish.set_question_id(sent);
+        capnp.write_message(&w.interface, &finish_msg) catch return;
+    }
+}
+
+/// A peer that sends without reading is held back once the vat's replies
+/// to it wait for the writer: they hold `calls_max` slots at most, and
+/// when the peer hangs up, the vat frees everything it held for it.
+fn test_peer_that_stops_reading_is_held_back(driver: Driver) !void {
     const io = testing.io;
     var raw: Raw = undefined;
     try raw.init(io, driver, null);
     defer raw.deinit(io);
-    // Each `Return` is several times the `Bootstrap` it answers, so the
-    // replies fill both socket buffers long before the requests do. Each
-    // question is finished at once, so the vat keeps no answers, and its
-    // replies are `Return`s, not `overloaded`. The two messages are built
-    // once and go out in large writes: a write each would cost a packet
-    // each, since the stream sends without delay.
-    var buffer: [64 * 1024]u8 = undefined;
-    var w = raw.stream.writer(io, &buffer);
-    var bootstrap_msg: capnp.MessageBuilder = try .init(testing.allocator);
-    defer bootstrap_msg.deinit();
-    const bootstrap = try (try bootstrap_msg.init_root(rpc.wire.Message)).init_bootstrap();
-    var finish_msg: capnp.MessageBuilder = try .init(testing.allocator);
-    defer finish_msg.deinit();
-    const finish = try (try finish_msg.init_root(rpc.wire.Message)).init_finish();
-    var sent: u32 = 0;
-    while (sent < 200_000) : (sent += 1) {
-        bootstrap.set_question_id(sent);
-        capnp.write_message(&w.interface, &bootstrap_msg) catch break;
-        finish.set_question_id(sent);
-        capnp.write_message(&w.interface, &finish_msg) catch break;
-    }
-    w.interface.flush() catch {};
-    var returns: u32 = 0;
-    while (try raw.next()) |m| {
-        var reply = m;
-        defer reply.deinit();
-        const root = try reply.get_root(rpc.wire.Message);
-        switch (root.which()) {
-            .@"return" => {
-                try testing.expectEqual(returns, (try root.get_return()).get_answer_id());
-                returns += 1;
-            },
-            .abort => {
-                const reason = try (try root.get_abort()).get_reason();
-                try testing.expectEqualStrings("too many unwritten messages", reason);
-            },
-            else => return error.UnexpectedMessage,
-        }
-    }
-    // The vat stopped answering and ended the connection.
-    try testing.expect(returns < sent);
     const vat = &raw.node.vat;
-    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    const before = (try vat.sync(io)).slots;
+    var sender = try io.concurrent(send_bootstraps, .{ io, raw.stream });
+    defer sender.cancel(io);
+    for (0..5000) |_| {
+        if ((try vat.sync(io)).parked > 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.NeverHeldBack;
+    // Each unwritten reply, and the frames held behind the parked one.
     const u = try vat.sync(io);
+    try testing.expect(u.slots <= before + Pair.options.calls_max + rpc.Vat.read_ahead_max(Pair.options) + 1);
+    try raw.stream.shutdown(io, .both);
+    sender.await(io);
+    // Hanging up is closing: a TCP peer that only shuts down, with its
+    // window full, holds the vat's writer until it closes. Closing with
+    // unread data resets the connection. `deinit` closes the stream again.
+    raw.stream.close(io);
+    const spare, const other = try loopback(io);
+    other.close(io);
+    raw.stream = spare;
+    while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    const end = try vat.sync(io);
     const freed: rpc.Vat.Usage = .{
-        .frames_sent = u.frames_sent,
-        .frames_received = u.frames_received,
+        .frames_sent = end.frames_sent,
+        .frames_received = end.frames_received,
     };
-    try testing.expectEqual(freed, u);
+    try testing.expectEqual(freed, end);
 }
 
 /// A peer that sends ten times `calls_max` calls at once is held back, not
@@ -5625,8 +5624,8 @@ test "shutdown with a full outbox" {
     for (drivers) |driver| try test_shutdown_with_a_full_outbox(driver);
 }
 
-test "peer that stops reading is aborted" {
-    for (drivers) |driver| try test_peer_that_stops_reading_is_aborted(driver);
+test "peer that stops reading is held back" {
+    for (drivers) |driver| try test_peer_that_stops_reading_is_held_back(driver);
 }
 
 test "calls over the limit wait" {
@@ -7827,14 +7826,18 @@ const DeferFoo = struct {
         self.count += 1;
     }
 
-    fn finish_all(self: *DeferFoo, io: Io) !void {
+    /// Returns how many calls it finished: the actor may hold another
+    /// since the caller last read `count`.
+    fn finish_all(self: *DeferFoo, io: Io) !u32 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.held[0..self.count]) |*d| {
             try (try d.results(io)).set_x("late");
             d.finish(io);
         }
+        const finished = self.count;
         self.count = 0;
+        return finished;
     }
 };
 
@@ -8049,7 +8052,7 @@ fn test_half_close_after_held(driver: Driver) !void {
     while ((try raw.node.vat.sync(io)).deferred < 2) try io.sleep(.fromMilliseconds(1), .awake);
     try io.sleep(.fromMilliseconds(50), .awake);
     impl.hold = false;
-    try impl.finish_all(io);
+    _ = try impl.finish_all(io);
     for (0..7) |_| {
         var m = try raw.next_kind(.@"return");
         m.deinit();
@@ -8290,8 +8293,7 @@ test "a held io_uring read moves each byte once" {
     var returns: u32 = 0;
     while (returns < n) {
         while ((try raw.node.vat.sync(io)).deferred == 0) try io.sleep(.fromMilliseconds(1), .awake);
-        const held = impl.count;
-        try impl.finish_all(io);
+        const held = try impl.finish_all(io);
         for (0..held) |_| {
             var m = try raw.next_kind(.@"return");
             m.deinit();
@@ -8756,7 +8758,7 @@ test "a request whose send fails is freed once by its caller" {
     try io.sleep(.fromMilliseconds(20), .awake);
     try testing.expectError(error.Canceled, sender.cancel(io));
     try testing.expectEqual(n, (try node.vat.sync(io)).slots);
-    try impl.finish_all(io);
+    _ = try impl.finish_all(io);
     for (promises[0..n]) |*p| {
         _ = try p.wait(io);
         p.deinit(io);
@@ -8814,7 +8816,7 @@ test "a send inside a server method fails once the vat runs out" {
     defer promise.deinit(io);
     try wait_bounded(io, &promise);
     try testing.expectEqual(error.Overloaded, impl.failure.?);
-    try held.finish_all(io);
+    _ = try held.finish_all(io);
     for (impl.sent[0..impl.count]) |*p| p.deinit(io);
 }
 
@@ -9066,7 +9068,7 @@ test "a server method posts while the inbox is full" {
     try testing.expectEqual(null, impl.failure);
     _ = try node.vat.sync(io);
     try testing.expectEqual(2, held.count);
-    try held.finish_all(io);
+    _ = try held.finish_all(io);
 }
 
 /// Sends a call from its release hook once the vat's inbox is full, as a
@@ -9126,7 +9128,7 @@ test "a release hook sends while the inbox is full" {
     } else return error.HookWaits;
     _ = try node.vat.sync(io);
     try testing.expectEqual(1, held.count);
-    try held.finish_all(io);
+    _ = try held.finish_all(io);
 }
 
 /// Unwraps a capability it holds from inside its method.
@@ -9273,7 +9275,7 @@ test "a stream request that fails to send is freed" {
     try testing.expectEqual(error.Overloaded, impl.failure.?);
     // The calls the method sent may reach `held` after its call returned.
     for (0..5000) |_| {
-        try held.finish_all(io);
+        _ = try held.finish_all(io);
         const u = try node.vat.sync(io);
         if (u.deferred == 0 and u.slots == 0) break;
         try io.sleep(.fromMilliseconds(1), .awake);
@@ -9863,4 +9865,115 @@ test "a bootstrap waits for a free question" {
     for (drivers) |driver| for ([_]bool{ false, true }) |hang_up| {
         try test_bootstrap_waits_for_a_question(driver, hang_up);
     };
+}
+
+/// Answers `foo` at once with 16 KiB of results.
+const BigFoo = struct {
+    pub const partial = true;
+
+    pub fn foo(_: *BigFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        const text: [16 * 1024]u8 = @splat('x');
+        try (try call.results()).set_x(&text);
+    }
+};
+
+/// A peer sends many more calls than the vat has slots in one write, and
+/// reads the replies only after the vat's writer blocked on it: a call
+/// counts toward `calls_max` until its `Return` is written, so the replies
+/// waiting for the writer hold a session's share of slots at most, and
+/// every call gets its results. So does a peer that half-closes after its
+/// calls, while the vat holds them back.
+fn test_burst_to_a_slow_reader(driver: Driver, half_close: bool) !void {
+    const io = testing.io;
+    var impl: BigFoo = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    const target = try raw.bootstrap_export(io);
+    // About 3 MiB of replies, past what the connection buffers.
+    const n = 3 * rpc.Vat.slots_count(Pair.options);
+    try send_foo_burst(&raw, io, 1, n, target);
+    if (half_close) try raw.stream.shutdown(io, .send);
+    try io.sleep(.fromMilliseconds(200), .awake);
+    for (0..n) |_| {
+        var m = try raw.next_kind(.@"return");
+        defer m.deinit();
+        const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.results, ret.which());
+    }
+}
+
+test "a burst of calls to a slow reader gets every result" {
+    for (drivers) |driver| for ([_]bool{ false, true }) |half_close| {
+        try test_burst_to_a_slow_reader(driver, half_close);
+    };
+}
+
+/// Sends `n` calls to `foo` on `cap`, keeping `window` in flight, and
+/// checks each one's results.
+fn call_big_foos(io: Io, cap: TestInterface.Client, n: u32, window: u32) !void {
+    var promises: [64]rpc.Promise(TestInterface.Methods.foo) = undefined;
+    assert(window <= promises.len);
+    var sent: u32 = 0;
+    var done: u32 = 0;
+    errdefer for (done..sent) |i| promises[i % window].deinit(io);
+    while (done < n) {
+        if (sent < n and sent - done < window) {
+            promises[sent % window] = try (try cap.foo(io)).send(io);
+            sent += 1;
+            continue;
+        }
+        const p = &promises[done % window];
+        defer p.deinit(io);
+        done += 1;
+        const response = try p.wait(io);
+        try testing.expectEqual(16 * 1024, (try (try response.results()).get_x()).len);
+    }
+}
+
+/// Two vats call each other at once, with more calls than either has
+/// questions and replies larger than the connection buffers: neither
+/// holds back reading the other, as each counts the other's calls no
+/// higher than the other's own questions, so they never stall.
+fn test_vats_bursting_at_each_other(driver: Driver) !void {
+    const io = testing.io;
+    var impls: [2]BigFoo = .{ .{}, .{} };
+    var nodes: [2]Node = undefined;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    for (&nodes, &impls, 0..) |*node, *impl, i| {
+        var options = Pair.options;
+        options.bootstrap = rpc.Server.of(TestInterface, impl);
+        node.start(io, driver, options, &actors) catch |err| {
+            for (nodes[0..i]) |*n| n.stop(io);
+            actors.cancel(io);
+            for (nodes[0..i]) |*n| n.deinit();
+            return err;
+        };
+    }
+    defer {
+        for (&nodes) |*node| node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        for (&nodes) |*node| node.deinit();
+    }
+    const a, const b = try loopback(io);
+    const sessions = [2]u16{
+        try nodes[0].attach(io, &connections, a),
+        try nodes[1].attach(io, &connections, b),
+    };
+    var caps: [2]TestInterface.Client = undefined;
+    for (&caps, &nodes, sessions) |*cap, *node, session| {
+        cap.* = .{ .raw = try node.vat.bootstrap(io, session) };
+    }
+    defer for (caps) |cap| cap.raw.release(io);
+    const window = 2 * Pair.options.calls_max;
+    var other = try io.concurrent(call_big_foos, .{ io, caps[1], 400, window });
+    defer _ = other.cancel(io) catch {};
+    try call_big_foos(io, caps[0], 400, window);
+    try other.await(io);
+}
+
+test "two vats bursting large replies at each other do not stall" {
+    for (drivers) |driver| try test_vats_bursting_at_each_other(driver);
 }

@@ -83,6 +83,8 @@ const Connection = struct {
     read_ended: bool = false,
     /// Watching for the peer to hang up while reading is held back.
     polling: bool = false,
+    /// The watch saw the peer hang up, which the vat was told.
+    hung_up: bool = false,
     /// Entries of the write in flight, the frames of its records, and an
     /// iovec for each entry's frame: see `Vat.records_limit`.
     write_entries: [Vat.write_batch_max]u32 = undefined,
@@ -323,7 +325,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     // Held back, the loop reads nothing that would show the peer hung up,
     // and that may be all that ends the wait.
     if (c.state == .open and !driver.vat.read_allowed(session) and !c.polling and
-        !c.read_ended)
+        !c.read_ended and !c.hung_up)
     {
         const hangup = linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
         _ = try ring.poll_add(user_data(.poll, session), c.fd, hangup);
@@ -466,7 +468,8 @@ fn write_done(driver: *UringDriver, c: *Connection, session: u16) void {
     for (c.write_entries[0..c.write_count]) |handle| {
         if (vat.handle_slot(handle)) |slot| vat.apply(.{ .written = slot });
     }
-    vat.records_written(session, c.write_entries[0..c.write_count]);
+    const returns = vat.records_written(session, c.write_entries[0..c.write_count]);
+    if (returns > 0) vat.apply(.{ .returns_written = .{ .session = session, .count = returns } });
     c.write_count = 0;
     c.iovec_at = 0;
     if (c.write_failed) {
@@ -483,7 +486,7 @@ fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void 
         driver.release_read_slot(c);
         // What the vat queued, its `Abort` last, goes out first, as C++
         // writes before it shuts the stream: `step` disconnects then.
-        if (c.state == .open) driver.vat.apply(.{ .disconnected = session });
+        if (c.state == .open) driver.vat.apply(.{ .read_ended = session });
         return;
     }
     c.read_bytes += @intCast(res);
@@ -497,9 +500,10 @@ fn polled(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     assert(c.polling);
     c.polling = false;
     if (res < 0 or c.state != .open or driver.vat.read_allowed(session)) return;
-    c.read_ended = true;
-    // As after a failed read: the outbox, the `Abort` last, goes out first.
-    driver.vat.apply(.{ .disconnected = session });
+    // The loop reads to the end once the vat lets it go on: see
+    // `Vat.hung_up`.
+    c.hung_up = true;
+    driver.vat.apply(.{ .hung_up = session });
 }
 
 /// Hands the vat the whole frames in the read slot: the first, then the

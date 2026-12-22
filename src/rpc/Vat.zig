@@ -40,10 +40,15 @@ pub const Options = struct {
     sessions_max: u16 = 4,
     /// Calls in flight on one connection, in each direction. More calls
     /// this vat makes wait their turn. A peer's call counts until its
-    /// `Return`, as in C++. A call over the limit waits, and the vat reads
-    /// nothing more from that peer until one returns, as C++'s
-    /// `RpcSystem::setFlowLimit` stops reading. As there, the peer can
-    /// stall when every call in flight waits on it, on callbacks whose
+    /// `Return` is written, where C++ counts it until the `Return` is
+    /// queued, with no bound on what waits to be written: so a peer that
+    /// reads slowly, or not at all, holds `calls_max` replies at most. A
+    /// zcapnp peer has no more calls in flight than this counts, except
+    /// for `Return`s written that the driver has not reported yet, so it
+    /// is held back only until that report. A call over the limit waits,
+    /// and the vat reads nothing more from that peer until one returns, as
+    /// C++'s `RpcSystem::setFlowLimit` stops reading. As there, the peer
+    /// can stall when every call in flight waits on it, on callbacks whose
     /// `Return`s it sent after the held call. The peer going ends a stall
     /// (on `IoDriver`, see `read_buffer_bytes`), and so does `shutdown`; a
     /// larger limit makes one unlikely. Returned answers stay until their
@@ -475,6 +480,8 @@ pub const Slot = struct {
     reader_ready: bool = false,
     /// The session whose outbox holds the slot until `.written`, or none.
     out_session: u16 = no_owner,
+    /// It is a `Return` in `out_session`'s outbox: see `returns_unwritten`.
+    out_return: bool = false,
 };
 
 /// Something that waits for a capability to resolve, routed like a call:
@@ -720,6 +727,10 @@ const Session = struct {
     nodes: u32 = 0,
     /// Slots queued in `outbox` and not yet written: see `slots_unwritten_max`.
     slots_unwritten: u32 = 0,
+    /// `Return`s queued in `outbox` and not yet written, slots or records:
+    /// the calls they end still count toward `calls_max`, so the replies a
+    /// slow reader leaves hold a bounded share of slots.
+    returns_unwritten: u32 = 0,
     /// What the driver writes, in order, as handles: a slot's index, or
     /// `slots.len` plus a record's place in `records`. A handle is four
     /// bytes, where an `Entry` is up to 160, and the queue copies each
@@ -749,6 +760,10 @@ const Session = struct {
     parked: List = .{},
     /// Holds the std.Io reader back: see `ReadGate`.
     gate: ReadGate = .{},
+    /// The peer hung up, as a held-back driver saw: see `Vat.hung_up`.
+    peer_hung_up: bool = false,
+    /// The driver reads no more: see `Vat.input_ended`.
+    input_ended: bool = false,
     /// The std.Io driver's stream, which `shutdown` hangs up: a reader or
     /// writer blocked on the peer would not end otherwise.
     stream: ?Io.net.Stream = null,
@@ -865,10 +880,18 @@ pub const Command = union(enum) {
     pipeline: struct { promise: Handle, slot: u32 },
     frame: struct { session: u16, slot: u32 },
     written: u32,
+    /// A driver wrote `count` of the session's `Return` records.
+    returns_written: struct { session: u16, count: u32 },
     /// A driver took the session from the free list.
     open: u16,
     /// The connection failed or ended. The driver stops writing.
     disconnected: u16,
+    /// A driver held back from reading saw the peer hang up, and may still
+    /// have frames to read: see `hung_up`.
+    hung_up: u16,
+    /// The driver reads no more from the peer: its stream ended or failed.
+    /// See `input_ended`.
+    read_ended: u16,
     /// The driver is done with the session: every slot it wrote is back.
     closed: u16,
     /// Stop: closes every outbox, so writers end, and then the inbox.
@@ -1265,10 +1288,13 @@ fn reset_session(s: *Session) void {
     s.records_next = 0;
     s.records_put = 0;
     s.records_done.store(0, .monotonic);
-    // Its driver returned every slot it was given.
+    // Its driver returned every slot and record it was given.
     assert(s.slots_unwritten == 0);
+    assert(s.returns_unwritten == 0);
     s.abort = null;
     s.stream = null;
+    s.peer_hung_up = false;
+    s.input_ended = false;
     assert(s.parked.is_empty());
     assert(!s.gate.paused.load(.monotonic));
     // Its reader is done: the actor took every frame it posted.
@@ -1399,12 +1425,11 @@ pub fn apply(vat: *Vat, command: Command) void {
         },
         .frame => |f| vat.receive(f.session, f.slot),
         .written => |slot| vat.slot_written(slot),
+        .returns_written => |r| vat.returns_written(r.session, r.count),
         .open => |session| vat.open_session(session),
-        .disconnected => |session| {
-            const s = &vat.sessions[session];
-            if (s.state == .open) vat.abort_session(session, .init(.disconnected, "disconnected"));
-            vat.sessions[session].outbox.close(vat.io);
-        },
+        .disconnected => |session| vat.end_session(session, .init(.disconnected, "disconnected")),
+        .hung_up => |session| vat.hung_up(session),
+        .read_ended => |session| vat.input_ended(session),
         .closed => |session| vat.free_session(session),
         .shutdown => vat.shutdown(),
         .sync => |barrier| vat.count_usage(barrier),
@@ -1412,6 +1437,46 @@ pub fn apply(vat: *Vat, command: Command) void {
         .probe => |probe| vat.deliver(@intCast(vat.slots.len + probe)),
         .probe_cancel => |h| vat.cancel_probe(h),
     }
+}
+
+/// The peer hung up while its reader was held back. When its calls fill
+/// `calls_max`, they may wait on the peer, which can no longer answer: the
+/// session ends now, as nothing else would end it. Otherwise its parked
+/// calls go once their replies are written, and the reader reads on.
+fn hung_up(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return;
+    s.peer_hung_up = true;
+    if (!vat.stall_possible(session)) return;
+    vat.abort_session(session, .init(.disconnected, "disconnected"));
+}
+
+/// The driver reads no more from the peer. The session ends once its
+/// parked frames are handled, as a peer that half-closes gets the replies
+/// to all it sent. When the peer's calls fill `calls_max`, they may wait on
+/// the peer, which can no longer answer: the session ends now, as nothing
+/// else would end it.
+fn input_ended(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    if (s.state != .open) return;
+    s.input_ended = true;
+    if (s.parked.is_empty() or vat.stall_possible(session)) {
+        vat.end_session(session, .init(.disconnected, "disconnected"));
+    }
+}
+
+/// Whether the peer's parked calls may wait on the peer itself: they wait
+/// for its calls in flight, not only for replies to be written.
+fn stall_possible(vat: *Vat, session: u16) bool {
+    const s = &vat.sessions[session];
+    return !s.parked.is_empty() and s.answers_pending >= vat.options.calls_max;
+}
+
+/// Aborts an open session, and closes its outbox, so its writer ends.
+fn end_session(vat: *Vat, session: u16, failure: Failure) void {
+    const s = &vat.sessions[session];
+    if (s.state == .open) vat.abort_session(session, failure);
+    s.outbox.close(vat.io);
 }
 
 /// Fails what depended on each connection, ends every writer, and closes
@@ -1608,7 +1673,9 @@ fn slot_written(vat: *Vat, index: u32) void {
     slot.writing = false;
     if (slot.out_session != no_owner) {
         vat.sessions[slot.out_session].slots_unwritten -= 1;
+        if (slot.out_return) vat.returns_written(slot.out_session, 1);
         slot.out_session = no_owner;
+        slot.out_return = false;
     }
     if (slot.refs == 0) vat.slot_free(index);
 }
@@ -1682,6 +1749,20 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
     }
     s.slots_unwritten += 1;
     slot.out_session = session;
+    const root = slot.builder.get_root(wire.Message) catch unreachable;
+    if (root.which() == .@"return") {
+        slot.out_return = true;
+        s.returns_unwritten += 1;
+    }
+}
+
+/// A driver wrote `count` of a session's `Return`s: the calls they ended
+/// no longer count toward `calls_max`.
+fn returns_written(vat: *Vat, session: u16, count: u32) void {
+    const s = &vat.sessions[session];
+    assert(s.returns_unwritten >= count);
+    s.returns_unwritten -= count;
+    if (!s.parked.is_empty()) vat.unparks_pending = true;
 }
 
 /// Slots one session may have waiting to be written: its share of
@@ -1711,6 +1792,7 @@ fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
         },
     };
     s.outbox.putOneUncancelable(vat.io, out) catch return false;
+    if (entry == .record and entry.record == .@"return") s.returns_unwritten += 1;
     vat.frames_sent += 1;
     return true;
 }
@@ -1732,11 +1814,20 @@ pub fn handle_slot(vat: *const Vat, out: u32) ?u32 {
 }
 
 /// The driver is done with `handles`, the next it took from the outbox,
-/// written or not: the records among them are free for reuse.
-pub fn records_written(vat: *Vat, session: u16, handles: []const u32) void {
+/// written or not: the records among them are free for reuse. Returns how
+/// many of them were `Return`s, for the driver to post as
+/// `.returns_written`.
+pub fn records_written(vat: *Vat, session: u16, handles: []const u32) u32 {
+    const s = &vat.sessions[session];
     var count: u32 = 0;
-    for (handles) |out| count += @intFromBool(out >= vat.slots.len);
-    if (count > 0) _ = vat.sessions[session].records_done.fetchAdd(count, .release);
+    var returns: u32 = 0;
+    for (handles) |out| if (out >= vat.slots.len) {
+        count += 1;
+        // Read before the entry is given back for reuse.
+        returns += @intFromBool(s.records[out - vat.slots.len] == .@"return");
+    };
+    if (count > 0) _ = s.records_done.fetchAdd(count, .release);
+    return returns;
 }
 
 /// Queues a record for `session`. When the peer has left too many unread,
@@ -1846,10 +1937,12 @@ fn abort_later(vat: *Vat, session: u16, failure: Failure) void {
     vat.aborts_pending = true;
 }
 
-/// Whether the peer on `session` has `calls_max` calls in flight, so its
-/// next call waits: see `Session.parked`.
+/// Whether the peer on `session` has `calls_max` calls in flight, each
+/// until its `Return` is written, so its next call waits: see
+/// `Session.parked`.
 fn answers_full(vat: *Vat, session: u16) bool {
-    return vat.sessions[session].answers_pending >= vat.options.calls_max;
+    const s = &vat.sessions[session];
+    return s.answers_pending + s.returns_unwritten >= vat.options.calls_max;
 }
 
 /// Holds frame `index` of `session`, a call that found no free answer or a
@@ -1864,6 +1957,9 @@ fn park(vat: *Vat, session: u16, index: u32) void {
     s.parked.tail = index;
     // After shutdown, the reader must read on to the end its writer makes.
     if (!vat.stopping) s.gate.pause(vat.io);
+    if ((s.peer_hung_up or s.input_ended) and vat.stall_possible(session)) {
+        vat.abort_later(session, .init(.disconnected, "disconnected"));
+    }
 }
 
 /// Delivers frames that waited for answers to end, in order, until the
@@ -1899,6 +1995,7 @@ fn unpark(vat: *Vat, session: u16) void {
     }
     if (s.state == .open and s.parked.is_empty()) {
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
+        if (s.input_ended) vat.end_session(session, .init(.disconnected, "disconnected"));
     }
 }
 
@@ -1924,6 +2021,8 @@ fn run_aborts(vat: *Vat) void {
         const failure = s.abort orelse continue;
         s.abort = null;
         vat.abort_session(@intCast(i), failure);
+        // The driver reads no more, so nothing else would end its writer.
+        if (s.input_ended) s.outbox.close(vat.io);
     }
 }
 
