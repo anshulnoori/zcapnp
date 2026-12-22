@@ -5193,7 +5193,9 @@ fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: Wir
         return false;
     }
     s.embargoes += 1;
-    _ = vat.client_dup_index(client);
+    // A task may have released the node's last reference, which the actor
+    // has not drained yet.
+    _ = vat.client_revive(client);
     assert(vat.clients[client].embargo == null);
     vat.clients[client].embargo = .{ .session = session, .promise = promise };
     vat.send_disembargo(session, client, target);

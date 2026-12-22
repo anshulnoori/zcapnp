@@ -9956,6 +9956,87 @@ fn test_stale_deferred(driver: Driver) !void {
     try testing.expectEqual(before.slots + 1, after.slots);
 }
 
+/// Echoes its capability, sets it as its pipeline at once, and defers.
+const EchoPipelineHold = struct {
+    deferred: ?rpc.Deferred(Echo) = null,
+
+    const Echo = t.TestMoreStuff.Methods.echo;
+    pub const partial = true;
+
+    pub fn echo(self: *EchoPipelineHold, call: rpc.Call(Echo)) rpc.Error!void {
+        const cap = try (try call.params()).get_cap();
+        try (try call.pipeline()).set_cap(cap);
+        call.set_pipeline();
+        try (try call.results()).set_cap(cap);
+        self.deferred = call.defer_return();
+    }
+};
+
+/// Holds the actor of its vat for 200 ms.
+const Sleeper = struct {
+    io: Io,
+
+    pub const partial = true;
+
+    pub fn foo(self: *Sleeper, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = call;
+        self.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    }
+};
+
+// Round 5 r5-13 F1: a pipeline client that had made calls was released,
+// and the `Return` resolving it to a local capability was applied before
+// the actor drained the drop. Its embargo then took a reference to a node
+// with none left, and the actor panicked. It revives the node instead.
+test "a released pipeline client resolving before its drop is drained" {
+    for (drivers) |driver| try test_released_pipeline_resolves(driver);
+}
+
+fn test_released_pipeline_resolves(driver: Driver) !void {
+    const io = testing.io;
+    var impl: EchoPipelineHold = .{};
+    var pair: Pair = undefined;
+    try pair.init(io, driver, rpc.Server.of(t.TestMoreStuff, &impl));
+    defer pair.deinit(io);
+    const vat = &pair.client.vat;
+    const client: t.TestMoreStuff.Client = .{ .raw = try vat.bootstrap(io, pair.client_session) };
+    defer client.raw.release(io);
+    var order: TestCallOrderImpl = .{};
+    const cap = try vat.local_client(io, rpc.Server.of(t.TestCallOrder, &order));
+    var echo_request = try client.echo(io);
+    try (try echo_request.params()).set_cap(.{ .raw = cap });
+    cap.release(io);
+    var echo = try echo_request.send(io);
+    defer echo.deinit(io);
+    const pipe = try echo.pipeline().get_cap(io);
+    // The call goes to the server and back along its pipeline, so it
+    // returns before the echo does.
+    var first = try call_sequence(io, pipe, 0);
+    try testing.expectEqual(0, try sequence_of(io, &first));
+    try settle(io, &pair, 1);
+    // A first call holds the actor and a second waits behind it, then the
+    // echo's `Return`: the client is released while the second runs, so
+    // the `Return` comes in the same batch, before the drop is drained.
+    var sleeper: Sleeper = .{ .io = io };
+    const slow: TestInterface.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &sleeper)),
+    };
+    defer slow.raw.release(io);
+    var a0 = try (try slow.foo(io)).send(io);
+    defer a0.deinit(io);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    var a1 = try (try slow.foo(io)).send(io);
+    defer a1.deinit(io);
+    var deferred = impl.deferred.?;
+    deferred.finish(io);
+    try io.sleep(.fromMilliseconds(250), .awake);
+    pipe.raw.release(io);
+    _ = try a0.wait(io);
+    _ = try a1.wait(io);
+    _ = try echo.wait(io);
+    try settle(io, &pair, 0);
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {
