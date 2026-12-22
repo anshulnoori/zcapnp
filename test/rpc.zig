@@ -8649,3 +8649,41 @@ fn test_parked_tail(driver: Driver) !void {
 test "frames behind a parked call stay unread" {
     for (drivers) |driver| try test_parked_tail(driver);
 }
+
+/// A request whose `send` fails stays the caller's: the usual `errdefer
+/// request.deinit` frees its slot, once.
+fn send_or_deinit(io: Io, client: TestInterface.Client) !void {
+    const request = try client.foo(io);
+    errdefer request.deinit(io);
+    var promise = try request.send(io);
+    promise.deinit(io);
+}
+
+test "a request whose send fails is freed once by its caller" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .calls_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var impl: DeferFoo = .{};
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    // Deferred calls take every promise: the next send waits for one.
+    var promises: [64]rpc.Promise(TestInterface.Methods.foo) = undefined;
+    const n = node.vat.promises.len;
+    for (promises[0..n]) |*p| p.* = try (try client.foo(io)).send(io);
+    while ((try node.vat.sync(io)).deferred < n) try io.sleep(.fromMilliseconds(1), .awake);
+    var sender = try io.concurrent(send_or_deinit, .{ io, client });
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expectError(error.Canceled, sender.cancel(io));
+    try testing.expectEqual(n, (try node.vat.sync(io)).slots);
+    try impl.finish_all(io);
+    for (promises[0..n]) |*p| {
+        _ = try p.wait(io);
+        p.deinit(io);
+    }
+}

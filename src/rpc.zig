@@ -235,6 +235,8 @@ pub fn Request(comptime M: type) type {
             return capnp.get_as(M.Params, try self.raw.content());
         }
 
+        /// Sends the call. When it fails, the request is still the
+        /// caller's to `deinit`, as before it was sent.
         pub fn send(self: Self, io: Io) Error!Promise(M) {
             return .{ .raw = try self.raw.send(io) };
         }
@@ -244,7 +246,8 @@ pub fn Request(comptime M: type) type {
         /// fit its window, or, for a server in this vat, when the call ends.
         /// The call goes on if the sender is canceled meanwhile. Fails when
         /// the call failed, or an earlier stream call through the same
-        /// capability did.
+        /// capability did. As with `send`, a request that could not be
+        /// sent is still the caller's.
         pub fn send_stream(self: Self, io: Io) Error!void {
             if (comptime !is_stream(M)) {
                 @compileError(M.name ++ " is not a `-> stream` method; use `send`");

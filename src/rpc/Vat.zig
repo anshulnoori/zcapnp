@@ -2665,10 +2665,8 @@ pub const RawRequest = struct {
         const vat = self.vat;
         assert(!self.actor);
         // One reference for the caller, one for the call until it is routed.
-        const p = vat.promise_new_user(io) catch |err| {
-            self.discard(io);
-            return err;
-        };
+        // Failing, the request stays the caller's, to discard.
+        const p = try vat.promise_new_user(io);
         vat.promise_ref(p);
         vat.promises[p].stream.sender = stream;
         vat.slots[self.slot].promise = vat.promise_handle(p);
