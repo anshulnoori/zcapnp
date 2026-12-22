@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"capnproto.org/go/capnp/v3"
+	"capnproto.org/go/capnp/v3/exc"
 	"capnproto.org/go/capnp/v3/flowcontrol"
 
 	test "zcapnp/interop/gen/test"
@@ -299,6 +300,9 @@ func expectBar(f interface {
 func fails(err error) error {
 	if err == nil {
 		return errors.New("call succeeded; it must fail")
+	}
+	if exc.TypeOf(err) != exc.Failed {
+		return fmt.Errorf("failed with %v, want type failed", err)
 	}
 	return nil
 }

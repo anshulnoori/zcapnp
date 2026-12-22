@@ -37,9 +37,13 @@ capnp::RemotePromise<test::TestCallOrder::GetCallSequenceResults> getCallSequenc
   return req.send();
 }
 
+// True when the promise fails with type FAILED: a dropped connection or a
+// wrong exception type is no pass.
 template <typename T>
 bool throws(kj::Promise<T>&& promise, kj::WaitScope& waitScope) {
-  return promise.then([](T&&) { return false; }, [](kj::Exception&&) { return true; })
+  return promise
+      .then([](T&&) { return false; },
+            [](kj::Exception&& e) { return e.getType() == kj::Exception::Type::FAILED; })
       .wait(waitScope);
 }
 
@@ -275,7 +279,9 @@ private:
 constexpr uint streamCount = 1000;
 
 bool streamThrows(kj::Promise<void>&& promise, kj::WaitScope& waitScope) {
-  return promise.then([]() { return false; }, [](kj::Exception&&) { return true; })
+  return promise
+      .then([]() { return false; },
+            [](kj::Exception&& e) { return e.getType() == kj::Exception::Type::FAILED; })
       .wait(waitScope);
 }
 
