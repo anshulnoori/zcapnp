@@ -3357,6 +3357,8 @@ pub const RawDeferred = struct {
     /// Hands the pipeline to the actor: see `CallContext.set_pipeline`.
     pub fn set_pipeline(self: *RawDeferred, io: Io) void {
         assert(self.ctx.pipeline_slot != none);
+        // The handle already ended its call: nothing is left to pipeline.
+        if (self.ctx.promise.index == none) return self.drop_pipeline(io);
         const slot = self.ctx.pipeline_slot;
         self.ctx.pipeline_slot = none;
         self.ctx.vat.post_uncancelable(io, .{ .pipeline = .{

@@ -12123,3 +12123,37 @@ test "a pipeline set through the handle of a deferred call whose method failed i
         try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
     }
 }
+
+const DeferHoldFoo = struct {
+    held: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *DeferHoldFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.held = call.defer_return();
+    }
+};
+
+test "a pipeline set through a handle after its finish is dropped" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var impl: DeferHoldFoo = .{};
+        const client: TestInterface.Client = .{
+            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+        };
+        defer client.raw.release(io);
+        const before = try vat.sync(io);
+        var promise = try send_now(try client.foo(io), io);
+        while ((try vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+        var d = impl.held.?;
+        d.finish(io);
+        _ = try promise.wait(io);
+        promise.deinit(io);
+        _ = try d.pipeline(io);
+        d.set_pipeline(io);
+        try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
+    }
+}
