@@ -11310,3 +11310,275 @@ test "a call a method posted before shutdown still settles" {
         relay.me.raw.release(io);
     }
 }
+
+/// Calls itself again from each call until `left` reaches zero, then sets
+/// `done`. Every call after the first is posted from a method, to `later`.
+const ChainCaller = struct {
+    io: Io,
+    me: TestInterface.Client = .{ .raw = .{} },
+    left: std.atomic.Value(u32) = .init(16),
+    done: std.atomic.Value(bool) = .init(false),
+
+    pub const partial = true;
+
+    pub fn foo(self: *ChainCaller, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        _ = call;
+        if (self.left.fetchSub(1, .monotonic) == 1) return self.done.store(true, .release);
+        const request = try self.me.foo(self.io);
+        var promise = request.send(self.io) catch |err| {
+            request.deinit(self.io);
+            return err;
+        };
+        promise.deinit(self.io);
+    }
+};
+
+// Kills L02 to L05: the drivers must not sleep, or spin without applying,
+// while `later` holds commands and nothing else posts to the inbox.
+test "a chain of method posts settles without other inbox traffic" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var node: Node = undefined;
+        var actors: Io.Group = .init;
+        try node.start(io, driver, Pair.options, &actors);
+        defer {
+            node.stop(io);
+            actors.cancel(io);
+            node.deinit();
+        }
+        var impl: ChainCaller = .{ .io = io };
+        impl.me = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+        defer impl.me.raw.release(io);
+        var first = try (try impl.me.foo(io)).send(io);
+        try wait_bounded(io, &first);
+        first.deinit(io);
+        // Nothing posts to the inbox from here on.
+        if (!try done_soon(io, &impl.done)) {
+            std.debug.print("{t}: chain stalled with {d} calls left\n", .{ driver, impl.left.load(.monotonic) });
+            return error.ChainStalled;
+        }
+    }
+}
+
+/// Answers every call at once with empty results.
+const EmptyAnswer = struct {
+    fn server(self: *EmptyAnswer) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        _ = ptr;
+        _ = ctx;
+    }
+};
+
+/// Sends a call to `inner`, makes a pipeline client on it while it is
+/// pending, and ends with a tail call to that client.
+const OtherPipelineTail = struct {
+    vat: *rpc.Vat,
+    inner: rpc.Client,
+    pending: ?rpc.Vat.RawPromise = null,
+    pipe: rpc.Client = .{},
+
+    fn server(self: *OtherPipelineTail) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *OtherPipelineTail = @ptrCast(@alignCast(ptr));
+        const io = self.vat.io;
+        const p = try (try self.vat.request_start(io, self.inner, 1, 0)).send(io);
+        self.pending = p;
+        self.pipe = try self.vat.pipeline_client(io, p.handle, .{});
+        ctx.tail_call(try ctx.tail_request(self.pipe, 1, 0));
+    }
+};
+
+// Kills E05: `deliver` links the pipeline for the tail call, then the
+// `.link` the method posted must skip it; linked twice, it trips
+// `pipeline_link`'s assertion.
+test "a tail call to a pipeline on another pending call settles" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var node: Node = undefined;
+        var actors: Io.Group = .init;
+        try node.start(io, driver, Pair.options, &actors);
+        defer {
+            node.stop(io);
+            actors.cancel(io);
+            node.deinit();
+        }
+        // An unresolved promise: the inner call stays pending until the
+        // `.link` the method posted has been applied.
+        const pr = try rpc.new_promise(TestInterface.Client, &node.vat);
+        const inner = pr.client.raw;
+        defer inner.release(io);
+        var impl: OtherPipelineTail = .{ .vat = &node.vat, .inner = inner };
+        const cap = try node.vat.local_client(io, impl.server());
+        defer cap.release(io);
+        var promise: struct { raw: rpc.Vat.RawPromise } = .{
+            .raw = try (try node.vat.request_start(io, cap, 1, 0)).send(io),
+        };
+        defer promise.raw.deinit(io);
+        defer impl.pipe.release(io);
+        defer if (impl.pending) |p| p.deinit(io);
+        _ = try node.vat.sync(io);
+        _ = try node.vat.sync(io);
+        pr.resolver.reject(io, .init(.failed, "probe"));
+        try wait_bounded(io, &promise);
+        _ = promise.raw.wait(io) catch {};
+    }
+}
+
+// Kills B01: a bootstrap waiting behind a call must not go out with that
+// call when one question frees: it would make calls_max + 1 questions.
+test "a bootstrap behind a waiting call waits for its own question" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var options = Pair.options;
+        options.sessions_max = 1;
+        options.calls_max = 2;
+        var raw: Raw = undefined;
+        try raw.init_options(io, driver, null, options);
+        defer raw.deinit(io);
+        var minter: Minter = undefined;
+        try minter.init(io);
+        defer minter.deinit();
+        const client: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+        defer client.raw.release(io);
+        try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+        var promises: [3]rpc.Promise(TestInterface.Methods.foo) = undefined;
+        var questions: [2]u32 = undefined;
+        for (&promises, 0..) |*p, i| {
+            p.* = try (try client.foo(io)).send(io);
+            if (i < 2) questions[i] = try raw.next_call();
+        }
+        // The third call waits for a question, and the bootstrap behind it.
+        const again: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+        defer again.raw.release(io);
+        const before = (try raw.node.vat.sync(io)).frames_sent;
+        try raw.send_return_caps(io, &minter, questions[0], &.{});
+        _ = try promises[0].wait(io);
+        promises[0].deinit(io);
+        const third = try raw.next_call();
+        const after = (try raw.node.vat.sync(io)).frames_sent;
+        // The third call and the first call's Finish; a Bootstrap too would
+        // be a third question.
+        if (after - before != 2) {
+            std.debug.print("{t}: {d} frames after one Return\n", .{ driver, after - before });
+            return error.TooManyQuestions;
+        }
+        try raw.send_return_caps(io, &minter, questions[1], &.{});
+        try raw.send_return_caps(io, &minter, third, &.{});
+        for (promises[1..]) |*p| {
+            _ = try p.wait(io);
+            p.deinit(io);
+        }
+        try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 1 });
+    }
+}
+
+/// Asks `local_server` about `target` from a method, and keeps the answer.
+const AskLocalServer = struct {
+    vat: *rpc.Vat,
+    target: rpc.Client,
+    outcome: ?(rpc.Error!?rpc.Server) = null,
+
+    fn server(self: *AskLocalServer) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        _ = ctx;
+        const self: *AskLocalServer = @ptrCast(@alignCast(ptr));
+        self.outcome = self.vat.local_server(self.vat.io, self.target);
+    }
+};
+
+// Kills X05: from a method, `local_server` on a promise not yet resolved
+// fails `Overloaded`, where a task would wait; it must not say "not local".
+test "local_server from a method on an unresolved promise fails Overloaded" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var node: Node = undefined;
+        var actors: Io.Group = .init;
+        try node.start(io, driver, Pair.options, &actors);
+        defer {
+            node.stop(io);
+            actors.cancel(io);
+            node.deinit();
+        }
+        const pr = try rpc.new_promise(TestInterface.Client, &node.vat);
+        defer pr.client.raw.release(io);
+        var impl: AskLocalServer = .{ .vat = &node.vat, .target = pr.client.raw };
+        const cap = try node.vat.local_client(io, impl.server());
+        defer cap.release(io);
+        var promise: struct { raw: rpc.Vat.RawPromise } = .{
+            .raw = try (try node.vat.request_start(io, cap, 1, 0)).send(io),
+        };
+        defer promise.raw.deinit(io);
+        try wait_bounded(io, &promise);
+        try testing.expectError(error.Overloaded, impl.outcome.?);
+        pr.resolver.reject(io, .init(.failed, "probe"));
+    }
+}
+
+// Kills R05: options too large for `u32` indexes fail `init` before it
+// allocates, not because an allocation of hundreds of GiB fails.
+test "options too large fail init before any allocation" {
+    const io = testing.io;
+    const too_large = [_]rpc.Options{
+        .{ .sessions_max = 58831, .calls_max = 10429 },
+        .{ .sessions_max = 1, .calls_max = 65535, .caps_per_message_max = 65535 },
+    };
+    for (too_large) |options| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        var vat: rpc.Vat = undefined;
+        try testing.expectError(error.OutOfMemory, vat.init(failing.allocator(), io, options));
+        try testing.expect(!failing.has_induced_failure);
+    }
+}
+
+// Kills S03: the same as "a peer's stream failure does not break a local
+// server it resolves to", with the Resolve before the failure, so the
+// window's call ends after its node already leads to the local server.
+test "a peer's stream failure after a resolve to a local server stays remote" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var options = Pair.options;
+        options.sessions_max = 2;
+        var sink: DeferFoo = .{ .hold = false };
+        var raw: Raw = undefined;
+        try raw.init_options(io, driver, rpc.Server.of(TestInterface, &sink), options);
+        defer raw.deinit(io);
+        var minter: Minter = undefined;
+        try minter.init(io);
+        defer minter.deinit();
+        const vat = &raw.node.vat;
+        const boot = try raw.bootstrap_export(io);
+        const client: Streaming.Client = .{ .raw = try vat.bootstrap(io, raw.session) };
+        defer client.raw.release(io);
+        try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_promise = 5 });
+        _ = try raw.sync(io, 0);
+        var request = try client.do_stream_i(io);
+        (try request.params()).set_i(1);
+        try request.send_stream(io);
+        const q = try raw.next_call();
+        try raw.send_resolve(io, 5, .{ .receiver_hosted = boot });
+        _ = try raw.sync(io, 0);
+        try send_return_exception(&raw, io, q);
+        _ = try raw.sync(io, 0);
+        try raw.send_call(io, &minter, .{ .question = 41, .target = boot, .interface_id = TestInterface.type_id, .method_id = TestInterface.Methods.foo.id });
+        var m = try raw.next_return(41);
+        defer m.deinit();
+        const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.results, ret.which());
+        const index = vat.bootstrap_client;
+        const local: TestInterface.Client = .{ .raw = .{ .vat = vat, .index = index, .generation = vat.clients[index].generation } };
+        var p = try (try local.raw.dup().request(io, TestInterface.Methods.foo)).send(io);
+        defer p.deinit(io);
+        local.raw.release(io);
+        _ = try p.wait(io);
+        try raw.send_finish(io, 41, false);
+    }
+}
