@@ -81,7 +81,7 @@ const Connection = struct {
     budget: u32 = 0,
     /// Frames were left for the next turn, which must not sleep.
     held_back: bool = false,
-    /// The peer closed, or a read failed.
+    /// The peer closed, a read failed, or the vat refused a frame.
     read_ended: bool = false,
     /// Watching for the peer to hang up while reading is held back.
     polling: bool = false,
@@ -508,8 +508,10 @@ fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void 
     if (res <= 0) {
         c.read_ended = true;
         driver.release_read_slot(c);
-        // What the vat queued, its `Abort` last, goes out first, as C++
-        // writes before it shuts the stream: `step` disconnects then.
+        // The vat ends the session once its parked frames are handled
+        // (`Vat.input_ended`). What it queued, its `Abort` last, goes out
+        // first, as C++ writes before it shuts the stream: `step`
+        // disconnects once the outbox closed.
         if (c.state == .open) driver.vat.apply(.{ .read_ended = session });
         return;
     }
@@ -609,7 +611,7 @@ fn release_tail(driver: *UringDriver, c: *Connection) void {
 fn refuse(driver: *UringDriver, c: *Connection, session: u16) void {
     driver.release_read_slot(c);
     c.read_ended = true;
-    // As after a failed read: the outbox, the `Abort` last, goes out first.
+    // The vat aborts now; the outbox, the `Abort` last, goes out first.
     driver.vat.apply(.{ .refused = session });
 }
 
