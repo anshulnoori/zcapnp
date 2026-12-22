@@ -1449,9 +1449,10 @@ pub fn apply(vat: *Vat, command: Command) void {
         .discard => |slot| vat.slot_unref(slot),
         .deferred_return => |d| vat.finish_deferred(d.promise.index, d.failed),
         .pipeline => |p| {
-            // A shutdown ahead of it may have failed and freed the call.
+            // A shutdown ahead of it, or the method failing after it
+            // deferred, may have ended and freed the call.
             const stale = vat.promises[p.promise.index].generation != p.promise.generation;
-            if (stale and vat.closed.load(.monotonic)) return vat.slot_unref(p.slot);
+            if (stale) return vat.slot_unref(p.slot);
             vat.check_promise(p.promise);
             vat.pipeline_start(p.promise.index, p.slot);
         },

@@ -12092,3 +12092,34 @@ fn test_deferred_end_keeps_next_tag(driver: Driver) !void {
 test "a deferred call's end leaves the next call on its promise held" {
     for (drivers) |driver| try test_deferred_end_keeps_next_tag(driver);
 }
+
+test "a pipeline set through the handle of a deferred call whose method failed is dropped" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var impl: WriteDeferFail = .{};
+        const client: TestInterface.Client = .{
+            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+        };
+        defer client.raw.release(io);
+        const before = try vat.sync(io);
+        var failed = try send_now(try client.foo(io), io);
+        try testing.expectError(error.Failed, failed.wait(io));
+        failed.deinit(io);
+        _ = try vat.sync(io);
+        var stale = impl.stale.?;
+        // The failed call's promise is free, so a new call may take it.
+        var other = try send_now(try client.foo(io), io);
+        try testing.expectError(error.Failed, other.wait(io));
+        _ = try vat.sync(io);
+        _ = try stale.pipeline(io);
+        stale.set_pipeline(io);
+        _ = try vat.sync(io);
+        stale.finish(io);
+        other.deinit(io);
+        impl.stale.?.finish(io);
+        try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
+    }
+}
