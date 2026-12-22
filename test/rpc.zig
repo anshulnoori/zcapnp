@@ -9106,6 +9106,42 @@ test "a request started inside a server method fails once the slots run out" {
     try testing.expectEqual(error.Overloaded, impl.failure.?);
 }
 
+fn start_foo(io: Io, client: TestInterface.Client) !void {
+    var request = try client.foo(io);
+    request.deinit(io);
+}
+
+// Outside a server method, a request waits for a slot to be free, where
+// one started inside a method fails at once: only the actor frees slots,
+// and a task may wait for it.
+test "a request started outside a server method waits for a slot" {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, .io, .{ .sessions_max = 1, .calls_max = 1, .message_bytes_max = 16 * 1024 }, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    const client: TestInterface.Client = .{ .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    const vat = &node.vat;
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    // The actor spills the slots it holds at the end of each batch.
+    for (0..2) |_| {
+        _ = try vat.sync(io);
+        while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    }
+    var started = try io.concurrent(start_foo, .{ io, client });
+    try io.sleep(.fromMilliseconds(20), .awake);
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    try started.await(io);
+}
+
 /// Counts the bytes an allocator has out, at most.
 const PeakCounter = struct {
     child: std.mem.Allocator,

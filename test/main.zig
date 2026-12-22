@@ -1078,6 +1078,15 @@ test "canonicalize refuses a capability" {
     try testing.expect(!try mr.is_canonical(gpa));
 }
 
+// a capability pointer counts as its word alone: C++ `totalSize` counts
+// capabilities apart from words.
+test "total_size counts a capability as its pointer alone" {
+    var words = [_]u64{ struct_ptr(0, 0, 1), 3 };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    try testing.expectEqual(1, try capnp.total_size(mr.root()));
+}
+
 // a list of primitives read as a list of structs takes a level for
 // its elements, as C++ getStructElement does.
 test "a primitive list read as structs at the nesting limit fails" {
