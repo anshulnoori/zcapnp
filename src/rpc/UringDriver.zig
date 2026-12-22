@@ -142,7 +142,10 @@ const Layer = struct {
 };
 
 /// Prepares the driver for `vat`, which must not be running on another
-/// driver. Call `run` next, on the thread that will run the vat.
+/// driver. Call `run` next, on the thread that will run the vat. `gpa`
+/// must be thread-safe: a connection over WebSocket or TLS allocates its
+/// state from the task that attaches it, and its write buffer from the
+/// loop.
 pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
     const connections = try gpa.alloc(Connection, vat.options.sessions_max);
     errdefer gpa.free(connections);
