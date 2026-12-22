@@ -12494,6 +12494,24 @@ test "a client and a server complete the handshake" {
     try testing.expectError(error.HandshakeFailed, ws.read_response(&other_in, ws.client_key(@splat(0))));
 }
 
+test "a client refuses an answer of another status or with a header twice, as C++" {
+    const key = ws.client_key("the sample nonce".*);
+    const accept = "Sec-WebSocket-Accept: " ++ ws.accept_key(&key) ++ "\r\n";
+    const answers = [_][]const u8{
+        "HTTP/1.1 1010 Switching Protocols\r\nUpgrade: websocket\r\n" ++ accept ++ "\r\n",
+        // C++ joins the two values, which then match nothing.
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n" ++ accept ++ "\r\n",
+        "HTTP/1.1 101\r\nUpgrade: websocket\r\nUpgrade: websocket\r\n" ++ accept ++ "\r\n",
+    };
+    for (answers) |answer| {
+        var in: Io.Reader = .fixed(answer);
+        try testing.expectError(error.HandshakeFailed, ws.read_response(&in, key));
+    }
+    var in: Io.Reader = .fixed("HTTP/1.1 101\r\nUpgrade: websocket\r\n" ++ accept ++ "\r\n");
+    try ws.read_response(&in, key);
+}
+
 test "calls run over WebSocket" {
     // Tests of a `Pair` alone, which `Driver.websocket` joins over
     // WebSocket.

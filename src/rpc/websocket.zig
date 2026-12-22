@@ -69,13 +69,18 @@ pub fn write_request(
     );
 }
 
-/// Reads the server's answer to the request that sent `key`.
+/// Reads the server's answer to the request that sent `key`. As C++'s
+/// client, it needs status 101, and `Upgrade` and `Sec-WebSocket-Accept`
+/// each once: C++ joins a repeated header's values, which then match
+/// nothing.
 pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
     const status = try take_line(in);
-    if (!std.mem.startsWith(u8, status, "HTTP/1.1 101")) return error.HandshakeFailed;
+    const code = "HTTP/1.1 101";
+    if (!std.mem.startsWith(u8, status, code)) return error.HandshakeFailed;
+    if (status.len > code.len and status[code.len] != ' ') return error.HandshakeFailed;
     const expected = accept_key(&key);
-    var accepted = false;
-    var upgraded = false;
+    var accepted: ?bool = null;
+    var upgraded: ?bool = null;
     while (true) {
         const line = try take_line(in);
         if (line.len == 0) break;
@@ -83,12 +88,14 @@ pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
         const name = line[0..colon];
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "sec-websocket-accept")) {
+            if (accepted != null) return error.HandshakeFailed;
             accepted = std.mem.eql(u8, value, &expected);
         } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            if (upgraded != null) return error.HandshakeFailed;
             upgraded = std.ascii.eqlIgnoreCase(value, "websocket");
         }
     }
-    if (!accepted or !upgraded) return error.HandshakeFailed;
+    if (accepted != true or upgraded != true) return error.HandshakeFailed;
 }
 
 /// Accepts a WebSocket as its server: reads the upgrade request and
