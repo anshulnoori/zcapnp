@@ -156,7 +156,8 @@ waits take no message buffer, and at most `(sessions_max + 1) * calls_max`
 wait at once.
 
 Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
-`concurrent`. On Linux, `rpc.UringDriver` runs the actor and every
+`concurrent` and runs each task on its own thread, as `std.Io.Threaded`
+does: a server method is known by a thread-local. On Linux, `rpc.UringDriver` runs the actor and every
 connection on one io_uring: reads land in registered message buffers and are
 parsed in place, and writes go out in batches. When the buffers exceed the
 memory-lock limit or 1 GiB, it falls back to plain reads and writes.
@@ -222,7 +223,10 @@ generator's own bindings and checks they are unchanged, runs the tests, has
 the C++ `capnp decode` read messages this library wrote, and builds a static
 musl binary. `test/rpc.zig` ports tests from the C++ implementation's
 `rpc-test.c++` and runs each on both drivers. `test/interop/run.sh` runs the
-calculator and the test peer against the C++ ones. `test/conformance` holds capnproto v1.1.0's `test.capnp` and test
+calculator and the test peer against the C++ ones, and `test/interop/go.sh`
+runs the test peer against go-capnp's (`nix build
+.#checks.<system>.zcapnp-interop-go` in the flake). `test/conformance`
+holds capnproto v1.1.0's `test.capnp` and test
 messages, under their MIT license, and `test/interop/calculator.capnp` is
 the C++ sample's schema, under the same license.
 

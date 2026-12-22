@@ -505,7 +505,8 @@ pub fn Deferred(comptime M: type) type {
         }
 
         /// Ends the call with `request`, from `Client.request`, as
-        /// `Call.tail_call` does.
+        /// `Call.tail_call` does: no results may have been written, through
+        /// the handle or before `defer_return`.
         pub fn tail_call(self: *Self, io: Io, request: anytype) void {
             comptime check_tail(M, @TypeOf(request).Method);
             self.raw.tail_call(io, request.raw);
