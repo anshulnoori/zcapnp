@@ -12793,15 +12793,18 @@ fn test_ws_refuses_text(driver: Driver) !void {
     try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
     defer peer.deinit(io);
     try peer.send(io, true, .text, "hello");
-    // The stream ends as if the peer hung up: the message is not one too
-    // large, on either driver.
+    // The connection fails as C++'s `WebSocketMessageStream` fails it.
     const opcode, const payload = try peer.next();
     try testing.expectEqual(ws.Opcode.binary, opcode);
     var in: Io.Reader = .fixed(payload);
     var abort = try capnp.read_message(testing.allocator, &in, .{});
     defer abort.deinit();
-    const reason = try (try (try abort.get_root(rpc.wire.Message)).get_abort()).get_reason();
-    try testing.expectEqualStrings("disconnected", reason);
+    const exception = try (try abort.get_root(rpc.wire.Message)).get_abort();
+    try testing.expectEqual(.failed, exception.get_type());
+    try testing.expectEqualStrings(
+        "Unexpected websocket text message; expected only binary messages.",
+        try exception.get_reason(),
+    );
     try testing.expect(try peer.closed());
 }
 

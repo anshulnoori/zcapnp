@@ -167,6 +167,7 @@ fn read_loop(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!void {
             vat.slots_free.put(io, slot);
             if (link.canceled(err)) return error.Canceled;
             if (err == error.Refused) vat.post_uncancelable(io, .{ .refused = session });
+            if (err == error.Text) vat.post_uncancelable(io, .{ .refused_text = session });
             return;
         };
         vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch |err| {
@@ -234,7 +235,7 @@ fn read_frame(vat: *Vat, io: Io, link: *Link, slot: u32) !void {
 /// Reads one WebSocket message, which holds one framed message, into a
 /// slot's buffer, answering pings on the way. Bytes past the frame are
 /// ignored, as by C++'s `FlatArrayMessageReader`; a close ends the stream,
-/// and a text message is refused, as in C++.
+/// and a text message fails the connection, as in C++.
 fn read_message(vat: *Vat, io: Io, link: *Link, role: websocket.Role, slot: u32) !void {
     const r = link.in;
     const bytes = vat.slot_bytes(slot);
@@ -262,7 +263,7 @@ fn read_message(vat: *Vat, io: Io, link: *Link, role: websocket.Role, slot: u32)
             .close => return error.EndOfStream,
             .binary => if (started) return error.ProtocolError,
             .continuation => if (!started) return error.ProtocolError,
-            .text => return error.ProtocolError,
+            .text => return error.Text,
             _ => unreachable,
         }
         started = true;

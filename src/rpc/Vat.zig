@@ -905,6 +905,9 @@ pub const Command = union(enum) {
     /// The peer sent a frame the vat refuses to read: see `frame_bytes`.
     /// The driver reads no more, and stops writing once the `Abort` is out.
     refused: u16,
+    /// The peer sent a WebSocket text message, which C++'s
+    /// `WebSocketMessageStream` fails on: as `refused`.
+    refused_text: u16,
     /// The driver is done with the session: every slot it wrote is back.
     closed: u16,
     /// Stop: closes every outbox, so writers end, and then the inbox.
@@ -1477,6 +1480,10 @@ pub fn apply(vat: *Vat, command: Command) void {
         .refused => |session| vat.end_session(session, .init(
             .failed,
             "message too large or with too many segments",
+        )),
+        .refused_text => |session| vat.end_session(session, .init(
+            .failed,
+            "Unexpected websocket text message; expected only binary messages.",
         )),
         .closed => |session| vat.free_session(session),
         .shutdown => vat.shutdown(),

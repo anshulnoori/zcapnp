@@ -677,7 +677,7 @@ fn deliver_frames(driver: *UringDriver, c: *Connection, session: u16) void {
         }
         const bytes = vat.slot_bytes(c.read_slot);
         const size = (vat.frame_bytes(bytes[0..c.read_bytes]) catch {
-            return driver.refuse(c, session);
+            return driver.refuse(c, .{ .refused = session });
         }) orelse return;
         if (size > c.read_bytes) return;
         // Part of the next frame came with this one: keep the buffer, and
@@ -742,11 +742,11 @@ fn release_tail(driver: *UringDriver, c: *Connection) void {
 }
 
 /// The peer sent a frame this vat will not read: ends the connection.
-fn refuse(driver: *UringDriver, c: *Connection, session: u16) void {
+fn refuse(driver: *UringDriver, c: *Connection, command: Vat.Command) void {
     driver.release_read_slot(c);
     c.read_ended = true;
     // The vat aborts now; the outbox, the `Abort` last, goes out first.
-    driver.vat.apply(.{ .refused = session });
+    driver.vat.apply(command);
 }
 
 fn release_read_slot(driver: *UringDriver, c: *Connection) void {
@@ -799,10 +799,12 @@ fn decode(driver: *UringDriver, c: *Connection, layer: *Layer, session: u16) voi
             driver.take_ws(c, layer, role, session)
         else
             driver.take_frame(c, session, link.in.buffered());
-        // As the std.Io driver: only a message too large is refused, and a
-        // stream that breaks otherwise ends as if the peer hung up.
+        // As the std.Io driver: only a message too large or a text message
+        // is refused, and a stream that breaks otherwise ends as if the peer
+        // hung up.
         const used = step_result catch |err| switch (err) {
-            error.Refused => return driver.refuse(c, session),
+            error.Refused => return driver.refuse(c, .{ .refused = session }),
+            error.Text => return driver.refuse(c, .{ .refused_text = session }),
             else => return driver.ended(c, session),
         } orelse break;
         link.in.toss(used);
@@ -924,7 +926,7 @@ fn take_ws(
                 .close => return error.EndOfStream,
                 .binary => if (layer.ws_started) return error.ProtocolError,
                 .continuation => if (!layer.ws_started) return error.ProtocolError,
-                .text => return error.ProtocolError,
+                .text => return error.Text,
                 _ => unreachable,
             }
             layer.ws_started = true;
