@@ -121,10 +121,16 @@ pub fn read_packed_message(
     return msg;
 }
 
+/// Reads the plain encoding. `started` is set once a byte of the message
+/// was read: an end before that is clean. Neither source peeks, so `r` may
+/// have no buffer.
 const Plain = struct {
     r: *Io.Reader,
+    started: bool = false,
     fn read_all(p: *Plain, dst: []u8) Io.Reader.Error!void {
-        return p.r.readSliceAll(dst);
+        const n = try p.r.readSliceShort(dst);
+        p.started = p.started or n > 0;
+        if (n < dst.len) return error.EndOfStream;
     }
 };
 
@@ -135,9 +141,8 @@ fn read_framed(
     options: layout.ReaderOptions,
 ) ReadAllocError!Message {
     // Nothing left is a clean end; an end after the first byte is not.
-    _ = try src.r.peekByte();
     return read_frame_started(allocator, src, options) catch |err| switch (err) {
-        error.EndOfStream => error.TruncatedMessage,
+        error.EndOfStream => if (src.started) error.TruncatedMessage else error.EndOfStream,
         else => |e| e,
     };
 }
@@ -276,6 +281,16 @@ const Unpacker = struct {
     zero_words: u8 = 0,
     /// Verbatim words still to copy from the last 0xff tag's run.
     raw_words: u8 = 0,
+    /// Whether a byte of the message was read: see `Plain`.
+    started: bool = false,
+
+    /// One byte, through the buffer when `r` has one.
+    fn take(u: *Unpacker) Io.Reader.Error!u8 {
+        if (u.r.buffer.len > 0) return u.r.takeByte();
+        var byte: [1]u8 = undefined;
+        try u.r.readSliceAll(&byte);
+        return byte[0];
+    }
 
     fn read_all(u: *Unpacker, dst: []u8) Io.Reader.Error!void {
         assert(dst.len % word_bytes == 0);
@@ -291,7 +306,8 @@ const Unpacker = struct {
                 u.raw_words -= @intCast(n);
                 i += n * word_bytes;
             } else {
-                const tag = try u.r.takeByte();
+                const tag = try u.take();
+                u.started = true;
                 const word = dst[i..][0..word_bytes];
                 const buffered = u.r.buffered();
                 if (buffered.len >= word_bytes) {
@@ -304,10 +320,10 @@ const Unpacker = struct {
                     }
                     u.r.toss(n);
                 } else for (word, 0..) |*b, bit| {
-                    b.* = if (tag >> @intCast(bit) & 1 == 1) try u.r.takeByte() else 0;
+                    b.* = if (tag >> @intCast(bit) & 1 == 1) try u.take() else 0;
                 }
-                if (tag == 0) u.zero_words = try u.r.takeByte();
-                if (tag == 0xff) u.raw_words = try u.r.takeByte();
+                if (tag == 0) u.zero_words = try u.take();
+                if (tag == 0xff) u.raw_words = try u.take();
                 i += word_bytes;
             }
         }

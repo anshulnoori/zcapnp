@@ -1190,6 +1190,60 @@ test "framing: a stream cut inside a message is truncated" {
     }
 }
 
+/// Bytes from memory through a reader with no buffer, as a socket's
+/// `reader(io, &.{})` gives.
+const Unbuffered = struct {
+    bytes: []const u8,
+    interface: std.Io.Reader = .{
+        .vtable = &.{ .stream = stream },
+        .buffer = &.{},
+        .seek = 0,
+        .end = 0,
+    },
+
+    fn stream(
+        r: *std.Io.Reader,
+        w: *std.Io.Writer,
+        limit: std.Io.Limit,
+    ) std.Io.Reader.StreamError!usize {
+        const self: *Unbuffered = @fieldParentPtr("interface", r);
+        if (self.bytes.len == 0) return error.EndOfStream;
+        const n = try w.write(self.bytes[0..limit.minInt(self.bytes.len)]);
+        self.bytes = self.bytes[n..];
+        return n;
+    }
+};
+
+// Gemini M6: reading a message peeked at its first byte, and unpacking took
+// bytes one at a time, both through the reader's buffer: a reader without
+// one, which `read_message` takes, tripped an assertion.
+test "framing: a reader without a buffer reads messages in either encoding" {
+    var mb = try capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    (try mb.init_root(ani.Hlc)).set_counter(7);
+    var plain: std.Io.Writer.Allocating = .init(gpa);
+    defer plain.deinit();
+    var packed_out: std.Io.Writer.Allocating = .init(gpa);
+    defer packed_out.deinit();
+    for (0..2) |_| {
+        try capnp.write_message(&plain.writer, &mb);
+        try capnp.write_packed_message(&packed_out.writer, &mb);
+    }
+    const Read = *const @TypeOf(capnp.read_message);
+    const read = [_]Read{ &capnp.read_message, &capnp.read_packed_message };
+    for (read, [_][]const u8{ plain.written(), packed_out.written() }) |read_one, bytes| {
+        var r: Unbuffered = .{ .bytes = bytes };
+        for (0..2) |_| {
+            var msg = try read_one(gpa, &r.interface, .{});
+            defer msg.deinit();
+            try testing.expectEqual(7, (try msg.get_root(ani.Hlc)).get_counter());
+        }
+        try testing.expectError(error.EndOfStream, read_one(gpa, &r.interface, .{}));
+        r = .{ .bytes = bytes[0 .. bytes.len / 2 - 1] };
+        try testing.expectError(error.TruncatedMessage, read_one(gpa, &r.interface, .{}));
+    }
+}
+
 // A message builder keeps its state on the heap: one moved, or copied
 // into a list that grows, while builders made from it are in use still
 // builds the message they point into.
