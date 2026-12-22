@@ -163,10 +163,28 @@ connection on one io_uring: reads land in registered message buffers and are
 parsed in place, and writes go out in batches. When the buffers exceed the
 memory-lock limit or 1 GiB, it falls back to plain reads and writes.
 
+`rpc.IoDriver.attach_over` runs a connection over the transports the C++
+reference offers besides TCP. With `.websocket`, each message travels as one
+binary WebSocket message, as capnp's `WebSocketMessageStream` sends it, in
+either role. With `.tls`, the connection runs over TLS 1.2 or 1.3, as kj's
+`TlsContext` wraps a stream, but only as the client: Zig's std library has
+no TLS server. Both together give WebSocket over TLS.
+
+```zig
+_ = try rpc.IoDriver.attach_over(&vat, io, &group, stream, .{
+    .tls = .{
+        .host = .{ .explicit = "example.com" },
+        .ca = .{ .bundle = .{ .gpa = gpa, .io = io, .lock = &lock, .bundle = &bundle } },
+    },
+    .websocket = .{ .client = .{ .host = "example.com", .path = "/rpc" } },
+});
+```
+
 `test/interop` ports the C++ calculator sample, server and client, and a
 test peer that serves and calls the C++ `test-util.c++` interfaces through
 `rpc-test.c++` scenarios. `nix build .#checks.<system>.zcapnp-interop` runs
-both against their C++ counterparts in every pairing.
+both against their C++ counterparts in every pairing, and the test peer over
+WebSocket, TLS, and WebSocket over TLS too.
 
 ## Untrusted input
 

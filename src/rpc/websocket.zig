@@ -1,0 +1,199 @@
+//! WebSocket framing (RFC 6455) for RPC, as C++'s `WebSocketMessageStream`
+//! does it: each message is one binary WebSocket message, a close ends the
+//! stream, and a text message is an error.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Io = std.Io;
+
+pub const Role = enum { client, server };
+
+pub const Opcode = enum(u4) {
+    continuation = 0x0,
+    text = 0x1,
+    binary = 0x2,
+    close = 0x8,
+    ping = 0x9,
+    pong = 0xa,
+    _,
+};
+
+pub const Header = struct {
+    fin: bool,
+    opcode: Opcode,
+    mask: ?[4]u8,
+    len: u64,
+};
+
+/// Control frames carry at most this much (RFC 6455 5.5).
+pub const control_bytes_max = 125;
+
+/// The largest frame header: 2 bytes, a 64-bit length and a mask.
+pub const header_bytes_max = 2 + 8 + 4;
+
+const accept_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+pub const HandshakeError = error{HandshakeFailed} || Io.Reader.Error || Io.Writer.Error;
+
+/// The `Sec-WebSocket-Accept` value for a `Sec-WebSocket-Key`.
+pub fn accept_key(key: []const u8) [28]u8 {
+    var sha1 = std.crypto.hash.Sha1.init(.{});
+    sha1.update(key);
+    sha1.update(accept_guid);
+    var digest: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    sha1.final(&digest);
+    var out: [28]u8 = undefined;
+    assert(std.base64.standard.Encoder.encode(&out, &digest).len == out.len);
+    return out;
+}
+
+/// The `Sec-WebSocket-Key` a client sends, from 16 random bytes.
+pub fn client_key(nonce: [16]u8) [24]u8 {
+    var key: [24]u8 = undefined;
+    assert(std.base64.standard.Encoder.encode(&key, &nonce).len == key.len);
+    return key;
+}
+
+/// Writes a client's upgrade request for `path` on `host`, which the
+/// caller flushes through every layer below.
+pub fn write_request(
+    out: *Io.Writer,
+    host: []const u8,
+    path: []const u8,
+    key: [24]u8,
+) Io.Writer.Error!void {
+    try out.print(
+        "GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        .{ path, host, key },
+    );
+}
+
+/// Reads the server's answer to the request that sent `key`.
+pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
+    const status = try take_line(in);
+    if (!std.mem.startsWith(u8, status, "HTTP/1.1 101")) return error.HandshakeFailed;
+    const expected = accept_key(&key);
+    var accepted = false;
+    var upgraded = false;
+    while (true) {
+        const line = try take_line(in);
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.HandshakeFailed;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "sec-websocket-accept")) {
+            accepted = std.mem.eql(u8, value, &expected);
+        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            upgraded = std.ascii.eqlIgnoreCase(value, "websocket");
+        }
+    }
+    if (!accepted or !upgraded) return error.HandshakeFailed;
+}
+
+/// Accepts a WebSocket as its server: reads the upgrade request and
+/// writes its answer, which the caller flushes through every layer below.
+/// Any path is accepted.
+pub fn accept(in: *Io.Reader, out: *Io.Writer) HandshakeError!void {
+    var server: std.http.Server = .init(in, out);
+    var request = server.receiveHead() catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        else => return error.HandshakeFailed,
+    };
+    const key = switch (request.upgradeRequested()) {
+        .websocket => |key| key orelse return error.HandshakeFailed,
+        .other, .none => return error.HandshakeFailed,
+    };
+    _ = request.respondWebSocket(.{ .key = key }) catch |err| switch (err) {
+        error.WriteFailed => return error.WriteFailed,
+        else => return error.HandshakeFailed,
+    };
+}
+
+/// One line of an HTTP head, without its line ending.
+fn take_line(in: *Io.Reader) HandshakeError![]const u8 {
+    const line = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.EndOfStream, error.StreamTooLong => return error.HandshakeFailed,
+    };
+    return std.mem.trimEnd(u8, line, "\r\n");
+}
+
+pub const FrameError = error{ProtocolError} || Io.Reader.Error;
+
+/// Reads a frame's header. A peer of `role` must mask what it sends to a
+/// server and must not mask what it sends to a client.
+pub fn read_header(in: *Io.Reader, role: Role) FrameError!Header {
+    const head = try in.takeArray(2);
+    const masked = head[1] & 0x80 != 0;
+    if (head[0] & 0x70 != 0) return error.ProtocolError; // No extension was agreed.
+    if (masked != (role == .server)) return error.ProtocolError;
+    var header: Header = .{
+        .fin = head[0] & 0x80 != 0,
+        .opcode = @fromBackingInt(@intCast(@as(u4, @truncate(head[0])))),
+        .mask = null,
+        .len = head[1] & 0x7f,
+    };
+    switch (header.len) {
+        126 => header.len = try in.takeInt(u16, .big),
+        127 => {
+            header.len = try in.takeInt(u64, .big);
+            if (header.len >> 63 != 0) return error.ProtocolError;
+        },
+        else => {},
+    }
+    if (masked) header.mask = (try in.takeArray(4)).*;
+    switch (header.opcode) {
+        .close, .ping, .pong => if (!header.fin or header.len > control_bytes_max)
+            return error.ProtocolError,
+        .continuation, .text, .binary => {},
+        _ => return error.ProtocolError,
+    }
+    return header;
+}
+
+/// Unmasks (or masks) `bytes`, which start `offset` bytes into a payload.
+pub fn apply_mask(bytes: []u8, mask: [4]u8, offset: u64) void {
+    for (bytes, 0..) |*b, i| b.* ^= mask[@intCast((offset + i) % 4)];
+}
+
+/// Writes one whole frame. A client masks it with `mask`; a server passes
+/// null.
+pub fn write_frame(
+    out: *Io.Writer,
+    opcode: Opcode,
+    payload: []const u8,
+    mask: ?[4]u8,
+) Io.Writer.Error!void {
+    var header: [header_bytes_max]u8 = undefined;
+    header[0] = 0x80 | @as(u8, @backingInt(opcode));
+    const mask_bit: u8 = if (mask != null) 0x80 else 0;
+    var len: usize = 2;
+    if (payload.len < 126) {
+        header[1] = mask_bit | @as(u8, @intCast(payload.len));
+    } else if (payload.len <= std.math.maxInt(u16)) {
+        header[1] = mask_bit | 126;
+        std.mem.writeInt(u16, header[2..4], @intCast(payload.len), .big);
+        len = 4;
+    } else {
+        header[1] = mask_bit | 127;
+        std.mem.writeInt(u64, header[2..10], payload.len, .big);
+        len = 10;
+    }
+    const m = mask orelse {
+        try out.writeAll(header[0..len]);
+        return out.writeAll(payload);
+    };
+    header[len..][0..4].* = m;
+    try out.writeAll(header[0 .. len + 4]);
+    // Masked through the writer's buffer, so the payload is copied once.
+    var done: usize = 0;
+    while (done < payload.len) {
+        const dest = try out.writableSliceGreedy(1);
+        const n = @min(dest.len, payload.len - done);
+        @memcpy(dest[0..n], payload[done..][0..n]);
+        apply_mask(dest[0..n], m, done);
+        out.advance(n);
+        done += n;
+    }
+}

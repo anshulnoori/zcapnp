@@ -20,7 +20,9 @@ const t = @import("test_schema");
 const TestInterface = t.TestInterface;
 
 /// What runs a vat in a test: the `std.Io` driver, or the io_uring one.
-const Driver = enum { io, uring };
+/// `websocket` is the `std.Io` driver with a `Pair`'s connection over
+/// WebSocket, which tests of a `Pair` alone run on too.
+const Driver = enum { io, uring, websocket };
 
 /// Every test runs once on each driver, with both vats on the same one.
 const drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .io, .uring } else &.{.io};
@@ -36,7 +38,7 @@ const Node = struct {
         try node.vat.init(testing.allocator, io, options);
         errdefer node.vat.deinit();
         switch (driver) {
-            .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+            .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
             .uring => if (builtin.os.tag == .linux) {
                 try node.uring.init(&node.vat, testing.allocator);
                 errdefer node.uring.deinit();
@@ -52,6 +54,7 @@ const Node = struct {
     fn attach(node: *Node, io: Io, connections: *Io.Group, stream: Io.net.Stream) !u16 {
         return switch (node.driver) {
             .io => rpc.IoDriver.attach(&node.vat, io, connections, stream),
+            .websocket => unreachable,
             .uring => if (builtin.os.tag == .linux) node.uring.attach(io, stream) else unreachable,
         };
     }
@@ -122,6 +125,14 @@ const Pair = struct {
         // Otherwise the actors run on after the test's frame is gone.
         errdefer pair.deinit(io);
         const a, const b = try loopback(io);
+        if (driver == .websocket) {
+            const over = rpc.IoDriver.attach_over;
+            const server: rpc.IoDriver.Transport = .{ .websocket = .server };
+            const client: rpc.IoDriver.Transport = .{ .websocket = .{ .client = .{ .host = "localhost" } } };
+            pair.server_session = try over(&pair.server.vat, io, &pair.connections, b, server);
+            pair.client_session = try over(&pair.client.vat, io, &pair.connections, a, client);
+            return;
+        }
         pair.server_session = try pair.server.attach(io, &pair.connections, b);
         pair.client_session = try pair.client.attach(io, &pair.connections, a);
     }
@@ -4736,7 +4747,7 @@ fn test_callback_stall_ends_with_shutdown(driver: Driver) !void {
     defer r.deinit(io);
     try stall_on_callbacks(io, &r);
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&r.raw.node.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&r.raw.node.vat, io),
         .uring => r.raw.node.stop(io),
     }
     try r.raw.actors.await(io);
@@ -6144,7 +6155,7 @@ fn test_shutdown_ends_waits(driver: Driver) !void {
     defer promise.deinit(io);
     while ((try pair.server.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&pair.server.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&pair.server.vat, io),
         .uring => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
     }
     var done: std.atomic.Value(bool) = .init(false);
@@ -6169,7 +6180,7 @@ fn test_send_after_shutdown(driver: Driver) !void {
     defer pair.deinit(io);
     defer impl.deinit();
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&pair.client.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&pair.client.vat, io),
         .uring => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
     }
     // Until the actor applied it.
@@ -6848,7 +6859,7 @@ fn test_shutdown_fails_deferred_local_call(driver: Driver) !void {
     defer promise.deinit(io);
     while ((try pair.client.vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&pair.client.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&pair.client.vat, io),
         .uring => if (builtin.os.tag == .linux) pair.client.uring.shutdown(io) else unreachable,
     }
     var failed: std.atomic.Value(bool) = .init(false);
@@ -7678,7 +7689,7 @@ fn test_defer_then_fail(driver: Driver) !void {
     try testing.expectEqual(0, (try pair.server.vat.sync(io)).deferred);
     // The server vat shuts down while the client still holds the promise.
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&pair.server.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&pair.server.vat, io),
         .uring => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
     }
     try testing.expectEqual(1, impl.calls);
@@ -7907,14 +7918,14 @@ fn test_local_call_after_shutdown(driver: Driver) !void {
     defer client.raw.release(io);
     // The actor has not started: it applies the shutdown, then the call.
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&node.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&node.vat, io),
         .uring => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
     }
     var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
-        .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
         .uring => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
     }
     try actors.await(io);
@@ -7942,7 +7953,7 @@ fn test_attach_racing_shutdown(driver: Driver) !void {
     defer connections.cancel(io);
     // The actor has not started: it applies the shutdown, then the open.
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&node.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&node.vat, io),
         .uring => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
     }
     const session = node.attach(io, &connections, b) catch |err| {
@@ -7956,7 +7967,7 @@ fn test_attach_racing_shutdown(driver: Driver) !void {
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
-        .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
         .uring => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
     }
     try actors.await(io);
@@ -8026,7 +8037,7 @@ fn test_local_promise_call_after_shutdown(driver: Driver) !void {
     if (driver == .uring) if (builtin.os.tag == .linux) try node.uring.init(&node.vat, testing.allocator) else unreachable;
     defer node.deinit();
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&node.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&node.vat, io),
         .uring => if (builtin.os.tag == .linux) node.uring.shutdown(io) else unreachable,
     }
     const p = try rpc.new_promise(TestInterface.Client, &node.vat);
@@ -8035,7 +8046,7 @@ fn test_local_promise_call_after_shutdown(driver: Driver) !void {
     defer promise.deinit(io);
     var actors: Io.Group = .init;
     switch (driver) {
-        .io => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
+        .io, .websocket => try actors.concurrent(io, rpc.IoDriver.run, .{&node.vat}),
         .uring => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
     }
     try actors.await(io);
@@ -10157,7 +10168,7 @@ fn test_shutdown_after_abort(driver: Driver) !void {
     }
     var done: std.atomic.Value(bool) = .init(false);
     const group = switch (driver) {
-        .io => group: {
+        .io, .websocket => group: {
             rpc.IoDriver.shutdown(vat, io);
             break :group &raw.connections;
         },
@@ -10204,7 +10215,7 @@ fn test_attach_after_shutdown(driver: Driver) !void {
     var first = try raw.next_return(0);
     first.deinit();
     switch (driver) {
-        .io => rpc.IoDriver.shutdown(&raw.node.vat, io),
+        .io, .websocket => rpc.IoDriver.shutdown(&raw.node.vat, io),
         .uring => raw.node.stop(io),
     }
     // The peer sees the vat's end.
@@ -10944,7 +10955,7 @@ fn test_attach_or_refuse(driver: Driver) !void {
     const c, const d = try loopback(io);
     defer c.close(io);
     const refused = switch (driver) {
-        .io => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, d),
+        .io, .websocket => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, d, .{}),
         .uring => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, d) else unreachable,
     };
     try testing.expectError(error.Overloaded, refused);
@@ -10955,7 +10966,7 @@ fn test_attach_or_refuse(driver: Driver) !void {
         const e, const f = try loopback(io);
         defer e.close(io);
         const attached = switch (driver) {
-            .io => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, f),
+            .io, .websocket => rpc.IoDriver.attach_or_refuse(&node.vat, io, &connections, f, .{}),
             .uring => if (builtin.os.tag == .linux) node.uring.attach_or_refuse(io, f) else unreachable,
         };
         if (attached) |_| return else |err| {
@@ -11745,7 +11756,7 @@ test "a deferred call's set_pipeline queued behind a shutdown is dropped" {
         while (!gate.in.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
         // The actor is in `foo`: these two queue in this order.
         switch (driver) {
-            .io => rpc.IoDriver.shutdown(vat, io),
+            .io, .websocket => rpc.IoDriver.shutdown(vat, io),
             .uring => if (builtin.os.tag == .linux) chain.nodes[0].uring.shutdown(io) else unreachable,
         }
         d.set_pipeline(io);
@@ -12386,4 +12397,223 @@ fn test_call_held_resolved_to_its_own_answer(driver: Driver) !void {
 
 test "call_held on a promise resolved to its own answer" {
     for (drivers) |driver| try test_call_held_resolved_to_its_own_answer(driver);
+}
+
+// WebSocket, as C++'s WebSocketMessageStream frames RPC.
+
+const ws = rpc.websocket;
+
+test "accept_key matches RFC 6455's example" {
+    try testing.expectEqualStrings(
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        &ws.accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+    );
+}
+
+test "a masked frame reads back as written, at each length encoding" {
+    const mask: [4]u8 = .{ 0x37, 0xfa, 0x21, 0x3d };
+    for ([_]usize{ 0, 5, 125, 126, 65535, 65536 }) |n| {
+        const payload = try testing.allocator.alloc(u8, n);
+        defer testing.allocator.free(payload);
+        for (payload, 0..) |*b, i| b.* = @truncate(i *% 31);
+        var sink: Io.Writer.Allocating = .init(testing.allocator);
+        defer sink.deinit();
+        try ws.write_frame(&sink.writer, .binary, payload, mask);
+        var in: Io.Reader = .fixed(sink.written());
+        const header = try ws.read_header(&in, .server);
+        try testing.expect(header.fin);
+        try testing.expectEqual(ws.Opcode.binary, header.opcode);
+        try testing.expectEqual(@as(u64, n), header.len);
+        const got = try in.take(n);
+        ws.apply_mask(got, header.mask.?, 0);
+        try testing.expectEqualSlices(u8, payload, got);
+    }
+}
+
+test "RFC 6455's unmasked and masked Hello frames" {
+    var in: Io.Reader = .fixed(&.{ 0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f });
+    const plain = try ws.read_header(&in, .client);
+    try testing.expectEqual(ws.Opcode.text, plain.opcode);
+    try testing.expectEqualStrings("Hello", try in.take(5));
+
+    var masked_bytes = [_]u8{ 0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58 };
+    var masked_in: Io.Reader = .fixed(&masked_bytes);
+    const masked = try ws.read_header(&masked_in, .server);
+    const payload = try masked_in.take(5);
+    ws.apply_mask(payload, masked.mask.?, 0);
+    try testing.expectEqualStrings("Hello", payload);
+}
+
+test "a server refuses an unmasked frame and a client a masked one" {
+    var unmasked: Io.Reader = .fixed(&.{ 0x82, 0x00 });
+    try testing.expectError(error.ProtocolError, ws.read_header(&unmasked, .server));
+    var masked: Io.Reader = .fixed(&.{ 0x82, 0x80, 0, 0, 0, 0 });
+    try testing.expectError(error.ProtocolError, ws.read_header(&masked, .client));
+}
+
+test "a control frame over 125 bytes or fragmented is refused" {
+    var long: Io.Reader = .fixed(&.{ 0x89, 126, 0, 126 });
+    try testing.expectError(error.ProtocolError, ws.read_header(&long, .client));
+    var fragmented: Io.Reader = .fixed(&.{ 0x09, 0 });
+    try testing.expectError(error.ProtocolError, ws.read_header(&fragmented, .client));
+}
+
+test "a client and a server complete the handshake" {
+    const key = ws.client_key("the sample nonce".*);
+    var request: Io.Writer.Allocating = .init(testing.allocator);
+    defer request.deinit();
+    try ws.write_request(&request.writer, "h", "/", key);
+    var request_in: Io.Reader = .fixed(request.written());
+    var response: Io.Writer.Allocating = .init(testing.allocator);
+    defer response.deinit();
+    try ws.accept(&request_in, &response.writer);
+    var response_in: Io.Reader = .fixed(response.written());
+    try ws.read_response(&response_in, key);
+    // An answer to another key is refused.
+    var other_in: Io.Reader = .fixed(response.written());
+    try testing.expectError(error.HandshakeFailed, ws.read_response(&other_in, ws.client_key(@splat(0))));
+}
+
+test "calls run over WebSocket" {
+    // Tests of a `Pair` alone, which `Driver.websocket` joins over
+    // WebSocket.
+    const tests = .{
+        test_basic,
+        test_pipelining,
+        test_large_messages,
+        test_release,
+        test_retainandrelease,
+        test_embargo,
+        test_embargo_error,
+        test_promise_resolve,
+        test_method_throws_exception,
+        test_dropping_capability_during_call,
+        test_tail_call_cancel,
+        test_cancel,
+        test_streaming_over_rpc,
+        test_streaming_survives_dropped_client,
+        test_shutdown_ends_writers,
+    };
+    inline for (tests) |run| try run(.websocket);
+}
+
+/// A hand-driven WebSocket client of a vat's server end.
+const WsPeer = struct {
+    node: Node,
+    actors: Io.Group = .init,
+    connections: Io.Group = .init,
+    stream: Io.net.Stream,
+    reader: Io.net.Stream.Reader,
+    read_buffer: [4096]u8,
+    write_buffer: [4096]u8,
+
+    fn init(peer: *WsPeer, io: Io, bootstrap: rpc.Server) !void {
+        peer.actors = .init;
+        peer.connections = .init;
+        var options = Pair.options;
+        options.bootstrap = bootstrap;
+        try peer.node.start(io, .websocket, options, &peer.actors);
+        errdefer {
+            peer.connections.cancel(io);
+            peer.actors.cancel(io);
+            peer.node.deinit();
+        }
+        const a, const b = try loopback(io);
+        peer.stream = a;
+        peer.reader = a.reader(io, &peer.read_buffer);
+        const transport: rpc.IoDriver.Transport = .{ .websocket = .server };
+        _ = try rpc.IoDriver.attach_over(&peer.node.vat, io, &peer.connections, b, transport);
+        var w = a.writer(io, &peer.write_buffer);
+        const key = ws.client_key("0123456789abcdef".*);
+        try ws.write_request(&w.interface, "localhost", "/rpc", key);
+        try w.interface.flush();
+        try ws.read_response(&peer.reader.interface, key);
+    }
+
+    fn deinit(peer: *WsPeer, io: Io) void {
+        peer.stream.close(io);
+        peer.connections.cancel(io);
+        peer.actors.cancel(io);
+        peer.node.deinit();
+    }
+
+    /// Sends one masked frame, with `fin` as given.
+    fn send(peer: *WsPeer, io: Io, fin: bool, opcode: ws.Opcode, payload: []const u8) !void {
+        assert(payload.len < 126);
+        const mask: [4]u8 = .{ 1, 2, 3, 4 };
+        var w = peer.stream.writer(io, &peer.write_buffer);
+        const first: u8 = @as(u8, if (fin) 0x80 else 0) | @backingInt(opcode);
+        try w.interface.writeAll(&.{ first, 0x80 | @as(u8, @intCast(payload.len)) });
+        try w.interface.writeAll(&mask);
+        for (payload, 0..) |b, i| try w.interface.writeByte(b ^ mask[i % 4]);
+        try w.interface.flush();
+    }
+
+    /// The next frame from the vat, which a server must not mask.
+    fn next(peer: *WsPeer) !struct { ws.Opcode, []u8 } {
+        const r = &peer.reader.interface;
+        const header = try ws.read_header(r, .client);
+        return .{ header.opcode, try r.take(@intCast(header.len)) };
+    }
+
+    /// Whether the vat sent a close, after any messages such as an
+    /// `Abort`, and then hung up.
+    fn closed(peer: *WsPeer) !bool {
+        while (true) {
+            const opcode, _ = try peer.next();
+            if (opcode == .close) break;
+            if (opcode != .binary) return false;
+        }
+        _ = peer.reader.interface.takeByte() catch |err| return err == error.EndOfStream;
+        return false;
+    }
+};
+
+test "a vat over WebSocket reads a fragmented message and answers a ping" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: WsPeer = undefined;
+    try peer.init(io, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    var bytes: Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try capnp.write_message(&bytes.writer, &msg);
+    const frame = bytes.written();
+    // A ping between the fragments of one message, as RFC 6455 allows.
+    try peer.send(io, false, .binary, frame[0..5]);
+    try peer.send(io, true, .ping, "hi");
+    try peer.send(io, true, .continuation, frame[5..]);
+
+    const pong, const echo = try peer.next();
+    try testing.expectEqual(ws.Opcode.pong, pong);
+    try testing.expectEqualStrings("hi", echo);
+    const binary, const payload = try peer.next();
+    try testing.expectEqual(ws.Opcode.binary, binary);
+    var in: Io.Reader = .fixed(payload);
+    var reply = try capnp.read_message(testing.allocator, &in, .{});
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(0, ret.get_answer_id());
+    // The whole message is the frame: nothing follows it.
+    try testing.expectEqual(0, in.bufferedLen());
+
+    // A close ends the connection, with a close back, as C++'s `end`.
+    try peer.send(io, true, .close, "");
+    try testing.expect(try peer.closed());
+}
+
+test "a vat over WebSocket refuses a text message" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: WsPeer = undefined;
+    try peer.init(io, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    try peer.send(io, true, .text, "hello");
+    try testing.expect(try peer.closed());
 }
