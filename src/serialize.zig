@@ -36,8 +36,7 @@ pub const Message = struct {
     reader: *layout.MessageReader,
 
     pub fn deinit(self: *Message) void {
-        self.allocator.destroy(self.reader);
-        self.allocator.free(self.segments);
+        self.allocator.free(parts_bytes(self.reader, self.segments.len));
         self.allocator.free(self.buffer);
         self.* = undefined;
     }
@@ -160,14 +159,32 @@ fn read_frame_started(
 
     const buffer = try allocator.alignedAlloc(u8, .@"8", @intCast(t.size_words * word_bytes));
     errdefer allocator.free(buffer);
-    const segments = try allocator.alloc([]const u8, count);
-    errdefer allocator.free(segments);
+    // The reader and the list of segments share one allocation.
+    const parts = try allocator.alignedAlloc(u8, .@"8", reader_bytes + count * @sizeOf([]const u8));
+    errdefer allocator.free(parts);
+    const reader: *layout.MessageReader = @ptrCast(parts[0..reader_bytes]);
+    const list: [*][]const u8 = @ptrCast(@alignCast(parts[reader_bytes..].ptr));
+    const segments = list[0..count];
     try src.read_all(buffer);
     split_segments(header[0..header_bytes], buffer, segments);
-    const reader = try allocator.create(layout.MessageReader);
-    errdefer allocator.destroy(reader);
     reader.* = try .init(segments, options);
+    assert(parts.ptr == parts_bytes(reader, count).ptr);
     return .{ .allocator = allocator, .buffer = buffer, .segments = segments, .reader = reader };
+}
+
+/// Bytes of a `Message`'s reader, in front of its list of segments.
+const reader_bytes = std.mem.alignForward(usize, @sizeOf(layout.MessageReader), @alignOf([]const u8));
+
+comptime {
+    // Both parts are aligned within an allocation aligned to 8.
+    assert(@alignOf(layout.MessageReader) <= 8);
+    assert(@alignOf([]const u8) <= 8);
+}
+
+/// The allocation a `Message`'s reader starts, with `count` segments.
+fn parts_bytes(reader: *layout.MessageReader, count: usize) []align(8) u8 {
+    const start: [*]align(8) u8 = @ptrCast(reader);
+    return start[0 .. reader_bytes + count * @sizeOf([]const u8)];
 }
 
 fn split_segments(header: []const u8, body: []const u8, segments: [][]const u8) void {
