@@ -7830,14 +7830,31 @@ test "waiting calls that each free the next one's question go in a loop" {
     for (drivers) |driver| try test_waiting_calls_free_in_a_loop(driver);
 }
 
-/// Defers every `foo` call it gets.
+/// Defers every `foo` call it gets while `hold`, and answers it otherwise.
 const DeferFoo = struct {
-    held: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+    hold: bool = true,
+    held: [16]rpc.Deferred(TestInterface.Methods.foo) = undefined,
+    count: u32 = 0,
+    mutex: Io.Mutex = .init,
 
     pub const partial = true;
 
     pub fn foo(self: *DeferFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
-        self.held = call.defer_return();
+        if (!self.hold) return (try call.results()).set_x("foo");
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.held[self.count] = call.defer_return();
+        self.count += 1;
+    }
+
+    fn finish_all(self: *DeferFoo, io: Io) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.held[0..self.count]) |*d| {
+            try (try d.results(io)).set_x("late");
+            d.finish(io);
+        }
+        self.count = 0;
     }
 };
 
@@ -7867,7 +7884,7 @@ fn test_local_call_after_shutdown(driver: Driver) !void {
         .uring => if (builtin.os.tag == .linux) try actors.concurrent(io, Node.run_uring, .{&node.uring}) else unreachable,
     }
     try actors.await(io);
-    try testing.expect(impl.held == null);
+    try testing.expectEqual(0, impl.count);
     try testing.expectError(error.Disconnected, promise.wait(io));
 }
 
@@ -7995,4 +8012,50 @@ test "a refused frame or a hang-up while held sends the replies and Abort first"
         try test_refused_frame_after_bootstrap(driver, true);
         try test_half_close_while_held(driver);
     }
+}
+
+/// After the std.Io reader watched a held connection and went on reading,
+/// a peer that half-closes still gets the replies to all it sent, and the
+/// `Abort`: the canceled watch leaves nothing that reads as a cancel.
+fn test_half_close_after_held(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 2;
+    var impl: DeferFoo = .{};
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const target = try raw.bootstrap_export(io);
+    // Two calls take every answer, the third parks, and the reader reads
+    // ahead its limit, then watches the connection.
+    var question: u32 = 1;
+    while (question <= 7) : (question += 1) try send_foo(&raw, io, &minter, question, target);
+    while ((try raw.node.vat.sync(io)).deferred < 2) try io.sleep(.fromMilliseconds(1), .awake);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    impl.hold = false;
+    try impl.finish_all(io);
+    for (0..7) |_| {
+        var m = try raw.next_kind(.@"return");
+        m.deinit();
+    }
+    while (question <= 19) : (question += 1) try send_foo(&raw, io, &minter, question, target);
+    try raw.stream.shutdown(io, .send);
+    try expect_return_then_abort(&raw, 12);
+}
+
+fn send_foo(raw: *Raw, io: Io, minter: *Minter, question: u32, target: u32) !void {
+    try raw.send_call(io, minter, .{
+        .question = question,
+        .target = target,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+}
+
+test "a half-close after a held read still gets every reply" {
+    for (drivers) |driver| try test_half_close_after_held(driver);
 }

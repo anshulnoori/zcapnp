@@ -90,10 +90,12 @@ fn read_loop(vat: *Vat, io: Io, session: u16, stream: Io.net.Stream) Io.Cancelab
             vat.read_unpost(session);
             return err;
         };
-        read_frame(vat, &reader.interface, slot) catch {
+        read_frame(vat, &reader.interface, slot) catch |err| {
             vat.read_unpost(session);
             vat.slots_free.put(io, slot);
-            if (reader.err) |err| if (err == error.Canceled) return error.Canceled;
+            // `reader.err` may be left from a canceled watch: only a failed
+            // read sets it for this one.
+            if (err == error.ReadFailed and reader.err.? == error.Canceled) return error.Canceled;
             return;
         };
         vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch |err| {
