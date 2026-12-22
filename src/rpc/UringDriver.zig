@@ -167,7 +167,7 @@ fn attach_session(driver: *UringDriver, io: Io, stream: Io.net.Stream, session: 
     assert(c.state == .free);
     c.fd = stream.socket.handle;
     vat.post(io, .{ .open = session }) catch |err| {
-        vat.session_free.putOneUncancelable(io, session) catch unreachable;
+        vat.session_free.putOneUncancelable(io, session) catch {};
         return err;
     };
     return session;

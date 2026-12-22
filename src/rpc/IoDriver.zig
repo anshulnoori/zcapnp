@@ -74,7 +74,7 @@ fn attach_session(
     rpc.no_delay(stream);
     vat.sessions[session].stream = stream;
     vat.post(io, .{ .open = session }) catch |err| {
-        vat.session_free.putOneUncancelable(io, session) catch unreachable;
+        vat.session_free.putOneUncancelable(io, session) catch {};
         return err;
     };
     group.concurrent(io, connection, .{ vat, io, session, stream }) catch {

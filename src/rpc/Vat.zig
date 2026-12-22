@@ -1558,6 +1558,9 @@ fn shutdown(vat: *Vat) void {
         vat.redeliver(&e.queued);
     };
     vat.fail_deferred();
+    // No session frees on std.Io once the inbox closed: `attach` fails
+    // instead of waiting for one.
+    vat.session_free.close(vat.io);
 }
 
 /// A barrier: the vat's usage once its actor has applied every command
@@ -5560,5 +5563,6 @@ fn free_session(vat: *Vat, session: u16) void {
     if (s.state == .open) vat.teardown(session, .init(.disconnected, "connection closed"));
     assert(s.state == .closed);
     reset_session(s);
-    vat.session_free.putOneUncancelable(vat.io, session) catch unreachable;
+    // Closed at shutdown.
+    vat.session_free.putOneUncancelable(vat.io, session) catch {};
 }

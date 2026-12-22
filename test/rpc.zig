@@ -10107,6 +10107,55 @@ fn test_shutdown_after_abort(driver: Driver) !void {
     try testing.expect(ended);
 }
 
+fn attach_outcome(node: *Node, io: Io, group: *Io.Group, stream: Io.net.Stream, out: *std.atomic.Value(u8)) void {
+    if (node.attach(io, group, stream)) |_| {
+        out.store(1, .release);
+    } else |err| {
+        out.store(if (err == error.Closed) 2 else 3, .release);
+        stream.close(io);
+    }
+}
+
+// Round 5 r5-12 F2: after a std.Io vat's `shutdown` no session ever freed,
+// as their `.closed` found the inbox closed, so an `attach` waiting for one
+// waited forever. It fails `Closed` now, as on io_uring.
+test "an attach waiting for a session after shutdown fails Closed" {
+    for (drivers) |driver| try test_attach_after_shutdown(driver);
+}
+
+fn test_attach_after_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    try raw.send_bootstrap(io, 0);
+    var first = try raw.next_return(0);
+    first.deinit();
+    switch (driver) {
+        .io => rpc.IoDriver.shutdown(&raw.node.vat, io),
+        .uring => raw.node.stop(io),
+    }
+    // The peer sees the vat's end.
+    while (try raw.next()) |m| {
+        var message = m;
+        message.deinit();
+    }
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    var out: std.atomic.Value(u8) = .init(0);
+    var task = try io.concurrent(attach_outcome, .{ &raw.node, io, &raw.connections, b, &out });
+    for (0..500) |_| {
+        if (out.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const outcome = out.load(.acquire);
+    // Canceled, the task closes `b`.
+    if (outcome == 0) task.cancel(io) else task.await(io);
+    try testing.expectEqual(2, outcome);
+}
+
 /// Sends a call from its release hook once the vat's inbox is full, as a
 /// server may say goodbye.
 const GoodbyeFoo = struct {
