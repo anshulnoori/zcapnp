@@ -1873,16 +1873,17 @@ fn unpark(vat: *Vat, session: u16) void {
     var list = s.parked;
     s.parked = .{};
     while (list.head != none) {
+        // A call parked again: the frames after it wait again behind it,
+        // with the references they hold. After an abort, they go.
+        if (s.state == .open and !s.parked.is_empty()) {
+            vat.slots[s.parked.tail].next = list.head;
+            s.parked.tail = list.tail;
+            break;
+        }
         const index = list.head;
         list.head = vat.slots[index].next;
         vat.slots[index].next = none;
-        // A call parked again, and the frames after it, wait again; after
-        // an abort, they go.
-        if (s.state == .open and !s.parked.is_empty()) {
-            vat.park(session, index);
-        } else if (s.state == .open) {
-            vat.receive_frame(session, index);
-        }
+        if (s.state == .open) vat.receive_frame(session, index);
         vat.slot_unref(index);
     }
     if (s.state == .open and s.parked.is_empty()) {
