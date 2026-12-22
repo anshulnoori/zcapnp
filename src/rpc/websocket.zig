@@ -174,8 +174,8 @@ fn take_line(
 
 pub const FrameError = error{ProtocolError} || Io.Reader.Error;
 
-/// Reads a frame's header. A peer of `role` must mask what it sends to a
-/// server and must not mask what it sends to a client.
+/// Reads a frame's header, as the end of `role`: a server takes only
+/// masked frames, and a client only unmasked ones.
 pub fn read_header(in: *Io.Reader, role: Role) FrameError!Header {
     const head = try in.takeArray(2);
     const masked = head[1] & 0x80 != 0;

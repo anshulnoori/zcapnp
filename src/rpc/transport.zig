@@ -57,7 +57,7 @@ pub const Link = struct {
     websocket: ?websocket.Role,
     /// Held to write to `out` over a WebSocket, which the reader does too,
     /// to answer a ping.
-    write_lock: Io.Mutex = .init,
+    write_lock: Io.Mutex,
     net_in_buffer: [TlsClient.min_buffer_len]u8,
     net_out_buffer: [TlsClient.min_buffer_len]u8,
     /// Room for what is read ahead and one more record: TLS decrypts a

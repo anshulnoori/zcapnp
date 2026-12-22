@@ -127,7 +127,7 @@ fn connection(
     session: u16,
     stream: Io.net.Stream,
     transport: Transport,
-) Io.Cancelable!void {
+) void {
     var link: Link = undefined;
     const opened = if (link.open(io, stream, transport)) |_| true else |_| false;
     const args = .{ vat, io, session, &link };
