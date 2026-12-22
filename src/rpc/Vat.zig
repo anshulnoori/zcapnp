@@ -458,7 +458,7 @@ pub const Slot = struct {
     /// message's one segment starts at `header_room`, after its segment
     /// table.
     bytes: []align(word_bytes) u8,
-    state: enum { free, frame, building } = .free,
+    state: enum(u8) { free, frame, building } = .free,
     caps: layout.CapTable,
     segments: [][]const u8,
     reader: layout.MessageReader = undefined,
@@ -1535,7 +1535,7 @@ fn shutdown(vat: *Vat) void {
     }
     // Nothing would apply a resolution posted later: calls waiting
     // on a local promise fail now.
-    for (vat.clients) |*e| if (e.kind == .promise) {
+    for (vat.clients) |*e| if (e.refs.load(.acquire) != refs_free and e.kind == .promise) {
         e.kind = .{ .broken = .init(.disconnected, "vat shut down") };
         vat.redeliver(&e.queued);
     };
@@ -1597,18 +1597,23 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
         var at = s.parked.head;
         while (at != none) : (at = vat.slots[at].next) u.parked += 1;
     }
+    // Tasks take entries meanwhile: each is counted by what they write
+    // atomically.
     for (vat.clients) |*e| {
-        if (e.kind != .free) u.clients += 1;
+        if (e.refs.load(.monotonic) != refs_free) u.clients += 1;
     }
     for (vat.promises) |*p| {
-        if (p.state != .free) u.promises += 1;
+        if (@atomicLoad(@TypeOf(p.state), &p.state, .monotonic) != .free) u.promises += 1;
     }
     for (vat.slots) |*slot| {
-        if (slot.state != .free) u.slots += 1;
+        if (@atomicLoad(@TypeOf(slot.state), &slot.state, .monotonic) != .free) u.slots += 1;
     }
-    for (vat.probes) |*probe| {
-        if (probe.then != .free) u.probes += 1;
-    }
+    // Tasks take probes meanwhile: the free ones are counted under the
+    // lock of their list.
+    const free = &vat.probe_free.type_erased;
+    free.mutex.lockUncancelable(vat.io);
+    u.probes = @intCast(vat.probes.len - free.len / @sizeOf(u32));
+    free.mutex.unlock(vat.io);
     barrier.event.set(vat.io);
 }
 
@@ -1649,7 +1654,8 @@ fn slot_build(vat: *Vat, index: u32) void {
     slot.builder.cap_table = &slot.caps;
     slot.builder.bounded = true;
     slot.caps.count = 0;
-    slot.state = .building;
+    // The actor counts slots in use: see `count_usage`.
+    @atomicStore(@TypeOf(slot.state), &slot.state, .building, .monotonic);
     slot.reader_ready = false;
     slot.refs = 1;
     slot.next = none;
@@ -2097,15 +2103,17 @@ pub fn encode_record(record: *const Record, buffer: *RecordBuffer) []const u8 {
 // ---------------------------------------------------------------------------
 // Clients
 
+/// Any task. Tasks check a node through `refs`, which is atomic: the actor
+/// changes `kind` as a node resolves.
 fn client_handle(vat: *Vat, index: u32) Client {
-    assert(vat.clients[index].kind != .free);
+    assert(vat.clients[index].refs.load(.monotonic) != refs_free);
     return .{ .vat = vat, .index = index, .generation = vat.clients[index].generation };
 }
 
 fn check_client(vat: *Vat, c: Client) void {
     assert(c.vat == vat);
     assert(vat.clients[c.index].generation == c.generation);
-    assert(vat.clients[c.index].kind != .free);
+    assert(vat.clients[c.index].refs.load(.monotonic) != refs_free);
 }
 
 /// Adds a reference. Any task, for a client it holds a reference to.
@@ -2246,13 +2254,15 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     // reset as the entry was freed.
     assert(e.owner == no_owner and e.embargo == null);
     e.kind = kind;
-    e.refs.store(1, .monotonic);
     e.received_call = false;
     e.resolve_posted = false;
     e.queued = .{};
     e.stream = .{};
     e.pipeline_prev = none;
     e.pipeline_next = none;
+    // Last: the actor, which scans every node, skips one still free, so it
+    // sees this one only whole.
+    e.refs.store(1, .release);
 }
 
 /// Adds pipeline `index` to its promise's list, or resolves it now when
@@ -2525,9 +2535,11 @@ fn promise_handle(vat: *Vat, index: u32) Handle {
     return .{ .index = index, .generation = vat.promises[index].generation };
 }
 
+/// Any task: `state` is read atomically, as the actor completes promises.
 fn check_promise(vat: *Vat, h: Handle) void {
-    assert(vat.promises[h.index].generation == h.generation);
-    assert(vat.promises[h.index].state != .free);
+    const p = &vat.promises[h.index];
+    assert(p.generation == h.generation);
+    assert(@atomicLoad(@TypeOf(p.state), &p.state, .monotonic) != .free);
 }
 
 fn promise_init(vat: *Vat, index: u32, refs: u32) void {
@@ -3356,7 +3368,9 @@ pub const RawDeferred = struct {
         self.drop_pipeline(io);
         vat.deferred_lock.lockUncancelable(io);
         defer vat.deferred_lock.unlock(io);
-        // A shutdown failed the call: its slots go with the vat.
+        // A shutdown failed the call, and may have freed its promise: its
+        // slots go with the vat. `fail_deferred` closes under this lock.
+        if (vat.closed.load(.monotonic)) return;
         if (!p.deferred_held.swap(false, .acq_rel)) return;
         assert(p.state == .pending and p.route == .local);
         p.result = self.ctx.results_slot;
@@ -4015,7 +4029,8 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
 fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
     const p = &vat.promises[index];
     assert(p.state == .pending);
-    p.state = .done;
+    // Tasks check the state: see `check_promise`.
+    @atomicStore(@TypeOf(p.state), &p.state, .done, .monotonic);
     if (failure) |f| {
         p.failed = true;
         p.failure = f;
