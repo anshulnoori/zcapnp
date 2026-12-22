@@ -12203,3 +12203,30 @@ fn test_pipelined_chain_walks_little(driver: Driver) !void {
 test "a chain of pipelined local calls is not walked once per call" {
     for (drivers) |driver| try test_pipelined_chain_walks_little(driver);
 }
+
+fn finish_later(io: Io, d: *rpc.Deferred(TestInterface.Methods.foo)) void {
+    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    d.finish(io);
+}
+
+test "one long wait does not keep the waiter spin off" {
+    const io = testing.io;
+    for (drivers) |driver| {
+        var chain: Chain = .{};
+        defer chain.deinit(io);
+        const vat = try chain.add(io, driver, null);
+        var impl: DeferHoldFoo = .{};
+        const client: TestInterface.Client = .{
+            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+        };
+        defer client.raw.release(io);
+        var promise = try send_now(try client.foo(io), io);
+        defer promise.deinit(io);
+        while ((try vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+        var finisher = try io.concurrent(finish_later, .{ io, &impl.held.? });
+        _ = try promise.wait(io);
+        finisher.await(io);
+        // A 30 ms wait counts as no more than twice the spin's bound.
+        try testing.expect(vat.wait_ns.load(.monotonic) <= 200 * std.time.ns_per_us);
+    }
+}

@@ -3205,7 +3205,9 @@ pub const RawPromise = struct {
         }
         try event.wait(io);
         const waited: u64 = @intCast(@max(0, Io.Clock.awake.now(io).nanoseconds - start));
-        const sample: u32 = @intCast(@min(waited, std.math.maxInt(u32)));
+        // Only whether waits end within the spin matters: one long wait
+        // must not keep the spin off for the many short ones after it.
+        const sample: u32 = @intCast(@min(waited, 2 * spin_ns_max));
         // An average over about the last eight waits.
         const next = @as(i64, average) + @divTrunc(@as(i64, sample) - average, 8);
         vat.wait_ns.store(@intCast(next), .monotonic);
