@@ -2621,6 +2621,11 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
             @atomicStore(bool, &tail.canceled, true, .monotonic);
         }
     }
+    // A window holds a reference until its call ends. A stream call that
+    // ended with a tail call and lost its caller cancels that: its server
+    // takes the next call, as it would once the tail call returned.
+    assert(p.stream.role != .window);
+    if (p.stream.role == .server) vat.stream_ended(index);
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     if (p.pipeline != none) vat.slot_unref(p.pipeline);

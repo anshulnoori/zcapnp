@@ -9080,6 +9080,78 @@ test "a server method posts while the inbox is full" {
     _ = try held.finish_all(io);
 }
 
+/// A `-> stream` method that ends its first call with a tail call to
+/// `backend`, and returns at once from later ones.
+const StreamTailProxy = struct {
+    backend: rpc.Client,
+    calls: u32 = 0,
+
+    fn server(self: *StreamTailProxy) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *StreamTailProxy = @ptrCast(@alignCast(ptr));
+        ctx.stream = true;
+        self.calls += 1;
+        if (self.calls > 1) return;
+        ctx.tail_call(try ctx.tail_request(self.backend, 1, 0));
+    }
+};
+
+/// Defers every call it gets.
+const DeferAll = struct {
+    held: [4]rpc.Vat.RawDeferred = undefined,
+    count: u32 = 0,
+
+    fn server(self: *DeferAll) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *DeferAll = @ptrCast(@alignCast(ptr));
+        self.held[self.count] = ctx.defer_return();
+        self.count += 1;
+    }
+};
+
+// Gemini H6: a stream call that ended with a tail call, and whose caller
+// let go before the tail call returned, left its server busy for good:
+// every later call to it waited forever. Its server now takes the next
+// call once the stream call is freed.
+test "a stream call dropped during its tail call frees its server" {
+    for (drivers) |driver| try test_stream_tail_dropped(driver);
+}
+
+fn test_stream_tail_dropped(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const vat = &node.vat;
+    var backend: DeferAll = .{};
+    const backend_cap = try vat.local_client(io, backend.server());
+    defer backend_cap.release(io);
+    var proxy: StreamTailProxy = .{ .backend = backend_cap };
+    const proxy_cap = try vat.local_client(io, proxy.server());
+    defer proxy_cap.release(io);
+    var first = try (try vat.request_start(io, proxy_cap, 1, 0)).send(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(1, backend.count);
+    first.deinit(io);
+    _ = try vat.sync(io);
+    var second = try (try vat.request_start(io, proxy_cap, 1, 0)).send(io);
+    defer second.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(2, proxy.calls);
+    for (backend.held[0..backend.count]) |*d| d.finish(io, null);
+}
+
 /// Holds the two capabilities its call's params name, calls the first,
 /// and defers its return.
 const EmbargoCycleServer = struct {
