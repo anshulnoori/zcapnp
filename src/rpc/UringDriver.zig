@@ -471,7 +471,8 @@ fn polled(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     c.polling = false;
     if (res < 0 or c.state != .open or driver.vat.read_allowed(session)) return;
     c.read_ended = true;
-    driver.disconnect(c, session);
+    // As after a failed read: the outbox, the `Abort` last, goes out first.
+    driver.vat.apply(.{ .disconnected = session });
 }
 
 /// Hands the vat every whole frame in the read slot.
@@ -536,7 +537,8 @@ fn release_tail(driver: *UringDriver, c: *Connection) void {
 fn refuse(driver: *UringDriver, c: *Connection, session: u16) void {
     driver.release_read_slot(c);
     c.read_ended = true;
-    driver.disconnect(c, session);
+    // As after a failed read: the outbox, the `Abort` last, goes out first.
+    driver.vat.apply(.{ .disconnected = session });
 }
 
 fn release_read_slot(driver: *UringDriver, c: *Connection) void {

@@ -7918,3 +7918,81 @@ test "a call on a local promise made during shutdown fails" {
         }
     }
 }
+
+/// The vat refuses a frame read in one piece with a bootstrap before it,
+/// or sees its peer hang up while one of its calls is held: either way,
+/// the bootstrap's `Return` and the `Abort` reach the peer before the
+/// connection closes.
+fn test_refused_frame_after_bootstrap(driver: Driver, too_many_segments: bool) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    var buffer: [4096]u8 = undefined;
+    var w = raw.stream.writer(io, &buffer);
+    var msg: capnp.MessageBuilder = .init(testing.allocator);
+    defer msg.deinit();
+    (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try capnp.write_message(&w.interface, &msg);
+    var header: [8]u8 = @splat(0);
+    if (too_many_segments) {
+        std.mem.writeInt(u32, header[0..4], 999, .little);
+    } else {
+        std.mem.writeInt(u32, header[4..8], Pair.options.message_bytes_max / 8 + 1, .little);
+    }
+    try w.interface.writeAll(&header);
+    try w.interface.flush();
+    try expect_return_then_abort(&raw, 1);
+}
+
+fn expect_return_then_abort(raw: *Raw, returns_expected: u32) !void {
+    var returns: u32 = 0;
+    var aborts: u32 = 0;
+    while (try raw.next()) |m| {
+        var reply = m;
+        defer reply.deinit();
+        switch ((try reply.get_root(rpc.wire.Message)).which()) {
+            .@"return" => returns += 1,
+            .abort => aborts += 1,
+            else => {},
+        }
+    }
+    try testing.expectEqual(returns_expected, returns);
+    try testing.expectEqual(1, aborts);
+}
+
+fn test_half_close_while_held(driver: Driver) !void {
+    const io = testing.io;
+    var impl: TestStreamingImpl = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(Streaming, &impl));
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const cap = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    // The last call is held, behind `calls_max` the server holds.
+    for (1..Pair.options.calls_max + 2) |question| {
+        try raw.send_call(io, &minter, .{
+            .question = @intCast(question),
+            .target = cap,
+            .interface_id = Streaming.type_id,
+            .method_id = StreamI.id,
+        });
+    }
+    try wait_running(io, &raw.node.vat, &impl);
+    while ((try raw.node.vat.sync(io)).parked == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    try raw.stream.shutdown(io, .send);
+    try expect_return_then_abort(&raw, 0);
+}
+
+test "a refused frame or a hang-up while held sends the replies and Abort first" {
+    for (drivers) |driver| {
+        try test_refused_frame_after_bootstrap(driver, false);
+        try test_refused_frame_after_bootstrap(driver, true);
+        try test_half_close_while_held(driver);
+    }
+}
