@@ -173,7 +173,11 @@ fn read_frame_started(
 }
 
 /// Bytes of a `Message`'s reader, in front of its list of segments.
-const reader_bytes = std.mem.alignForward(usize, @sizeOf(layout.MessageReader), @alignOf([]const u8));
+const reader_bytes = std.mem.alignForward(
+    usize,
+    @sizeOf(layout.MessageReader),
+    @alignOf([]const u8),
+);
 
 comptime {
     // Both parts are aligned within an allocation aligned to 8.

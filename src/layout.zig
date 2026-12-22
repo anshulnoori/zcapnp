@@ -520,7 +520,9 @@ pub const CapTable = struct {
     /// Adds `client`, taking over its reference, and returns its index.
     pub fn add(self: *CapTable, client: Client) Error!u32 {
         assert(self.count <= self.clients.len);
-        if (self.vat != null and !client.is_null() and client.vat != self.vat) return error.InvalidCapability;
+        if (self.vat != null and !client.is_null() and client.vat != self.vat) {
+            return error.InvalidCapability;
+        }
         if (self.count == self.clients.len) return error.CapTableFull;
         self.clients[self.count] = client;
         self.count += 1;
@@ -867,7 +869,10 @@ pub const MessageBuilder = struct {
 
     /// Uses `buffer` as the first segment, so small messages allocate only
     /// the state and the segment list. `buffer` must be at least one word.
-    pub fn init_buffer(allocator: Allocator, buffer: []align(word_bytes) u8) Allocator.Error!MessageBuilder {
+    pub fn init_buffer(
+        allocator: Allocator,
+        buffer: []align(word_bytes) u8,
+    ) Allocator.Error!MessageBuilder {
         const arena = try allocator.create(BuilderArena);
         arena.* = .init_buffer(allocator, buffer);
         return .{ .arena = arena };

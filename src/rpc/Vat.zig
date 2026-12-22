@@ -1446,7 +1446,9 @@ fn shutdown(vat: *Vat) void {
 /// posted before, and freed every client released before. Any task but
 /// the actor's.
 pub fn sync(vat: *Vat, io: Io) Error!Usage {
-    if (vat.in_method()) @panic("a server method waits in sync: only the actor running it could end the wait");
+    if (vat.in_method()) {
+        @panic("a server method waits in sync: only the actor running it could end the wait");
+    }
     var s: Sync = .{};
     try vat.post(io, .{ .sync = &s });
     // The actor writes into `s` once it applies the barrier, so a canceled
@@ -1794,7 +1796,8 @@ fn waiting_record_pop(vat: *Vat, s: *Session, node: u32) Record {
     assert(node - vat.slots.len == s.waiting_records_head);
     assert(s.waiting_records_count > 0);
     const record = s.waiting_records[s.waiting_records_head];
-    s.waiting_records_head = (s.waiting_records_head + 1) % @as(u32, @intCast(s.waiting_records.len));
+    const records_len: u32 = @intCast(s.waiting_records.len);
+    s.waiting_records_head = (s.waiting_records_head + 1) % records_len;
     s.waiting_records_count -= 1;
     return record;
 }
@@ -2907,7 +2910,10 @@ pub fn request_start(
 ) Error!RawRequest {
     if (vat.closed.load(.acquire)) return error.Closed;
     // Only the actor running the method frees slots.
-    const slot = if (vat.in_method()) vat.try_take_big() orelse return error.Overloaded else try vat.take_big(io);
+    const slot = if (vat.in_method())
+        vat.try_take_big() orelse return error.Overloaded
+    else
+        try vat.take_big(io);
     const request: RawRequest = .{ .vat = vat, .slot = slot };
     try request_init(request, io, target, interface_id, method_id);
     return request;
@@ -2938,7 +2944,10 @@ pub const RawPromise = struct {
     pub fn wait(self: RawPromise, io: Io) Error!RawResponse {
         const vat = self.vat;
         vat.check_promise(self.handle);
-        if (vat.in_method()) @panic("a server method waits for a result: only the actor running it could end the wait");
+        if (vat.in_method()) {
+            @panic("a server method waits for a result: " ++
+                "only the actor running it could end the wait");
+        }
         const p = &vat.promises[self.handle.index];
         if (!p.event.isSet()) try wait_slow(vat, io, &p.event);
         assert(p.state == .done);
