@@ -556,7 +556,10 @@ fn encode(driver: *UringDriver, c: *Connection, layer: *Layer) Io.Writer.Error!v
     const link = &layer.link;
     assert(layer.out.written().len == 0);
     if (link.websocket) |role| if (layer.pong_len) |n| {
-        try websocket.write_frame(link.out, .pong, layer.pong[0..n], Link.mask(io, role));
+        // Nothing may follow the close (RFC 6455 5.5.1).
+        if (!layer.ended) {
+            try websocket.write_frame(link.out, .pong, layer.pong[0..n], Link.mask(io, role));
+        }
         layer.pong_len = null;
     };
     for (c.iovecs[0..c.write_count]) |v| try link.write(io, v.base[0..v.len]);

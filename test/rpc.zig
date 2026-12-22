@@ -12719,6 +12719,8 @@ const WsPeer = struct {
     reader: Io.net.Stream.Reader,
     read_buffer: [4096]u8,
     write_buffer: [4096]u8,
+    /// The vat's session for this connection.
+    session: u16,
 
     fn init(peer: *WsPeer, io: Io, driver: Driver, bootstrap: rpc.Server) !void {
         peer.actors = .init;
@@ -12741,7 +12743,7 @@ const WsPeer = struct {
         try ws.write_request(&w.interface, "localhost", "/rpc", key);
         try w.interface.flush();
         const transport: rpc.IoDriver.Transport = .{ .websocket = .server };
-        _ = try peer.node.attach_over(io, &peer.connections, b, transport);
+        peer.session = try peer.node.attach_over(io, &peer.connections, b, transport);
         try ws.read_response(&peer.reader.interface, key);
     }
 
@@ -13316,6 +13318,80 @@ fn test_ws_waits_for_a_slot(driver: Driver) !void {
     defer reply.deinit();
     const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
     try testing.expectEqual(0, ret.get_answer_id());
+}
+
+/// Sends `msg` as one masked binary frame.
+fn ws_send_message(peer: *WsPeer, io: Io, msg: *capnp.MessageBuilder) !void {
+    var bytes: Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try capnp.write_message(&bytes.writer, msg);
+    try peer.send(io, true, .binary, bytes.written());
+}
+
+/// Nothing follows the vat's close, not even the answer to a ping that
+/// came while the close waited to go out.
+fn test_ws_no_pong_after_close(driver: Driver) !void {
+    const io = testing.io;
+    var impl: LargeImpl = .{};
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(t.TestExtends, &impl));
+    defer peer.deinit(io);
+    var bootstrap: capnp.MessageBuilder = try .init(testing.allocator);
+    defer bootstrap.deinit();
+    (try (try bootstrap.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try ws_send_message(&peer, io, &bootstrap);
+    _, const payload = try peer.next();
+    var in: Io.Reader = .fixed(payload);
+    var reply = try capnp.read_message(testing.allocator, &in, .{});
+    const results = try (try (try reply.get_root(rpc.wire.Message)).get_return()).get_results();
+    const cap = (try results.get_cap_table()).get(0).get_sender_hosted();
+    reply.deinit();
+
+    // The vat's writes wait on this side's reads, with little buffered.
+    const small: c_int = 2048;
+    const socket = std.posix.SOL.SOCKET;
+    const vat_fd = peer.node.uring.connections[peer.session].fd;
+    const peer_fd = peer.stream.socket.handle;
+    try std.posix.setsockopt(vat_fd, socket, std.posix.SO.SNDBUF, std.mem.asBytes(&small));
+    try std.posix.setsockopt(peer_fd, socket, std.posix.SO.RCVBUF, std.mem.asBytes(&small));
+    // Large results, then a violation, read together: the results, the
+    // `Abort` and the close go in one write.
+    cork(peer.stream, true);
+    for (1..Pair.options.calls_max) |question| {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+        call.set_question_id(@intCast(question));
+        call.set_interface_id(t.TestExtends.type_id);
+        call.set_method_id(t.TestExtends.Methods.grault.id);
+        (try call.init_target()).set_imported_cap(cap);
+        _ = try (try call.init_params()).get_content().init_struct(0, 0);
+        try ws_send_message(&peer, io, &msg);
+    }
+    var violation: capnp.MessageBuilder = try .init(testing.allocator);
+    defer violation.deinit();
+    const ret = try (try violation.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(1234);
+    ret.set_canceled();
+    try ws_send_message(&peer, io, &violation);
+    cork(peer.stream, false);
+    // While the write waits, the vat reads a ping.
+    _ = try peer.node.vat.sync(io);
+    try peer.send(io, true, .ping, "late");
+    try io.sleep(.fromMilliseconds(50), .awake);
+
+    const r = &peer.reader.interface;
+    while (true) {
+        const header = try ws.read_header(r, .client);
+        try r.discardAll(@intCast(header.len));
+        if (header.opcode == .close) break;
+    }
+    try testing.expectError(error.EndOfStream, r.takeByte());
+}
+
+test "a vat over WebSocket on io_uring sends nothing after its close" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try test_ws_no_pong_after_close(.uring_websocket);
 }
 
 const ws_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .websocket, .uring_websocket } else &.{.websocket};
