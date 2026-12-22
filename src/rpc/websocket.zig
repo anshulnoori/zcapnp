@@ -33,6 +33,14 @@ pub const header_bytes_max = 2 + 8 + 4;
 
 const accept_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// The most bytes of the HTTP head `accept` reads, which it peeks whole:
+/// at most what TLS's reader leaves free of its buffer, past room for a
+/// record (see `transport.Link`).
+pub const head_bytes_max = 16 * 1024;
+
+/// The most bytes of a line of the head `read_response` reads.
+const line_bytes_max = 4 * 1024;
+
 pub const HandshakeError = error{HandshakeFailed} || Io.Reader.Error || Io.Writer.Error;
 
 /// The `Sec-WebSocket-Accept` value for a `Sec-WebSocket-Key`.
@@ -85,7 +93,8 @@ fn token(bytes: []const u8) bool {
 /// each once: C++ joins a repeated header's values, which then match
 /// nothing.
 pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
-    const status = try take_line(in);
+    var buffer: [line_bytes_max]u8 = undefined;
+    const status = try take_line(in, &buffer);
     const code = "HTTP/1.1 101";
     if (!std.mem.startsWith(u8, status, code)) return error.HandshakeFailed;
     if (status.len > code.len and status[code.len] != ' ') return error.HandshakeFailed;
@@ -93,7 +102,7 @@ pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
     var accepted: ?bool = null;
     var upgraded: ?bool = null;
     while (true) {
-        const line = try take_line(in);
+        const line = try take_line(in, &buffer);
         if (line.len == 0) break;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.HandshakeFailed;
         const name = line[0..colon];
@@ -114,6 +123,7 @@ pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
 /// Any path is accepted.
 pub fn accept(in: *Io.Reader, out: *Io.Writer) HandshakeError!void {
     var server: std.http.Server = .init(in, out);
+    server.reader.max_head_len = @min(server.reader.max_head_len, head_bytes_max);
     var request = server.receiveHead() catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
         else => return error.HandshakeFailed,
@@ -138,13 +148,21 @@ pub fn accept(in: *Io.Reader, out: *Io.Writer) HandshakeError!void {
     };
 }
 
-/// One line of an HTTP head, without its line ending.
-fn take_line(in: *Io.Reader) HandshakeError![]const u8 {
-    const line = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
+/// One line of an HTTP head, without its line ending, copied into
+/// `buffer`: a line is not peeked whole, as TLS's reader must keep room
+/// for a record.
+fn take_line(in: *Io.Reader, buffer: *[line_bytes_max]u8) HandshakeError![]const u8 {
+    var line: Io.Writer = .fixed(buffer);
+    const n = in.streamDelimiterLimit(&line, '\n', .limited(buffer.len)) catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
-        error.EndOfStream, error.StreamTooLong => return error.HandshakeFailed,
+        error.WriteFailed, error.StreamTooLong => return error.HandshakeFailed,
     };
-    return std.mem.trimEnd(u8, line, "\r\n");
+    const end = in.takeByte() catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.EndOfStream => return error.HandshakeFailed,
+    };
+    assert(end == '\n');
+    return std.mem.trimEnd(u8, buffer[0..n], "\r");
 }
 
 pub const FrameError = error{ProtocolError} || Io.Reader.Error;

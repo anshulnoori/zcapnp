@@ -3,6 +3,7 @@
 //! connection's byte streams and runs their handshakes.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Io = std.Io;
 const TlsClient = std.crypto.tls.Client;
 
@@ -61,6 +62,11 @@ pub const Link = struct {
     /// record only into room for all of it.
     tls_in_buffer: [read_buffer_bytes + TlsClient.min_buffer_len]u8,
     tls_out_buffer: [write_buffer_bytes]u8,
+
+    comptime {
+        // The head `websocket.accept` peeks leaves TLS room for a record.
+        assert(websocket.head_bytes_max <= read_buffer_bytes);
+    }
 
     /// Runs the transport's handshakes.
     pub fn open(link: *Link, io: Io, stream: Io.net.Stream, transport: Transport) !void {

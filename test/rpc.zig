@@ -12512,6 +12512,73 @@ test "a client refuses an answer of another status or with a header twice, as C+
     try ws.read_response(&in, key);
 }
 
+/// A reader that, as TLS's, adds what it reads a record at a time, and
+/// only into room for the whole record: where TLS's would fail an
+/// assertion, it fails reading.
+const RecordReader = struct {
+    interface: Io.Reader,
+    data: []const u8,
+
+    const record_bytes = 16 * 1024;
+
+    fn init(buffer: []u8, data: []const u8) RecordReader {
+        return .{
+            .interface = .{
+                .vtable = &.{ .stream = stream, .readVec = read_vec },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+            .data = data,
+        };
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        _ = w;
+        _ = limit;
+        return fill(r);
+    }
+
+    fn read_vec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        _ = data;
+        return fill(r);
+    }
+
+    fn fill(r: *Io.Reader) Io.Reader.Error!usize {
+        const reader: *RecordReader = @alignCast(@fieldParentPtr("interface", r));
+        if (reader.data.len == 0) return error.EndOfStream;
+        const n = @min(record_bytes, reader.data.len);
+        if (r.buffer.len - r.end < n) {
+            const held = r.buffered();
+            @memmove(r.buffer[0..held.len], held);
+            r.seek = 0;
+            r.end = held.len;
+        }
+        if (r.buffer.len - r.end < n) return error.ReadFailed;
+        @memcpy(r.buffer[r.end..][0..n], reader.data[0..n]);
+        r.end += n;
+        reader.data = reader.data[n..];
+        return 0;
+    }
+};
+
+test "a WebSocket handshake over TLS's reader refuses a long head instead of overrunning it" {
+    // As `Link`'s buffer for TLS: what is read ahead, and room for a record.
+    var buffer: [rpc.IoDriver.read_buffer_bytes + std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    const long: [40000]u8 = @splat('a');
+    const key = ws.client_key("the sample nonce".*);
+    var answer: RecordReader = .init(&buffer, "HTTP/1.1 101 " ++ long ++ "\r\n\r\n");
+    try testing.expectError(error.HandshakeFailed, ws.read_response(&answer.interface, key));
+
+    const request = "GET / HTTP/1.1\r\nHost: h\r\nX-Long: " ++ long ++ "\r\n" ++
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var in: RecordReader = .init(&buffer, request);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.HandshakeFailed, ws.accept(&in.interface, &out.writer));
+}
+
 test "a client writes no request for a host or path that would break its lines" {
     const key = ws.client_key(@splat(0));
     const cases = [_]struct { []const u8, []const u8 }{
