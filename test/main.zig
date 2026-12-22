@@ -1133,3 +1133,32 @@ test "generator: init_ of Data and set_ of List union members set the discrimina
     try u.set_l(try capnp.read_list(u8, mr.root(), null));
     try testing.expectEqual(gaps.Nested.U.Which.l, u.which());
 }
+
+// A default list reader copies as an empty list of its own element size,
+// as C++'s `List<T>::Reader()` does and as an unset field reads: a VOID
+// list would not read back as the field's type.
+test "a default list reader copies as an empty list of its type" {
+    var src_mb = capnp.MessageBuilder.init(gpa);
+    defer src_mb.deinit();
+    _ = try src_mb.init_root(t.TestAllTypes);
+    const bytes = try frame(&src_mb);
+    defer gpa.free(bytes);
+    var src_msg = try read_chunked(bytes, bytes.len, .{});
+    defer src_msg.deinit();
+    const src = try src_msg.get_root(t.TestAllTypes);
+    var from_null = capnp.MessageBuilder.init(gpa);
+    defer from_null.deinit();
+    const a = try from_null.init_root(t.TestAllTypes);
+    try a.set_bool_list(try src.get_bool_list());
+    try a.set_int32_list(try src.get_int32_list());
+    try a.set_text_list(try src.get_text_list());
+    try a.set_struct_list(try src.get_struct_list());
+    var from_default = capnp.MessageBuilder.init(gpa);
+    defer from_default.deinit();
+    const b = try from_default.init_root(t.TestAllTypes);
+    try b.set_bool_list(.{});
+    try b.set_int32_list(.{});
+    try b.set_text_list(.{});
+    try b.set_struct_list(.{});
+    try testing.expectEqualSlices(u8, from_null.segment(0), from_default.segment(0));
+}

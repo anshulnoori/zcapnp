@@ -417,15 +417,7 @@ pub const PointerReader = struct {
         const t = (try p.resolve()) orelse {
             // Empty, but of the expected size: a copy of it reads back as
             // that type, as C++'s `List<T>::Reader()` does.
-            const es = expected orelse return .{};
-            if (es == .inline_composite) return .{ .elem = .inline_composite };
-            const s: ListShape = .primitive(es, 0);
-            return .{
-                .elem = es,
-                .step_bits = s.step_bits,
-                .data_bits = s.data_bits,
-                .ptr_count = s.ptr_count,
-            };
+            return .empty(expected orelse .void);
         };
         if (p.nesting == 0) return error.NestingLimitExceeded;
         if (kind_of(t.tag) != .list) return error.UnexpectedPointerType;
@@ -638,6 +630,19 @@ pub const ListReader = struct {
     /// The element size on the wire.
     elem: ElementSize = .void,
     nesting: u32 = std.math.maxInt(u32),
+
+    /// An empty list of `es` elements: a copy of it reads back as a list of
+    /// that size, as C++'s `List<T>::Reader()` does.
+    pub fn empty(es: ElementSize) ListReader {
+        if (es == .inline_composite) return .{ .elem = .inline_composite };
+        const s: ListShape = .primitive(es, 0);
+        return .{
+            .elem = es,
+            .step_bits = s.step_bits,
+            .data_bits = s.data_bits,
+            .ptr_count = s.ptr_count,
+        };
+    }
 
     fn elem_bit(self: ListReader, i: u32) u64 {
         assert(i < self.len);

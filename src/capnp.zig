@@ -122,7 +122,7 @@ pub fn get_list(comptime E: type, p: PointerBuilder, default: ?[]const u8) Error
 
 pub fn ListReader(comptime E: type) type {
     return struct {
-        raw: layout.ListReader = .{},
+        raw: layout.ListReader = .empty(element_size(E)),
 
         const Self = @This();
         pub const Elem = E;
