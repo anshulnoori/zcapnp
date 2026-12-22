@@ -8188,3 +8188,51 @@ fn test_embargoes_past_calls_max(driver: Driver) !void {
 test "more promises resolving back than calls_max embargo" {
     for (drivers) |driver| try test_embargoes_past_calls_max(driver);
 }
+
+/// Every question of the vat to its peer is taken and one more call waits.
+/// The peer meanwhile passes capabilities the vat drops at once: their
+/// `Release`s go out as C++ sends them, and do not pile up behind the
+/// waiting call, which names none of them, until the session aborts.
+fn test_releases_pass_waiting_calls(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 1;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    // The vat holds the peer's capability 7, and calls it twice.
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+    });
+    var held = try r.raw.next_return(1);
+    held.deinit();
+    try r.raw.send_finish(io, 1, false);
+    _ = try r.raw.sync(io, 0);
+    const ms: MoreStuff.Client = .{ .raw = r.impl.held };
+    r.impl.held = .{};
+    defer ms.raw.release(io);
+    var promises: [2]rpc.Promise(MoreStuff.Methods.echo) = undefined;
+    for (&promises) |*p| p.* = try (try ms.echo(io)).send(io);
+    defer for (&promises) |*p| p.deinit(io);
+    _ = try r.raw.sync(io, 0);
+    for (100..100 + 500) |q| {
+        try r.call(io, .{
+            .question = @intCast(q),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.get_null.id,
+            .caps = &.{.{ .sender_hosted = 9 }},
+        });
+        var ret = try r.raw.next_return(@intCast(q));
+        ret.deinit();
+        try r.raw.send_finish(io, @intCast(q), false);
+    }
+}
+
+test "Releases no waiting call names pass the calls waiting for a question" {
+    for (drivers) |driver| try test_releases_pass_waiting_calls(driver);
+}

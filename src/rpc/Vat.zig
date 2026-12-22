@@ -1656,6 +1656,18 @@ fn queue_record_ordered(vat: *Vat, session: u16, record: Record) void {
     s.waiting.push(.{ .record = record });
 }
 
+/// Whether a call waiting for a question on `session` targets import `id`.
+fn waiting_names(vat: *Vat, session: u16, id: u32) bool {
+    const w = &vat.sessions[session].waiting;
+    for (0..w.count) |k| {
+        const e = w.items[(w.head + k) % w.items.len];
+        if (e != .slot) continue;
+        const target = vat.slots[e.slot].wire_target;
+        if (target == .imported and target.imported == id) return true;
+    }
+    return false;
+}
+
 fn record_admitted(vat: *Vat, session: u16) bool {
     const s = &vat.sessions[session];
     if (s.state != .open or s.abort != null) return false;
@@ -4327,9 +4339,14 @@ fn import_drop(vat: *Vat, imp: Import) void {
     assert(imp.remote_refs > 0);
     // A teardown drops answers before it breaks imports, which can free an
     // import's node: `queue_record` sends nothing on the closed session.
-    // Behind calls still waiting for a question, which may name the import.
+    // Behind calls still waiting for a question that name the import: a
+    // Release no call waits on goes at once, as in C++.
     const release: Record = .{ .release = .{ .id = imp.id, .count = imp.remote_refs } };
-    vat.queue_record_ordered(imp.session, release);
+    if (vat.waiting_names(imp.session, imp.id)) {
+        vat.queue_record_ordered(imp.session, release);
+    } else {
+        vat.queue_record(imp.session, release);
+    }
     const removed = vat.sessions[imp.session].imports.swapRemoveContext(imp.id, vat.ids);
     assert(removed);
 }
