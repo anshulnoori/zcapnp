@@ -9813,3 +9813,54 @@ fn test_attach_or_refuse(driver: Driver) !void {
 test "attach_or_refuse refuses while every session is open" {
     for (drivers) |driver| try test_attach_or_refuse(driver);
 }
+
+/// A bootstrap made while every question is out waits for one, as a call
+/// does, where rpc.c++ sends it whatever else is in flight: it is not
+/// broken for want of a question.
+fn test_bootstrap_waits_for_a_question(driver: Driver, hang_up: bool) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 2;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    var promises: [2]rpc.Promise(TestInterface.Methods.foo) = undefined;
+    var questions: [2]u32 = undefined;
+    for (&promises, &questions) |*p, *q| {
+        p.* = try (try client.foo(io)).send(io);
+        q.* = try raw.next_call();
+    }
+    const again: TestInterface.Client = .{ .raw = try raw.node.vat.bootstrap(io, raw.session) };
+    defer again.raw.release(io);
+    var call = try (try again.foo(io)).send(io);
+    defer call.deinit(io);
+    _ = try raw.node.vat.sync(io);
+    try testing.expect(call.failure() == null);
+    if (hang_up) {
+        try raw.stream.shutdown(io, .both);
+        try testing.expectError(error.Disconnected, call.wait(io));
+        for (&promises) |*p| p.deinit(io);
+        return;
+    }
+    for (questions) |q| try raw.send_return_caps(io, &minter, q, &.{});
+    for (&promises) |*p| {
+        _ = try p.wait(io);
+        p.deinit(io);
+    }
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 1 });
+    try raw.send_return_caps(io, &minter, try raw.next_call(), &.{});
+    _ = try call.wait(io);
+}
+
+test "a bootstrap waits for a free question" {
+    for (drivers) |driver| for ([_]bool{ false, true }) |hang_up| {
+        try test_bootstrap_waits_for_a_question(driver, hang_up);
+    };
+}

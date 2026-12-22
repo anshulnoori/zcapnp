@@ -1749,6 +1749,11 @@ fn queue_record_ordered(vat: *Vat, session: u16, record: Record) void {
     const s = &vat.sessions[session];
     if (s.waiting.is_empty()) return vat.queue_record(session, record);
     if (!vat.record_admitted(session)) return;
+    vat.waiting_record_push(s, record);
+}
+
+/// Queues an admitted record at the end of a session's `waiting`.
+fn waiting_record_push(vat: *Vat, s: *Session, record: Record) void {
     const len: u32 = @intCast(s.waiting_records.len);
     assert(s.waiting_records_count < len);
     const k = (s.waiting_records_head + s.waiting_records_count) % len;
@@ -3614,13 +3619,23 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
     while (s.state == .open) {
         const next = s.waiting.head;
         if (next == none) return;
-        if (next < vat.slots.len and s.questions == vat.options.calls_max) return;
+        const asks = next < vat.slots.len or
+            s.waiting_records[next - vat.slots.len] == .bootstrap;
+        if (asks and s.questions == vat.options.calls_max) return;
         const node = vat.waiting_pop(s);
         if (node < vat.slots.len) {
             vat.send_call_now(session, node);
-        } else {
-            // Admitted when it was queued, so it has room now too.
-            _ = vat.outbox_put(s, .{ .record = vat.waiting_record_pop(s, node) });
+            continue;
+        }
+        // Admitted when it was queued, so it has room now too.
+        switch (vat.waiting_record_pop(s, node)) {
+            .bootstrap => |p_index| {
+                vat.question_start(session, p_index);
+                _ = vat.outbox_put(s, .{ .record = .{ .bootstrap = p_index } });
+                vat.promise_routed(p_index);
+                vat.promise_unref(p_index);
+            },
+            else => |record| _ = vat.outbox_put(s, .{ .record = record }),
         }
     }
 }
@@ -4033,18 +4048,29 @@ fn question_wanted(vat: *Vat, index: u32) bool {
 
 fn start_bootstrap(vat: *Vat, session: u16, p_index: u32) void {
     const s = &vat.sessions[session];
-    const p = &vat.promises[p_index];
-    if (s.state != .open or s.questions == vat.options.calls_max) {
-        p.route = .local;
-        const f: Failure = if (s.state != .open)
-            .init(.disconnected, "connection closed")
-        else
-            .init(.overloaded, "no free question for bootstrap");
-        return vat.complete(p_index, none, f);
+    if (s.state != .open) {
+        return vat.fail_bootstrap(p_index, .init(.disconnected, "connection closed"));
     }
+    if (s.waiting.is_empty() and s.questions < vat.options.calls_max) {
+        return vat.send_bootstrap(session, p_index);
+    }
+    // It waits for a question in turn, as a call does, holding its promise.
+    if (!vat.record_admitted(session)) {
+        return vat.fail_bootstrap(p_index, .init(.overloaded, "too many unwritten messages"));
+    }
+    vat.promise_ref(p_index);
+    vat.waiting_record_push(s, .{ .bootstrap = p_index });
+}
+
+fn send_bootstrap(vat: *Vat, session: u16, p_index: u32) void {
     vat.question_start(session, p_index);
     vat.queue_record(session, .{ .bootstrap = p_index });
     vat.promise_routed(p_index);
+}
+
+fn fail_bootstrap(vat: *Vat, p_index: u32, failure: Failure) void {
+    vat.promises[p_index].route = .local;
+    vat.complete(p_index, none, failure);
 }
 
 // ---------------------------------------------------------------------------
@@ -5185,8 +5211,12 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
         const node = vat.waiting_pop(s);
         if (node < vat.slots.len) {
             vat.fail_call(node, failure);
-        } else {
-            _ = vat.waiting_record_pop(s, node);
+        } else switch (vat.waiting_record_pop(s, node)) {
+            .bootstrap => |p_index| {
+                vat.fail_bootstrap(p_index, failure);
+                vat.promise_unref(p_index);
+            },
+            else => {},
         }
     }
     // Each answer leaves the map before it is released: releasing one can
