@@ -84,7 +84,8 @@ pub const Client = struct {
     /// when it leads to a peer or is broken. As `CapabilityServerSet`
     /// does in C++, compare the result's `ptr` with servers you own.
     /// Waiting can be canceled. Fails with `Overloaded` while
-    /// `(sessions_max + 1) * calls_max` others wait.
+    /// `(sessions_max + 1) * calls_max` others wait. From a server method,
+    /// it answers at once, and fails with `Overloaded` where it would wait.
     pub fn local_server(self: Client, io: Io) Error!?Server {
         const vat = self.vat orelse return null;
         return vat.local_server(io, self);

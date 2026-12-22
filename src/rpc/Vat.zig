@@ -1425,6 +1425,7 @@ fn shutdown(vat: *Vat) void {
 /// posted before, and freed every client released before. Any task but
 /// the actor's.
 pub fn sync(vat: *Vat, io: Io) Error!Usage {
+    if (vat.in_method()) @panic("a server method waits in sync: only the actor running it could end the wait");
     var s: Sync = .{};
     try vat.post(io, .{ .sync = &s });
     // The actor writes into `s` once it applies the barrier, so a canceled
@@ -2213,11 +2214,22 @@ fn resolve_local(vat: *Vat, node: Client, to: Client) void {
 /// The server in this vat that `c` leads to once it resolves and every
 /// call made to it before has been delivered, or null when it leads
 /// anywhere else. Waits for promises, pipelines, and embargoes on the way,
-/// as a call would. Any task but the actor's.
-/// Fails with `Overloaded` when every probe is in use.
+/// as a call would. Fails with `Overloaded` when every probe is in use.
+/// From a server method of this vat, which runs on the actor, it answers
+/// at once, and fails with `Overloaded` where a task would wait.
 pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
     if (c.is_null()) return null;
     if (vat.closed.load(.acquire)) return error.Closed;
+    if (vat.in_method()) {
+        if (c.vat != vat) return null;
+        vat.check_client(c);
+        const at = vat.walk(c.index);
+        if (vat.waits_at(at) != null) return error.Overloaded;
+        return switch (vat.clients[at].kind) {
+            .local => |server| server,
+            else => null,
+        };
+    }
     if (vat.probes_local.fetchAdd(1, .acquire) >= probes_local_max(vat.options)) {
         _ = vat.probes_local.fetchSub(1, .release);
         return error.Overloaded;

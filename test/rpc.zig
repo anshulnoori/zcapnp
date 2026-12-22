@@ -9018,3 +9018,41 @@ test "a release hook sends while the inbox is full" {
     try testing.expectEqual(1, held.count);
     try held.finish_all(io);
 }
+
+/// Unwraps a capability it holds from inside its method.
+const Unwrapper = struct {
+    io: Io,
+    held: rpc.Client,
+    found: ?rpc.Server = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *Unwrapper, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.found = try self.held.local_server(self.io);
+        try (try call.results()).set_x("done");
+    }
+};
+
+// `local_server` from a server method answers on the actor at once, where
+// waiting for the actor would hang the vat.
+fn test_local_server_in_method(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const vat = try chain.add(io, driver, null);
+    var inner: DeferFoo = .{ .hold = false };
+    const server = rpc.Server.of(TestInterface, &inner);
+    const held = try vat.local_client(io, server);
+    defer held.release(io);
+    var impl: Unwrapper = .{ .io = io, .held = held };
+    const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var promise = try (try client.foo(io)).send(io);
+    defer promise.deinit(io);
+    try wait_bounded(io, &promise);
+    try testing.expectEqual(server.ptr, impl.found.?.ptr);
+}
+
+test "local_server from a server method answers at once" {
+    for (drivers) |driver| try test_local_server_in_method(driver);
+}
