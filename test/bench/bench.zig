@@ -227,7 +227,7 @@ fn ping_send(io: Io, bench: Bench.Client, n: u64) !rpc.Promise(Ping) {
 
 fn ping_wait(io: Io, promise: *rpc.Promise(Ping), n: u64) !void {
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     if ((try response.results()).get_n() != n) return error.WrongAnswer;
 }
 
@@ -290,7 +290,7 @@ fn push_send(io: Io, bench: Bench.Client, data: []const u8) !rpc.Promise(Push) {
 
 fn push_wait(io: Io, promise: *rpc.Promise(Push), bytes: u64) !void {
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     if ((try response.results()).get_size() != bytes) return error.WrongAnswer;
 }
 

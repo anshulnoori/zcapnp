@@ -111,7 +111,7 @@ const value = try promise.pipeline().get_value(io);
 defer value.raw.release(io);
 var read = try (try value.read(io)).send(io);
 defer read.deinit(io);
-var response = try read.wait(io);
+const response = try read.wait(io);
 const result = (try response.results()).get_value();
 ```
 

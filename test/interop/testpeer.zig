@@ -255,7 +255,7 @@ fn call_foo_on(io: Io, cap: TestInterface.Client) !void {
     (try request.params()).set_j(true);
     var promise = try request.send(io);
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     if (!std.mem.eql(u8, "foo", try (try response.results()).get_x())) return error.Failed;
 }
 
@@ -489,9 +489,9 @@ fn set_pipeline(io: Io, client: TestPipeline.Client) !void {
     const extends: TestExtends.Client = .{ .raw = cap.raw };
     var grault_promise = try (try extends.grault(io)).send(io);
     defer grault_promise.deinit(io);
-    var response = try foo_promise.wait(io);
+    const response = try foo_promise.wait(io);
     if (!std.mem.eql(u8, "bar", try (try response.results()).get_x())) return error.Failed;
-    var grault = try grault_promise.wait(io);
+    const grault = try grault_promise.wait(io);
     if ((try grault.results()).get_int32_field() != -12345678) return error.Failed;
     // The original call never completes.
     if (promise.failure() != null) return error.Failed;
@@ -542,7 +542,7 @@ fn tail_call(vat: *rpc.Vat, io: Io, caller: TailCaller.Client) !void {
     const c = try promise.pipeline().get_c(io);
     defer c.raw.release(io);
     var call0 = try call_sequence(io, c, 0);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     const results = try response.results();
     if (results.get_i() != 456) return error.Failed;
     if (!std.mem.eql(u8, "from TestTailCaller", try results.get_t())) return error.Failed;
@@ -588,7 +588,7 @@ fn call_sequence(io: Io, cap: TestCallOrder.Client, expected: u32) !rpc.Promise(
 
 fn sequence_of(io: Io, promise: *rpc.Promise(TestCallOrder.Methods.get_call_sequence)) !u32 {
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     return (try response.results()).get_n();
 }
 
@@ -601,7 +601,7 @@ fn round_trip(io: Io, client: MoreStuff.Client) !void {
 
 fn expect_bar(io: Io, promise: anytype) !void {
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     if (!std.mem.eql(u8, "bar", try (try response.results()).get_s())) return error.Failed;
 }
 
@@ -766,7 +766,7 @@ fn stream_all(io: Io, client: Streaming.Client) !void {
     }
     var finish = try (try client.finish_stream(io)).send(io);
     defer finish.deinit(io);
-    var response = try finish.wait(io);
+    const response = try finish.wait(io);
     const results = try response.results();
     if (results.get_total_i() != total or results.get_total_j() != 0) return error.WrongTotal;
 }

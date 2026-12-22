@@ -3017,7 +3017,7 @@ pub const RawResponse = struct {
     /// kept in the promise's entry so the response can move.
     reader: ?*layout.MessageReader,
 
-    pub fn content(self: *RawResponse) Error!layout.PointerReader {
+    pub fn content(self: RawResponse) Error!layout.PointerReader {
         const r = self.reader orelse return .{};
         const ret = try (try r.get_root(wire.Message)).get_return();
         return (try ret.get_results()).get_content();

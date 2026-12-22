@@ -304,7 +304,7 @@ pub fn Response(comptime M: type) type {
     return struct {
         raw: Vat.RawResponse,
 
-        pub fn results(self: *@This()) Error!M.Results.Reader {
+        pub fn results(self: @This()) Error!M.Results.Reader {
             return capnp.read_as(M.Results, try self.raw.content());
         }
     };

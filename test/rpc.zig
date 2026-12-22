@@ -196,7 +196,7 @@ fn expect_foo(io: Io, cap: TestInterface.Client) !void {
     params.set_j(true);
     var promise = try request.send(io);
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     if (!std.mem.eql(u8, "foo", try (try response.results()).get_x())) return error.Failed;
 }
 
@@ -210,7 +210,7 @@ const CallSequence = rpc.Promise(t.TestCallOrder.Methods.get_call_sequence);
 
 fn sequence_of(io: Io, promise: *CallSequence) !u32 {
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     return (try response.results()).get_n();
 }
 
@@ -526,9 +526,9 @@ fn test_pipelining(driver: Driver) !void {
     // loop: here the vats run while the test does.
     promise.deinit(io);
 
-    var response = try foo_promise.wait(io);
+    const response = try foo_promise.wait(io);
     try testing.expectEqualStrings("bar", try (try response.results()).get_x());
-    var response2 = try grault_promise.wait(io);
+    const response2 = try grault_promise.wait(io);
     const all = try response2.results();
     try testing.expectEqual(-12345678, all.get_int32_field());
     try testing.expectEqualStrings("foo", try all.get_text_field());
@@ -587,7 +587,7 @@ fn test_large_messages(driver: Driver) !void {
         defer c.deinit(io);
         defer g.deinit(io);
         _ = try c.wait(io);
-        var response = try g.wait(io);
+        const response = try g.wait(io);
         try testing.expect(LargeImpl.check(try (try response.results()).get_data_field(), 11));
     }
     // A message larger than `message_bytes_max` fails as too large, not as
@@ -668,11 +668,11 @@ fn test_release(driver: Driver) !void {
     defer client.raw.release(io);
 
     var p1 = try (try client.get_handle(io)).send(io);
-    var r1 = try p1.wait(io);
+    const r1 = try p1.wait(io);
     const handle1 = (try (try r1.results()).get_handle()).raw.dup();
     p1.deinit(io);
     var p2 = try (try client.get_handle(io)).send(io);
-    var r2 = try p2.wait(io);
+    const r2 = try p2.wait(io);
     const handle2 = (try (try r2.results()).get_handle()).raw.dup();
     try testing.expectEqual(2, impl.handle_count.load(.monotonic));
 
@@ -717,13 +717,13 @@ fn test_retainandrelease(driver: Driver) !void {
     {
         var p = try (try client.call_held(io)).send(io);
         defer p.deinit(io);
-        var r = try p.wait(io);
+        const r = try p.wait(io);
         try testing.expectEqualStrings("bar", try (try r.results()).get_s());
     }
     {
         var p = try (try client.get_held(io)).send(io);
         defer p.deinit(io);
-        var r = try p.wait(io);
+        const r = try p.wait(io);
         const copy = try (try r.results()).get_cap();
         // The held capability is this vat's own: calling it stays local.
         try expect_foo(io, copy);
@@ -731,7 +731,7 @@ fn test_retainandrelease(driver: Driver) !void {
         try (try request.params()).set_cap(copy);
         var p2 = try request.send(io);
         defer p2.deinit(io);
-        var r2 = try p2.wait(io);
+        const r2 = try p2.wait(io);
         try testing.expectEqualStrings("bar", try (try r2.results()).get_s());
     }
     try testing.expectEqual(3, chained.load(.monotonic));
@@ -803,9 +803,9 @@ fn test_promise_resolve(driver: Driver) !void {
     promise.resolver.resolve(io, local);
     local.release(io);
 
-    var response = try call.wait(io);
+    const response = try call.wait(io);
     try testing.expectEqualStrings("bar", try (try response.results()).get_s());
-    var response2 = try call2.wait(io);
+    const response2 = try call2.wait(io);
     try testing.expectEqualStrings("bar", try (try response2.results()).get_s());
     try testing.expectEqual(3, count.load(.monotonic));
     try testing.expectEqual(2, chained.load(.monotonic));
@@ -1172,7 +1172,7 @@ fn test_send_twice(driver: Driver) !void {
         try (try request.params()).set_cap(.{ .raw = cap });
         var call = try request.send(io);
         defer call.deinit(io);
-        var response = try call.wait(io);
+        const response = try call.wait(io);
         try testing.expectEqualStrings("bar", try (try response.results()).get_s());
     }
     var sequence = try call_sequence(io, .{ .raw = client.raw }, 1);
@@ -1187,9 +1187,9 @@ fn test_send_twice(driver: Driver) !void {
         defer call.deinit(io);
         var call2 = try request2.send(io);
         defer call2.deinit(io);
-        var response = try call.wait(io);
+        const response = try call.wait(io);
         try testing.expectEqualStrings("bar", try (try response.results()).get_s());
-        var response2 = try call2.wait(io);
+        const response2 = try call2.wait(io);
         try testing.expectEqualStrings("bar", try (try response2.results()).get_s());
     }
     // The server's tasks release `cap` after they return "bar".
@@ -1461,7 +1461,7 @@ fn test_local_basic(driver: Driver) !void {
     defer foo_promise.deinit(io);
     var bar_promise = try (try client.bar(io)).send(io);
     defer bar_promise.deinit(io);
-    var response = try foo_promise.wait(io);
+    const response = try foo_promise.wait(io);
     try testing.expectEqualStrings("foo", try (try response.results()).get_x());
     try testing.expectError(error.Unimplemented, bar_promise.wait(io));
     try testing.expectEqual(1, count.load(.monotonic));
@@ -1488,9 +1488,9 @@ fn test_local_inheritance(driver: Driver) !void {
     defer foo_promise.deinit(io);
     var grault_promise = try (try client.grault(io)).send(io);
     defer grault_promise.deinit(io);
-    var grault = try grault_promise.wait(io);
+    const grault = try grault_promise.wait(io);
     try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
-    var response = try foo_promise.wait(io);
+    const response = try foo_promise.wait(io);
     try testing.expectEqualStrings("bar", try (try response.results()).get_x());
     try testing.expectEqual(2, count.load(.monotonic));
 }
@@ -1524,7 +1524,7 @@ fn test_local_pipelining(driver: Driver, wait_first: bool) !void {
     in_cap.release(io);
     var promise = try request.send(io);
     if (wait_first) {
-        var response = try promise.wait(io);
+        const response = try promise.wait(io);
         try testing.expectEqualStrings("bar", try (try response.results()).get_s());
     }
     const out_cap = try promise.pipeline().get_out_box().get_cap(io);
@@ -1539,9 +1539,9 @@ fn test_local_pipelining(driver: Driver, wait_first: bool) !void {
     const extends: t.TestExtends.Client = .{ .raw = out_cap.raw };
     var grault_promise = try (try extends.grault(io)).send(io);
     defer grault_promise.deinit(io);
-    var response = try foo_promise.wait(io);
+    const response = try foo_promise.wait(io);
     try testing.expectEqualStrings("bar", try (try response.results()).get_x());
-    var grault = try grault_promise.wait(io);
+    const grault = try grault_promise.wait(io);
     try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
     try testing.expectEqual(3, count.load(.monotonic));
     try testing.expectEqual(1, chained.load(.monotonic));
@@ -1589,9 +1589,9 @@ fn test_set_pipeline(driver: Driver, remote: bool, from_task: bool) !void {
     var grault_promise = try (try extends.grault(io)).send(io);
     defer grault_promise.deinit(io);
 
-    var response = try foo_promise.wait(io);
+    const response = try foo_promise.wait(io);
     try testing.expectEqualStrings("bar", try (try response.results()).get_x());
-    var grault = try grault_promise.wait(io);
+    const grault = try grault_promise.wait(io);
     try testing.expectEqual(-12345678, (try grault.results()).get_int32_field());
     try testing.expectEqual(3, count.load(.monotonic));
     // The original call never completed.
@@ -1690,7 +1690,7 @@ fn test_settle_waits_for_deferred_calls(driver: Driver) !void {
     try testing.expectEqual(1, foo_count.load(.monotonic));
     const vat = p.raw.vat;
     try testing.expect(vat.promises[p.raw.handle.index].event.isSet());
-    var r = try p.wait(io);
+    const r = try p.wait(io);
     try testing.expectEqualStrings("bar", try (try r.results()).get_s());
 }
 
@@ -1828,7 +1828,7 @@ fn test_tail_call(driver: Driver, where: enum { remote, local, third }) !void {
     var c = try promise.pipeline().get_c(io);
     var call0 = try call_sequence(io, c, 0);
     {
-        var response = try promise.wait(io);
+        const response = try promise.wait(io);
         const results = try response.results();
         try testing.expectEqual(456, results.get_i());
         try testing.expectEqualStrings("from TestTailCaller", try results.get_t());
@@ -4939,7 +4939,7 @@ fn test_streaming_blocks_later_calls(driver: Driver) !void {
     try testing.expectEqual(579, impl.i_sum);
 
     impl.fulfill(io);
-    var response = try p4.wait(io);
+    const response = try p4.wait(io);
     const results = try response.results();
     try testing.expectEqual(579, results.get_total_i());
     try testing.expectEqual(321, results.get_total_j());
@@ -4981,7 +4981,7 @@ fn test_streaming_can_be_canceled(driver: Driver) !void {
     try testing.expectEqual(0, impl.j_sum);
 
     impl.fulfill(io);
-    var response = try p4.wait(io);
+    const response = try p4.wait(io);
     const results = try response.results();
     try testing.expectEqual(579, results.get_total_i());
     try testing.expectEqual(0, results.get_total_j());
@@ -5276,7 +5276,7 @@ fn test_streaming_survives_dropped_client(driver: Driver) !void {
         try testing.expect(!impl.running_i.?.is_canceled());
         impl.fulfill(io);
     }
-    var response = try finish.wait(io);
+    const response = try finish.wait(io);
     try testing.expectEqual(579, (try response.results()).get_total_i());
     try settle(io, &pair, 0);
 }
@@ -8389,7 +8389,7 @@ test "a deferred handle used again after finish does nothing" {
         d.finish(io);
     }
     for (promises[1 .. i + 1]) |*p| {
-        var response = try p.wait(io);
+        const response = try p.wait(io);
         try testing.expectEqualStrings("later", try (try response.results()).get_x());
         p.deinit(io);
     }
@@ -8433,7 +8433,7 @@ test "a deferred handle tail-called after finish does nothing" {
         d.finish(io);
     }
     for (promises[1 .. i + 1]) |*p| {
-        var response = try p.wait(io);
+        const response = try p.wait(io);
         try testing.expectEqualStrings("later", try (try response.results()).get_x());
         p.deinit(io);
     }
@@ -8595,7 +8595,7 @@ fn test_response_budget(driver: Driver) !void {
     var promise = try request.send(io);
     defer promise.deinit(io);
     for (0..3) |_| {
-        var response = try promise.wait(io);
+        const response = try promise.wait(io);
         for (0..2) |_| try testing.expectEqual(2000, (try (try response.results()).get_x()).len);
     }
 }

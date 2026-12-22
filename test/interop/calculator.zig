@@ -380,7 +380,7 @@ fn call_function(io: Io, function: Function.Client, values: []const f64) !f64 {
     for (values, 0..) |v, i| list.set(@intCast(i), v);
     var promise = try request.send(io);
     defer promise.deinit(io);
-    var response = try promise.wait(io);
+    const response = try promise.wait(io);
     return (try response.results()).get_value();
 }
 
