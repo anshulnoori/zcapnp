@@ -12846,6 +12846,324 @@ fn test_ws_refuses_text(driver: Driver) !void {
     try testing.expect(try peer.closed());
 }
 
+/// A hand-driven TLS 1.3 server for a vat's TLS client, which std's TLS
+/// lacks: x25519 and AES-128-GCM-SHA256, with a certificate the client
+/// does not verify. `flush` encrypts what was written to `out`, and `in`
+/// reads what the vat sent.
+const TlsVatPeer = struct {
+    node: Node,
+    actors: Io.Group = .init,
+    connections: Io.Group = .init,
+    stream: Io.net.Stream,
+    net_in: Io.net.Stream.Reader,
+    net_in_buffer: [tls.max_ciphertext_record_len]u8,
+    out: Io.Writer.Allocating,
+    in: Io.Reader,
+    in_buffer: [tls.max_ciphertext_record_len]u8,
+    /// The keys of what the server writes, then of what the client writes.
+    keys: [2]Keys,
+
+    const tls = std.crypto.tls;
+    const Aead = std.crypto.aead.aes_gcm.Aes128Gcm;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+    const X25519 = std.crypto.dh.X25519;
+
+    const Keys = struct {
+        key: [Aead.key_length]u8,
+        iv: [Aead.nonce_length]u8,
+        seq: u64 = 0,
+
+        fn of(secret: [Hkdf.prk_length]u8) Keys {
+            return .{
+                .key = tls.hkdfExpandLabel(Hkdf, secret, "key", "", Aead.key_length),
+                .iv = tls.hkdfExpandLabel(Hkdf, secret, "iv", "", Aead.nonce_length),
+            };
+        }
+
+        fn nonce(keys: *Keys) [Aead.nonce_length]u8 {
+            var n = keys.iv;
+            const seq = std.mem.toBytes(std.mem.nativeToBig(u64, keys.seq));
+            for (n[n.len - 8 ..], seq) |*b, s| b.* ^= s;
+            keys.seq += 1;
+            return n;
+        }
+    };
+
+    fn init(peer: *TlsVatPeer, io: Io, driver: Driver, bootstrap: rpc.Server) !void {
+        peer.actors = .init;
+        peer.connections = .init;
+        var options = Pair.options;
+        options.bootstrap = bootstrap;
+        try peer.node.start(io, driver, options, &peer.actors);
+        errdefer {
+            peer.node.stop(io);
+            peer.connections.cancel(io);
+            peer.actors.cancel(io);
+            peer.node.deinit();
+        }
+        const a, const b = try loopback(io);
+        peer.stream = a;
+        peer.net_in = a.reader(io, &peer.net_in_buffer);
+        peer.out = .init(testing.allocator);
+        errdefer peer.out.deinit();
+        peer.in = .{
+            .buffer = &peer.in_buffer,
+            .vtable = &.{ .stream = stream_record, .readVec = read_record },
+            .seek = 0,
+            .end = 0,
+        };
+        // The handshakes run together: the client's in the attaching task.
+        var accepted = try io.concurrent(handshake, .{ peer, io });
+        const transport: rpc.IoDriver.Transport = .{
+            .tls = .{ .host = .no_verification, .ca = .no_verification },
+        };
+        _ = switch (driver) {
+            .io => rpc.IoDriver.attach_over(&peer.node.vat, io, &peer.connections, b, transport),
+            .uring => if (builtin.os.tag == .linux)
+                peer.node.uring.attach_over(io, b, transport)
+            else
+                unreachable,
+            .websocket, .uring_websocket, .tls, .uring_tls, .wss, .uring_wss => unreachable,
+        } catch |err| {
+            _ = accepted.cancel(io) catch {};
+            return err;
+        };
+        try accepted.await(io);
+    }
+
+    fn deinit(peer: *TlsVatPeer, io: Io) void {
+        peer.stream.close(io);
+        peer.node.stop(io);
+        peer.connections.cancel(io);
+        peer.actors.cancel(io);
+        peer.node.deinit();
+        peer.out.deinit();
+    }
+
+    fn handshake(peer: *TlsVatPeer, io: Io) !void {
+        const r = &peer.net_in.interface;
+        var transcript: Sha256 = .init(.{});
+        const head = try r.takeArray(5);
+        const hello = try r.take(std.mem.readInt(u16, head[3..5], .big));
+        transcript.update(hello);
+        // The session id, then the client's x25519 key share.
+        var at: usize = 4 + 2 + 32;
+        const session_id = hello[at + 1 ..][0..32].*;
+        at += 1 + 32;
+        at += 2 + std.mem.readInt(u16, hello[at..][0..2], .big);
+        at += 1 + hello[at];
+        at += 2;
+        var client_key: ?[32]u8 = null;
+        while (at < hello.len) {
+            const kind = std.mem.readInt(u16, hello[at..][0..2], .big);
+            const len = std.mem.readInt(u16, hello[at + 2 ..][0..2], .big);
+            const body = hello[at + 4 ..][0..len];
+            at += 4 + len;
+            if (kind != @backingInt(tls.ExtensionType.key_share)) continue;
+            var i: usize = 2;
+            while (i < body.len) {
+                const group = std.mem.readInt(u16, body[i..][0..2], .big);
+                const n = std.mem.readInt(u16, body[i + 2 ..][0..2], .big);
+                const x25519 = @backingInt(tls.NamedGroup.x25519);
+                if (group == x25519) client_key = body[i + 4 ..][0..32].*;
+                i += 4 + n;
+            }
+        }
+        const kp = X25519.KeyPair.generateDeterministic(@splat(7));
+        const shared = try X25519.scalarmult(kp.secret_key, client_key orelse return error.NoKey);
+
+        const server_hello = [_]u8{ 2, 0, 0, 118, 3, 3 } ++ @as([32]u8, @splat(1)) ++ [_]u8{32} ++
+            session_id ++ [_]u8{ 0x13, 0x01, 0, 0, 46 } ++ [_]u8{ 0, 0x2b, 0, 2, 3, 4 } ++
+            [_]u8{ 0, 0x33, 0, 0x24, 0, 0x1d, 0, 32 } ++ kp.public_key;
+        transcript.update(&server_hello);
+        var w = peer.stream.writer(io, &.{});
+        try w.interface.writeAll(&[_]u8{ 0x16, 3, 3, 0, server_hello.len } ++ server_hello);
+        // The client takes the handshake keys at a change of cipher spec.
+        try w.interface.writeAll(&.{ 0x14, 3, 3, 0, 1, 1 });
+
+        const zeroes: [32]u8 = @splat(0);
+        const empty = tls.emptyHash(Sha256);
+        const early = Hkdf.extract(&[1]u8{0}, &zeroes);
+        const hs_derived = tls.hkdfExpandLabel(Hkdf, early, "derived", &empty, 32);
+        const hs_secret = Hkdf.extract(&hs_derived, &shared);
+        const ap_derived = tls.hkdfExpandLabel(Hkdf, hs_secret, "derived", &empty, 32);
+        const master = Hkdf.extract(&ap_derived, &zeroes);
+        const hello_hash = transcript.peek();
+        const server_hs = tls.hkdfExpandLabel(Hkdf, hs_secret, "s hs traffic", &hello_hash, 32);
+        var hs_keys: Keys = .of(server_hs);
+
+        const signer = try Ecdsa.KeyPair.generateDeterministic(@splat(9));
+        const cert = certificate(signer.public_key.toUncompressedSec1());
+        var flight: Io.Writer.Allocating = .init(testing.allocator);
+        defer flight.deinit();
+        const f = &flight.writer;
+        try f.writeAll(&.{ 8, 0, 0, 2, 0, 0 });
+        try f.writeAll(&[_]u8{ 11, 0, 0, cert.len + 9, 0, 0, 0, cert.len + 5, 0, 0, cert.len });
+        try f.writeAll(&cert);
+        try f.writeAll(&.{ 0, 0 });
+        transcript.update(flight.written());
+        const pad: [64]u8 = @splat(' ');
+        const signed = pad ++ "TLS 1.3, server CertificateVerify\x00" ++ transcript.peek();
+        var der: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
+        const sig = (try signer.sign(signed, null)).toDer(&der);
+        const verify = [_]u8{ 15, 0, 0, @intCast(4 + sig.len), 4, 3, 0, @intCast(sig.len) };
+        try f.writeAll(&verify);
+        try f.writeAll(sig);
+        transcript.update(flight.written()[flight.written().len - verify.len - sig.len ..]);
+        const finished_key = tls.hkdfExpandLabel(Hkdf, server_hs, "finished", "", Hmac.key_length);
+        const finished = [_]u8{ 20, 0, 0, 32 } ++ tls.hmac(Hmac, &transcript.peek(), finished_key);
+        try f.writeAll(&finished);
+        transcript.update(&finished);
+        try write_record(&w.interface, &hs_keys, .handshake, flight.written());
+        try w.interface.flush();
+
+        const hash = transcript.peek();
+        peer.keys = .{
+            .of(tls.hkdfExpandLabel(Hkdf, master, "s ap traffic", &hash, 32)),
+            .of(tls.hkdfExpandLabel(Hkdf, master, "c ap traffic", &hash, 32)),
+        };
+        // The client's change of cipher spec and `Finished`, unchecked.
+        for (0..2) |_| {
+            const h = try r.takeArray(5);
+            try r.discardAll(std.mem.readInt(u16, h[3..5], .big));
+        }
+    }
+
+    /// A self-signed X.509 certificate for `key`, as little as std parses.
+    fn certificate(key: [65]u8) [168]u8 {
+        const ecdsa_sha256 = [_]u8{ 0x30, 10, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2 };
+        const time = [_]u8{ 0x17, 13 } ++ "250101000000Z".*;
+        const tbs = [_]u8{ 0x30, 0x81, 147, 0xa0, 3, 2, 1, 2, 2, 1, 1 } ++ ecdsa_sha256 ++
+            [_]u8{ 0x30, 0, 0x30, 30 } ++ time ++ time ++ [_]u8{ 0x30, 0, 0x30, 89, 0x30, 19 } ++
+            [_]u8{ 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1 } ++
+            [_]u8{ 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7, 3, 66, 0 } ++ key;
+        return [_]u8{ 0x30, 0x81, 165 } ++ tbs ++ ecdsa_sha256 ++ [_]u8{ 3, 1, 0 };
+    }
+
+    fn write_record(
+        w: *Io.Writer,
+        keys: *Keys,
+        kind: tls.ContentType,
+        bytes: []const u8,
+    ) !void {
+        var plain: [tls.max_ciphertext_inner_record_len + 1]u8 = undefined;
+        assert(bytes.len < plain.len);
+        @memcpy(plain[0..bytes.len], bytes);
+        plain[bytes.len] = @backingInt(kind);
+        const inner = plain[0 .. bytes.len + 1];
+        var header: [5]u8 = .{ 0x17, 3, 3, 0, 0 };
+        std.mem.writeInt(u16, header[3..5], @intCast(inner.len + Aead.tag_length), .big);
+        var cipher: [plain.len]u8 = undefined;
+        var tag: [Aead.tag_length]u8 = undefined;
+        Aead.encrypt(cipher[0..inner.len], &tag, inner, &header, keys.nonce(), keys.key);
+        try w.writeAll(&header);
+        try w.writeAll(cipher[0..inner.len]);
+        try w.writeAll(&tag);
+    }
+
+    /// Sends what was written to `out`, in records, then a `close_notify`
+    /// when `close` is set, in one write, and leaves the socket open.
+    fn flush(peer: *TlsVatPeer, io: Io, close: bool) !void {
+        var wire: Io.Writer.Allocating = .init(testing.allocator);
+        defer wire.deinit();
+        var rest = peer.out.written();
+        while (rest.len > 0) {
+            const n = @min(rest.len, tls.max_ciphertext_inner_record_len);
+            try write_record(&wire.writer, &peer.keys[0], .application_data, rest[0..n]);
+            rest = rest[n..];
+        }
+        peer.out.clearRetainingCapacity();
+        if (close) try write_record(&wire.writer, &peer.keys[0], .alert, &.{ 1, 0 });
+        var w = peer.stream.writer(io, &.{});
+        try w.interface.writeAll(wire.written());
+    }
+
+    fn send_message(peer: *TlsVatPeer, io: Io, msg: *capnp.MessageBuilder) !void {
+        try capnp.write_message(&peer.out.writer, msg);
+        try peer.flush(io, false);
+    }
+
+    /// The next message from the vat, or null once its TLS ended.
+    fn next(peer: *TlsVatPeer) !?capnp.Message {
+        return capnp.read_message(testing.allocator, &peer.in, .{}) catch |err| switch (err) {
+            error.EndOfStream => null,
+            else => err,
+        };
+    }
+
+    fn stream_record(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        _ = w;
+        _ = limit;
+        return read_record(r, &.{});
+    }
+
+    /// Decrypts the vat's next record into the buffer. A `close_notify`
+    /// ends the stream.
+    fn read_record(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        _ = data;
+        const peer: *TlsVatPeer = @alignCast(@fieldParentPtr("in", r));
+        const net = &peer.net_in.interface;
+        const head = (try net.takeArray(5)).*;
+        const len = std.mem.readInt(u16, head[3..5], .big);
+        if (len < Aead.tag_length + 1) return error.ReadFailed;
+        const record = try net.take(len);
+        const cipher = record[0 .. len - Aead.tag_length];
+        const tag = record[cipher.len..][0..Aead.tag_length].*;
+        const held = r.buffered();
+        @memmove(r.buffer[0..held.len], held);
+        r.seek = 0;
+        r.end = held.len;
+        assert(r.end + cipher.len <= r.buffer.len);
+        const plain = r.buffer[r.end..][0..cipher.len];
+        const keys = &peer.keys[1];
+        Aead.decrypt(plain, cipher, tag, &head, keys.nonce(), keys.key) catch {
+            return error.ReadFailed;
+        };
+        const kind: tls.ContentType = @fromBackingInt(plain[plain.len - 1]);
+        switch (kind) {
+            .application_data => r.end += plain.len - 1,
+            .alert => return error.EndOfStream,
+            else => return error.ReadFailed,
+        }
+        return 0;
+    }
+};
+
+/// Every message sent before a TLS `close_notify` reaches the vat, as on
+/// TCP before the peer half-closes: the one after a turn's batch too.
+fn test_tls_messages_before_close_notify(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: TlsVatPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    // One more than the vat takes in a turn, in one write with the end.
+    const sent = Pair.options.calls_max + 1;
+    for (0..sent) |question| {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const bootstrap = try (try msg.init_root(rpc.wire.Message)).init_bootstrap();
+        bootstrap.set_question_id(@intCast(question));
+        try capnp.write_message(&peer.out.writer, &msg);
+    }
+    try peer.flush(io, true);
+    for (0..sent) |question| {
+        var reply = (try peer.next()) orelse return error.ConnectionClosed;
+        defer reply.deinit();
+        const root = try reply.get_root(rpc.wire.Message);
+        try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+        try testing.expectEqual(question, (try root.get_return()).get_answer_id());
+    }
+}
+
+test "a vat over TLS reads every message before a close_notify" {
+    for (drivers) |driver| try test_tls_messages_before_close_notify(driver);
+}
+
 /// A message read while every slot is taken goes to the vat once one is
 /// free, without waiting for the peer to send more.
 fn test_ws_waits_for_a_slot(driver: Driver) !void {
