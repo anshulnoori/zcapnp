@@ -384,7 +384,7 @@ pub fn Call(comptime M: type) type {
 
         /// Ends the method with `request`, from `tail_request`: the caller
         /// gets its results, and its calls pipelined on this one go to it.
-        /// Return without writing results; the method may not defer too.
+        /// Write no results, before or after; the method may not defer too.
         pub fn tail_call(self: Self, request: anytype) void {
             comptime check_tail(M, @TypeOf(request).Method);
             self.ctx.tail_call(request.raw);

@@ -3259,6 +3259,9 @@ pub const CallContext = struct {
         // After `defer_return` the results are the handle's: the method's
         // copy of the context would take a slot nobody sends or frees.
         assert(io != null or !self.deferred);
+        // After `tail_call` the results are the tail call's: a slot taken
+        // now would never be sent or freed.
+        assert(self.tail_slot == none);
         return self.vat.return_content(&self.results_slot, io);
     }
 
