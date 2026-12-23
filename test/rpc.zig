@@ -15306,3 +15306,101 @@ test "a vat shutdown ends a transport handshake in progress" {
     try test_shutdown_ends_handshake(.websocket);
     if (builtin.os.tag == .linux) try test_shutdown_ends_handshake(.uring_websocket);
 }
+
+/// A teardown in `run_aborts` lifts an embargo, whose held call reaches a
+/// local method that ends with a tail call. The tail call must run before
+/// the command ends: `run_deferred` asserts nothing is left.
+fn wait_for_call(b: *Raw, arrived: *std.atomic.Value(u32)) void {
+    while (true) {
+        var m = (b.next() catch null) orelse {
+            arrived.store(2, .release);
+            return;
+        };
+        defer m.deinit();
+        const root = m.get_root(rpc.wire.Message) catch return;
+        if (root.which() == .call) break;
+    }
+    arrived.store(1, .release);
+}
+
+fn test_tail_call_in_teardown(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 2;
+    var a: RawMoreStuff = undefined;
+    try a.init(io, driver, options);
+    defer a.deinit(io);
+    a.impl.echo_mode = .tail;
+    const b = try a.second(io);
+    defer a.second_end(io, b);
+    const bootstrap_b = try b.bootstrap_export(io);
+    const vat = &a.raw.node.vat;
+
+    // The vat holds X, promise 5 of A, and exports it to B.
+    try a.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 5 }},
+    });
+    var held = try a.raw.next_return(1);
+    held.deinit();
+    const x_at_b = try get_held_promise(b, io, &a.minter, bootstrap_b, 1);
+    // B calls X, which the vat forwards to A.
+    try b.send_call(io, &a.minter, .{
+        .question = 3,
+        .target = x_at_b,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    _ = try a.raw.next_call();
+    // X resolves to the vat's own bootstrap: calls to X wait behind an
+    // embargo on A's session.
+    try a.raw.send_resolve(io, 5, .{ .receiver_hosted = a.bootstrap });
+    try a.raw.send_bootstrap(io, 8);
+    var probe = try a.raw.next_return(8);
+    probe.deinit();
+    // B's echo on X waits behind the embargo. Its method tail-calls `echo`
+    // on B's capability 40.
+    try b.send_call(io, &a.minter, .{
+        .question = 4,
+        .target = x_at_b,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 40 }},
+    });
+    try b.send_bootstrap(io, 9);
+    probe = try b.next_return(9);
+    probe.deinit();
+    // A's deferred `never_return`, and a sender-loopback disembargo on its
+    // answer, which waits for it.
+    try a.call(io, .{
+        .question = 10,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.never_return.id,
+        .caps = &.{.{ .sender_hosted = 30 }},
+    });
+    try a.raw.send_disembargo(io, .{ .sender_loopback = .{ .question = 10, .id = 55 } });
+    _ = try settle_raw(io, vat, a.raw.frames_sent + b.frames_sent, 1);
+    try testing.expect(a.impl.never != null);
+
+    var arrived: std.atomic.Value(u32) = .init(0);
+    var waiter = try io.concurrent(wait_for_call, .{ b, &arrived });
+    defer waiter.cancel(io);
+    // Finishing it resolves the answer to no capability of A: the
+    // reflection fails, A aborts in `run_aborts`, its teardown lifts the
+    // embargo, and B's echo runs and starts its tail call.
+    a.impl.never.?.finish(io);
+    a.impl.never = null;
+    var waited_ms: u32 = 0;
+    while (arrived.load(.acquire) == 0 and waited_ms < 2000) : (waited_ms += 10) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(1, arrived.load(.acquire));
+}
+
+test "a tail call a teardown starts runs before the command ends" {
+    for (drivers) |driver| try test_tail_call_in_teardown(driver);
+}

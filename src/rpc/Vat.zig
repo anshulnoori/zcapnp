@@ -1464,8 +1464,7 @@ pub fn apply(vat: *Vat, command: Command) void {
     // Calls that waited for a question never wait for the next command.
     defer assert(!vat.waiting_due_pending);
     defer vat.apply_later();
-    defer vat.run_aborts();
-    defer vat.run_tails_and_unparks();
+    defer vat.run_deferred();
     switch (command) {
         .call => |slot| vat.start_call(slot),
         .bootstrap => |b| {
@@ -2112,10 +2111,12 @@ fn run_tails_and_unparks(vat: *Vat) void {
 }
 
 /// Sends the calls waiting for questions that settled, in the order they
-/// waited. Only here, once a command is handled: nothing is half freed or
-/// half completed then. Sends can settle more questions.
+/// waited. Only once a command, an abort or a drain of `dropped` is
+/// handled: nothing is half freed or half completed then. Sends can settle
+/// more questions, each turn after the first by freeing a promise.
 fn send_due(vat: *Vat) void {
-    while (vat.waiting_due_pending) {
+    for (0..vat.promises.len + 1) |_| {
+        if (!vat.waiting_due_pending) return;
         vat.waiting_due_pending = false;
         for (vat.sessions, 0..) |*s, i| {
             if (!s.waiting_due) continue;
@@ -2123,6 +2124,7 @@ fn send_due(vat: *Vat) void {
             vat.send_calls_waiting(@intCast(i));
         }
     }
+    unreachable;
 }
 
 fn unpark(vat: *Vat, session: u16) void {
@@ -2165,8 +2167,24 @@ fn parked_drop(vat: *Vat, session: u16) void {
     s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
 }
 
+/// What a command left to do once it is handled: tail calls, unparks,
+/// waiting calls and aborts, until none is left. A teardown in `run_aborts`
+/// can start tail calls and free questions; each session aborts once.
+fn run_deferred(vat: *Vat) void {
+    for (0..vat.sessions.len + 1) |_| {
+        vat.run_tails_and_unparks();
+        if (!vat.aborts_pending) break;
+        vat.run_aborts();
+    } else unreachable;
+    assert(vat.tails.head == none);
+    assert(!vat.unparks_pending);
+    assert(!vat.waiting_due_pending);
+}
+
 fn run_aborts(vat: *Vat) void {
-    while (vat.aborts_pending) {
+    // Each session aborts once: a teardown closes it.
+    for (0..vat.sessions.len + 1) |_| {
+        if (!vat.aborts_pending) return;
         vat.aborts_pending = false;
         for (vat.sessions, 0..) |*s, i| {
             const failure = s.abort orelse continue;
@@ -2178,6 +2196,7 @@ fn run_aborts(vat: *Vat) void {
         // A teardown can free another session's question.
         vat.send_due();
     }
+    unreachable;
 }
 
 /// The frame of an outbox entry: a sealed slot's segment table and one
@@ -2276,8 +2295,7 @@ pub fn drain_dropped(vat: *Vat) void {
             assert(before & refs_queued != 0);
             vat.client_maybe_free(index);
         }
-        vat.send_due();
-        vat.run_aborts();
+        vat.run_deferred();
         // What release hooks posted.
         vat.apply_later();
     }
