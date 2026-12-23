@@ -269,13 +269,16 @@ pub fn Request(comptime M: type) type {
             return raw;
         }
 
+        /// Valid until `send` or `deinit`.
         pub fn params(self: Self) Error!M.Params.Builder {
+            assert(self.raw.slot != taken); // Used after send or deinit.
             return capnp.get_as(M.Params, try self.raw.content());
         }
 
         /// Sets the parameters to a deep copy of `value`, as forwarding a
         /// call's parameters needs.
         pub fn set_params(self: Self, value: M.Params.Reader) Error!void {
+            assert(self.raw.slot != taken); // Used after send or deinit.
             return (try self.raw.content()).set_struct(value._r);
         }
 

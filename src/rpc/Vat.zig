@@ -1467,7 +1467,13 @@ pub fn apply(vat: *Vat, command: Command) void {
             vat.promise_drop(h.index);
         },
         .dropped => vat.drain_dropped(),
-        .discard => |slot| vat.slot_unref(slot),
+        .discard => |slot| {
+            // Only unsent messages are discarded: a request's copy that
+            // outlived its send names a slot its call still holds.
+            assert(vat.slots[slot].state == .building);
+            assert(vat.slots[slot].promise.index == none);
+            vat.slot_unref(slot);
+        },
         .deferred_return => |d| vat.finish_deferred(d.promise.index, d.failed),
         .pipeline => |p| {
             // A shutdown ahead of it, or the method failing after it
@@ -3395,6 +3401,7 @@ pub const RawDeferred = struct {
     /// From a method, on the actor, the slot is taken without waiting:
     /// only the actor frees one.
     pub fn results_content(self: *RawDeferred, io: Io) Error!layout.PointerBuilder {
+        assert(self.ctx.promise.index != none); // Used after its end.
         const vat = self.ctx.vat;
         return vat.return_content(&self.ctx.results_slot, if (vat.in_method()) null else io);
     }
