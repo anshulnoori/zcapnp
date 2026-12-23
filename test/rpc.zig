@@ -10619,22 +10619,66 @@ fn test_stream_tail_dropped_queued(driver: Driver) !void {
         node.deinit();
     }
     const vat = &node.vat;
+    const base = (try vat.sync(io)).clients;
     var backend: DeferAll = .{};
     const backend_cap = try vat.local_client(io, backend.server());
-    defer backend_cap.release(io);
     var proxy: StreamTailProxy = .{ .backend = backend_cap };
     const proxy_cap = try vat.local_client(io, proxy.server());
-    defer proxy_cap.release(io);
     var first = try (try vat.request_start(io, proxy_cap, 1, 0)).send(io);
     var second = try (try vat.request_start(io, proxy_cap, 1, 0)).send(io);
-    defer second.deinit(io);
     _ = try vat.sync(io);
     try testing.expectEqual(1, backend.count);
     try testing.expectEqual(1, proxy.calls);
     first.deinit(io);
     _ = try vat.sync(io);
     try testing.expectEqual(2, proxy.calls);
+    second.deinit(io);
     for (backend.held[0..backend.count]) |*d| d.finish(io, null);
+    proxy_cap.release(io);
+    backend_cap.release(io);
+    // The redelivery held the server's node no longer than its calls.
+    for (0..settle_rounds_max) |_| {
+        if ((try vat.sync(io)).clients == base) return;
+        try settle_pause(io);
+    }
+    return error.NodeLeaked;
+}
+
+// A peer's call queued behind a stream call, and canceled, fails instead
+// of running once the stream call is dropped during its tail call. Only a
+// peer's Finish cancels a queued call.
+test "a peer's canceled call queued behind a dropped stream call does not run" {
+    for (drivers) |driver| try test_stream_tail_dropped_canceled(driver);
+}
+
+fn test_stream_tail_dropped_canceled(driver: Driver) !void {
+    const io = testing.io;
+    var pair: Pair = undefined;
+    try pair.init(io, driver, null);
+    defer pair.deinit(io);
+    const sv = &pair.server.vat;
+    var backend: DeferAll = .{};
+    const backend_cap = try sv.local_client(io, backend.server());
+    defer backend_cap.release(io);
+    var proxy: StreamTailProxy = .{ .backend = backend_cap };
+    const proxy_cap = try sv.local_client(io, proxy.server());
+    defer proxy_cap.release(io);
+    sv.set_bootstrap(proxy_cap);
+    // The first stream call is the server vat's own; the second a peer's.
+    var first = try (try sv.request_start(io, proxy_cap, 1, 0)).send(io);
+    _ = try sv.sync(io);
+    const cap = try pair.client.vat.bootstrap(io, pair.client_session);
+    defer cap.release(io);
+    var second = try (try pair.client.vat.request_start(io, cap, 1, 0)).send(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, proxy.calls);
+    second.deinit(io);
+    try settle(io, &pair, 1);
+    first.deinit(io);
+    try settle(io, &pair, 1);
+    try testing.expectEqual(1, proxy.calls);
+    for (backend.held[0..backend.count]) |*d| d.finish(io, null);
+    try settle(io, &pair, 0);
 }
 
 // A peer that canceled a stream call during its tail call broke the local
@@ -14077,6 +14121,53 @@ test "a Call kept past its method is not running in a later method" {
     try testing.expectEqual(false, impl.kept_running.?);
 }
 
+/// Keeps its call's context, and checks it from its release hook, which
+/// runs on the actor outside any method.
+const CtxKeeper = struct {
+    kept: ?*const rpc.Vat.CallContext = null,
+    inside: bool = false,
+    after: ?bool = null,
+
+    fn server(self: *CtxKeeper) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch, .release = release } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *CtxKeeper = @ptrCast(@alignCast(ptr));
+        self.kept = ctx;
+        self.inside = ctx.running();
+    }
+
+    /// `running` reads no memory through the context, gone by now.
+    fn release(ptr: *anyopaque) void {
+        const self: *CtxKeeper = @ptrCast(@alignCast(ptr));
+        self.after = self.kept.?.running();
+    }
+};
+
+test "a call context runs only while its method does" {
+    for (drivers) |driver| {
+        const io = testing.io;
+        var node: Node = undefined;
+        var actors: Io.Group = .init;
+        try node.start(io, driver, Pair.options, &actors);
+        defer {
+            node.stop(io);
+            actors.cancel(io);
+            node.deinit();
+        }
+        var keeper: CtxKeeper = .{};
+        const cap = try node.vat.local_client(io, keeper.server());
+        var promise = try (try node.vat.request_start(io, cap, 1, 0)).send(io);
+        _ = try node.vat.sync(io);
+        promise.deinit(io);
+        cap.release(io);
+        _ = try node.vat.sync(io);
+        try testing.expect(keeper.inside);
+        try testing.expectEqual(false, keeper.after.?);
+    }
+}
+
 /// A hook that only signals, through a pointer, needs no mutable impl.
 const ConstHook = struct {
     released: *bool,
@@ -14343,6 +14434,12 @@ test "a server refuses a request that does not upgrade to WebSocket" {
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZSE=\r\nSec-WebSocket-Version: 13\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ!!\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // 16 bytes by its length, with a character outside base64.
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25j!Q==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // A token that only contains "upgrade".
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: x-upgraded\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
     };
     for (requests) |request| {
         var in: Io.Reader = .fixed(request);
@@ -14359,6 +14456,18 @@ test "a server refuses a request that does not upgrade to WebSocket" {
     defer out.deinit();
     try ws.accept(&in, &out.writer);
     try testing.expect(std.mem.indexOf(u8, out.written(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
+    // `Connection` may repeat, as HTTP joins it, and either may name it.
+    const rest = "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    const repeated = [_][]const u8{
+        "GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n" ++ rest,
+        "GET / HTTP/1.1\r\nConnection: Upgrade\r\nConnection: keep-alive\r\n" ++ rest,
+    };
+    for (repeated) |request| {
+        var in_repeated: Io.Reader = .fixed(request);
+        out.clearRetainingCapacity();
+        try ws.accept(&in_repeated, &out.writer);
+    }
 }
 
 test "a frame with reserved bits, a reserved opcode or a length of 2^63 is refused" {
@@ -16383,13 +16492,21 @@ test "a TLS server's handshake record shorter than its header ends the session" 
         .{ &.{}, 32 },
         // An empty new_session_ticket, then one byte.
         .{ &.{ 4, 0, 0, 0, 4 }, 0 },
+        .{ &.{ 4, 0, 0 }, 0 },
     };
     for (tls_drivers) |driver| for (records) |record| {
-        try test_tls_short_record(driver, record[0], record[1]);
+        try test_tls_short_record(driver, record[0], record[1], true);
     };
 }
 
-fn test_tls_short_record(driver: Driver, body: []const u8, padding: usize) !void {
+test "a TLS server's empty new_session_ticket keeps the session" {
+    const tls_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .tls, .uring_tls } else &.{.tls};
+    for (tls_drivers) |driver| try test_tls_short_record(driver, &.{ 4, 0, 0, 0 }, 0, false);
+}
+
+/// The server sends `body` as one handshake record: the session `ends`,
+/// or stays.
+fn test_tls_short_record(driver: Driver, body: []const u8, padding: usize, ends: bool) !void {
     const io = testing.io;
     var actors: Io.Group = .init;
     var connections: Io.Group = .init;
@@ -16414,6 +16531,13 @@ fn test_tls_short_record(driver: Driver, body: []const u8, padding: usize) !void
     server.peer.init(io, b);
     try server_task.concurrent(io, ShortRecordServer.run, .{ server, io });
     _ = try node.attach_over(io, &connections, a, TlsPeer.transport);
+    if (!ends) {
+        for (0..20) |_| {
+            try testing.expectEqual(1, (try node.vat.sync(io)).sessions);
+            try settle_pause(io);
+        }
+        return;
+    }
     for (0..settle_rounds_max) |_| {
         if ((try node.vat.sync(io)).sessions == 0) return;
         try settle_pause(io);
