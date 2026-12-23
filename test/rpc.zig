@@ -321,10 +321,10 @@ const TestPipelineImpl = struct {
         const extends = rpc.Server.of(t.TestExtends, &self.extends);
         const client = try self.vat.local_client(self.io, extends);
         if (self.pipeline_from_task) {
-            const deferred = call.defer_return();
+            var deferred = call.defer_return();
             self.tasks.concurrent(self.io, set_pipeline_later, .{ self, deferred, client }) catch {
                 client.release(self.io);
-                return error.Overloaded;
+                return deferred.fail(self.io, .init(.overloaded, "no task"));
             };
             return;
         }
@@ -353,9 +353,10 @@ const TestPipelineImpl = struct {
         const params = try call.params();
         if (params.get_n() != 234) return error.Failed;
         const cap = (try params.get_in_cap()).raw.dup();
-        self.tasks.concurrent(self.io, get_cap_finish, .{ self, call.defer_return(), cap }) catch {
+        var deferred = call.defer_return();
+        self.tasks.concurrent(self.io, get_cap_finish, .{ self, deferred, cap }) catch {
             cap.release(self.io);
-            return error.Overloaded;
+            return deferred.fail(self.io, .init(.overloaded, "no task"));
         };
     }
 
@@ -479,10 +480,10 @@ const TestMoreStuffImpl = struct {
                     call.set_pipeline();
                 } else |_| {}
                 const held = cap.raw.dup();
-                const deferred = call.defer_return();
+                var deferred = call.defer_return();
                 self.tasks.concurrent(self.io, EchoFinish.run, .{ self, deferred, held }) catch {
                     held.release(self.io);
-                    return error.Overloaded;
+                    return deferred.fail(self.io, .init(.overloaded, "no task"));
                 };
             },
         }
@@ -534,6 +535,8 @@ const TestMoreStuffImpl = struct {
     /// wait for that answer, which waits for it, forever.
     fn spawn_foo(self: *Self, deferred: anytype, cap: rpc.Client) rpc.Error!void {
         defer cap.release(self.io);
+        var d = deferred;
+        errdefer d.fail(self.io, .init(.failed, "not started"));
         if (self.stopping.load(.acquire)) return error.Disconnected;
         var promise = sent: {
             var request = try TestInterface.Client.foo(.{ .raw = cap }, self.io);
@@ -544,7 +547,7 @@ const TestMoreStuffImpl = struct {
             break :sent try request.send(self.io);
         };
         const finish = FooFinish(@TypeOf(deferred)).run;
-        self.tasks.concurrent(self.io, finish, .{ self, deferred, promise }) catch {
+        self.tasks.concurrent(self.io, finish, .{ self, d, promise }) catch {
             promise.deinit(self.io);
             return error.Overloaded;
         };
@@ -7913,6 +7916,71 @@ test "canceling the std.Io actor during a method stops it" {
     try testing.expect(stopped);
 }
 
+/// Defers `foo` and keeps the handle.
+const KeepFoo = struct {
+    held: ?rpc.Deferred(TestInterface.Methods.foo) = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *KeepFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.held = call.defer_return();
+    }
+};
+
+/// Counts the allocations not yet freed, from an arena that frees them all.
+const LiveCount = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    live: usize = 0,
+
+    fn allocator(self: *LiveCount) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *LiveCount = @ptrCast(@alignCast(ctx));
+        const ptr = self.arena.allocator().rawAlloc(len, alignment, ra) orelse return null;
+        self.live += 1;
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *LiveCount = @ptrCast(@alignCast(ctx));
+        self.arena.allocator().rawFree(memory, alignment, ra);
+        self.live -= 1;
+    }
+};
+
+// A handle must be ended: one dropped could still read its params, so the
+// vat keeps its memory at deinit, a leak a testing allocator reports.
+test "a vat with a deferred handle never ended leaks at deinit" {
+    const io = testing.io;
+    for ([_]bool{ true, false }) |end| {
+        var counted: LiveCount = .{};
+        defer counted.arena.deinit();
+        var vat: rpc.Vat = undefined;
+        try vat.init(counted.allocator(), io, Pair.options);
+        var actor = try io.concurrent(rpc.IoDriver.run, .{&vat});
+        var impl: KeepFoo = .{};
+        const client: TestInterface.Client = .{
+            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+        };
+        var promise = try send_now(try client.foo(io), io);
+        _ = try vat.sync(io);
+        if (end) impl.held.?.fail(io, .init(.failed, "ended"));
+        promise.deinit(io);
+        client.raw.release(io);
+        rpc.IoDriver.shutdown(&vat, io);
+        actor.await(io) catch {};
+        vat.deinit();
+        try testing.expectEqual(end, counted.live == 0);
+    }
+}
+
 test "a task waiting for a free promise or slot fails Closed at shutdown" {
     for (drivers) |driver| try test_pool_wait_at_shutdown(driver);
 }
@@ -8032,12 +8100,13 @@ test "a vat reads a frame of many segments" {
 /// Defers its return, then fails anyway: the vat must forget the deferral.
 const DeferThenFail = struct {
     calls: u32 = 0,
+    held: ?rpc.Deferred(TestInterface.Methods.foo) = null,
 
     pub const partial = true;
 
     pub fn foo(self: *DeferThenFail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         self.calls += 1;
-        _ = call.defer_return();
+        self.held = call.defer_return();
         return error.Failed;
     }
 };
@@ -8066,6 +8135,8 @@ fn test_defer_then_fail(driver: Driver) !void {
         .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux) pair.server.uring.shutdown(io) else unreachable,
     }
     try testing.expectEqual(1, impl.calls);
+    // Its handle still ends, after the shutdown.
+    impl.held.?.fail(io, .init(.failed, "late"));
 }
 
 test "a method that defers and then fails survives shutdown" {
@@ -8552,6 +8623,7 @@ fn test_half_close_while_held(driver: Driver) !void {
     while ((try raw.node.vat.sync(io)).parked == 0) try io.sleep(.fromMilliseconds(1), .awake);
     try raw.stream.shutdown(io, .send);
     try expect_return_then_abort(&raw, 0, .disconnected);
+    impl.fulfill(io);
 }
 
 test "a refused frame or a hang-up while held sends the replies and Abort first" {
@@ -10440,10 +10512,11 @@ fn test_stale_deferred(driver: Driver) !void {
     own.finish(io);
     const response = try reused.wait(io);
     try testing.expectEqualStrings("own", try (try response.results()).get_x());
-    // The stale results went back too.
+    // The stale results went back too, and the params the stale handle held
+    // until its end, for the response's.
     _ = try node.vat.sync(io);
     const after = try node.vat.sync(io);
-    try testing.expectEqual(before.slots + 1, after.slots);
+    try testing.expectEqual(before.slots, after.slots);
 }
 
 /// Echoes its capability, sets it as its pipeline at once, and defers.
@@ -12103,8 +12176,9 @@ const TaskEndsThenFail = struct {
     pub const partial = true;
 
     pub fn foo(self: *TaskEndsThenFail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
-        var task = self.io.concurrent(end, .{ self.io, call.defer_return() }) catch {
-            return error.Overloaded;
+        var deferred = call.defer_return();
+        var task = self.io.concurrent(end, .{ self.io, deferred }) catch {
+            return deferred.fail(self.io, .init(.overloaded, "no task"));
         };
         task.await(self.io);
         return error.Failed;
@@ -12520,7 +12594,7 @@ test "a shutdown leaves a deferred call's params to its handle" {
     for (drivers) |driver| try test_shutdown_keeps_deferred_params(driver);
 }
 
-test "a handle whose method failed frees its results once and reads no params" {
+test "a handle whose method failed frees its results once and keeps its params" {
     const io = testing.io;
     for (drivers) |driver| {
         var chain: Chain = .{};
@@ -12531,16 +12605,31 @@ test "a handle whose method failed frees its results once and reads no params" {
             .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
         };
         defer client.raw.release(io);
+        var count: Counter = .init(0);
+        var other_impl: TestInterfaceImpl = .{ .call_count = &count };
+        const other: TestInterface.Client = .{
+            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &other_impl)),
+        };
+        defer other.raw.release(io);
         const before = try vat.sync(io);
-        var promise = try send_now(try client.foo(io), io);
+        var request = try client.foo(io);
+        (try request.params()).set_i(111);
+        var promise = try send_now(request, io);
         try testing.expectError(error.Failed, promise.wait(io));
         promise.deinit(io);
-        // The failure ended the call; the handle still holds the results,
-        // and its later end frees them, once.
-        try testing.expectEqual(before.slots + 1, (try vat.sync(io)).slots);
+        // The failure ended the call; the handle still holds the results and
+        // the params, and its later end frees them, once.
+        try testing.expectEqual(before.slots + 2, (try vat.sync(io)).slots);
+        // A slot the failure freed would go to the next call first.
+        var next = try other.foo(io);
+        const next_params = try next.params();
+        next_params.set_i(123);
+        next_params.set_j(true);
+        var next_promise = try send_now(next, io);
+        _ = try next_promise.wait(io);
+        next_promise.deinit(io);
         var stale = impl.stale.?;
-        // Its params were freed with the call, and may hold another's now.
-        try testing.expectError(error.Failed, stale.params());
+        try testing.expectEqual(111, (try stale.params()).get_i());
         stale.finish(io);
         try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
     }

@@ -275,7 +275,8 @@ const TestMoreStuffImpl = struct {
         const finish = FooFinish(@TypeOf(deferred)).run;
         self.tasks.concurrent(self.io, finish, .{ self, deferred, cap }) catch {
             cap.release(self.io);
-            return error.Overloaded;
+            var failing = deferred;
+            failing.fail(self.io, .init(.overloaded, "no task"));
         };
     }
 

@@ -207,8 +207,9 @@ const FunctionImpl = struct {
         const params = try (try c.params()).get_params();
         if (params.len() != self.param_count) return error.Failed;
         const pool = self.pool;
-        pool.tasks.concurrent(pool.io, call_task, .{ self, c.defer_return() }) catch
-            return error.Overloaded;
+        var deferred = c.defer_return();
+        pool.tasks.concurrent(pool.io, call_task, .{ self, deferred }) catch
+            return deferred.fail(pool.io, .init(.overloaded, "no task"));
     }
 
     fn call_task(self: *FunctionImpl, deferred: rpc.Deferred(M)) void {
@@ -284,8 +285,9 @@ const CalculatorImpl = struct {
     const Evaluate = Calculator.Methods.evaluate;
 
     pub fn evaluate(self: *CalculatorImpl, call: rpc.Call(Evaluate)) rpc.Error!void {
-        self.tasks.concurrent(self.io, evaluate_task, .{ self, call.defer_return() }) catch
-            return error.Overloaded;
+        var deferred = call.defer_return();
+        self.tasks.concurrent(self.io, evaluate_task, .{ self, deferred }) catch
+            return deferred.fail(self.io, .init(.overloaded, "no task"));
     }
 
     fn evaluate_task(self: *CalculatorImpl, deferred: rpc.Deferred(Evaluate)) void {

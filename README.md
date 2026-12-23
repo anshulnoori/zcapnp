@@ -122,7 +122,10 @@ A `Vat` holds every table, message buffer, and client, allocated once at
 `init` with the sizes in `rpc.Options`. One actor runs it, so its tables need
 no locks; any task can hold clients, send requests, and wait on promises.
 Server methods run on the actor and must not wait: one that needs another
-call's result calls `defer_return()` and finishes from a task. A wait inside
+call's result calls `defer_return()` and finishes from a task. Every handle
+it returns must end with `finish`, `fail` or `tail_call`, even after the
+method failed or the vat shut down: it holds the params until then, and
+`Vat.deinit` keeps the vat's memory while a handle is open. A wait inside
 a method panics, and methods run with cancelation blocked, so canceling the
 actor takes effect once the method returns. A method may send calls, but
 only the actor frees message slots and promises, so a send there fails with

@@ -461,9 +461,9 @@ pub fn Call(comptime M: type) type {
         /// this, or afterwards through the handle. If the method then
         /// fails, the failure ends the call unless the handle ended it
         /// first; a later end through the handle only frees the results
-        /// written through it or before this, which it holds until then.
-        /// That failure frees the params too, so hand the handle to a task
-        /// only once the method will not fail; a shutdown leaves them.
+        /// written through it or before this, and the params, which it
+        /// holds until then. End every handle, even after a failure or a
+        /// shutdown: `Vat.deinit` keeps its memory while one is open.
         pub fn defer_return(self: Self) Deferred(M) {
             return .{ .raw = self.ctx.defer_return() };
         }
@@ -486,7 +486,8 @@ fn check_tail(comptime M: type, comptime N: type) void {
 
 /// A call whose method returned without finishing it. `finish`, `fail` and
 /// `tail_call` end it once: later ones on the same handle do nothing, and
-/// after one, only those may be called. Copies of a handle are one handle:
+/// after one, only those may be called. Each handle must be ended, or
+/// `Vat.deinit` leaks the vat's memory, which the handle could still read. Copies of a handle are one handle:
 /// end the call through one of them only, as two copies that both end it
 /// free its results twice. Tasks that may both end it need a lock.
 pub fn Deferred(comptime M: type) type {
@@ -495,8 +496,7 @@ pub fn Deferred(comptime M: type) type {
 
         const Self = @This();
 
-        /// Fails `Failed` once the method's failure or a shutdown ended the
-        /// call, which freed them.
+        /// The params, held by the handle until it ends the call.
         pub fn params(self: *Self) Error!M.Params.Reader {
             return capnp.read_as(M.Params, try self.raw.params_content());
         }

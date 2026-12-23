@@ -897,9 +897,13 @@ pub const Command = union(enum) {
     /// An unsent request.
     discard: u32,
     /// A deferred call finished. Its failure, if any, is in its promise.
-    deferred_return: struct { promise: Handle, failed: bool },
+    /// Carries the handle's reference to the params.
+    deferred_return: struct { promise: Handle, failed: bool, params: u32 },
     /// A deferred call ended with the call built in `slot`: see `tail_start`.
-    tail: struct { promise: Handle, slot: u32 },
+    /// Carries the handle's reference to the params.
+    tail: struct { promise: Handle, slot: u32, params: u32 },
+    /// A handle's reference to the params of a call that ended without it.
+    params_end: u32,
     /// A deferred call's pipeline, built in `slot`: see `pipeline_start`.
     pipeline: struct { promise: Handle, slot: u32 },
     frame: struct { session: u16, slot: u32 },
@@ -1053,6 +1057,9 @@ stopping: bool = false,
 /// The inbox closed: tasks fail at once instead of taking entries that
 /// nothing would free any more.
 closed: std.atomic.Value(bool) = .init(false),
+/// Deferred handles not yet ended, which may still read their params:
+/// `deinit` keeps the slots then. Any task.
+handles: std.atomic.Value(u32) = .init(0),
 /// Nodes peers' messages made, in open sessions or orphaned by closed
 /// ones: at most `sessions_max` shares, so orphans kept alive by local
 /// code never take the local share.
@@ -1269,6 +1276,9 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
 }
 
 pub fn deinit(vat: *Vat) void {
+    // A handle never ended may still read its params, in the slots: they
+    // stay, a leak, as the contract of `defer_return` is broken.
+    if (vat.handles.load(.acquire) > 0) return;
     vat.allocator.rawFree(vat.bytes_buffer, .@"8", @returnAddress());
     vat.arena.deinit();
     vat.* = undefined;
@@ -1479,7 +1489,11 @@ pub fn apply(vat: *Vat, command: Command) void {
             assert(vat.slots[slot].promise.index == none);
             vat.slot_unref(slot);
         },
-        .deferred_return => |d| vat.finish_deferred(d.promise.index, d.failed),
+        .deferred_return => |d| {
+            vat.finish_deferred(d.promise.index, d.failed);
+            vat.slot_unref(d.params);
+        },
+        .params_end => |slot| vat.slot_unref(slot),
         .pipeline => |p| {
             // A shutdown ahead of it, or the method failing after it
             // deferred, may have ended and freed the call.
@@ -1494,6 +1508,7 @@ pub fn apply(vat: *Vat, command: Command) void {
             vat.deferred -= 1;
             vat.tail_start(t.promise.index, t.slot);
             vat.promise_unref(t.promise.index);
+            vat.slot_unref(t.params);
         },
         .frame => |f| vat.receive(f.session, f.slot),
         .written => |slot| vat.slot_written(slot),
@@ -3338,6 +3353,9 @@ pub const CallContext = struct {
     /// See `pipeline_content`.
     pipeline_slot: u32 = none,
     pipeline_set: bool = false,
+    /// A handle's reference to the params, from `defer_return` until the
+    /// handle ends its call.
+    params_slot: u32 = none,
     /// The method is a `-> stream` method: later calls to the server wait
     /// until it ends. Set by `Server.of`'s dispatch.
     stream: bool = false,
@@ -3414,6 +3432,12 @@ pub const CallContext = struct {
         self.vat.promises[self.promise.index].deferred_held.store(held_tag(self.promise), .release);
         // A pipeline built so far is the method's, set as it returns.
         var ctx = self.*;
+        // The handle reads the params until it ends the call, which a
+        // shutdown or the method failing may end first.
+        const params = self.vat.promises[self.promise.index].params;
+        self.vat.slots[params].refs += 1;
+        ctx.params_slot = params;
+        _ = self.vat.handles.fetchAdd(1, .monotonic);
         ctx.pipeline_slot = none;
         ctx.pipeline_set = false;
         // Results written so far are the handle's: a method that fails
@@ -3430,11 +3454,8 @@ pub const CallContext = struct {
 pub const RawDeferred = struct {
     ctx: CallContext,
 
-    /// Fails once the method's failure ended the call, which freed them.
     pub fn params_content(self: *RawDeferred) Error!layout.PointerReader {
         assert(self.ctx.promise.index != none); // Used after its end.
-        const p = &self.ctx.vat.promises[self.ctx.promise.index];
-        if (p.deferred_held.load(.acquire) != held_tag(self.ctx.promise)) return error.Failed;
         return self.ctx.params_content();
     }
 
@@ -3478,14 +3499,18 @@ pub const RawDeferred = struct {
             request.discard(io);
             return self.finish(io, .init(.failed, "tail call to a capability of another vat"));
         }
-        defer self.ctx.promise.index = none;
+        defer self.ended();
         assert(self.ctx.results_slot == none);
         self.drop_pipeline(io);
-        const ended = self.ctx.vat.end_deferred(io, self.ctx.promise, none, null, .{ .tail = .{
+        const ended_now = self.ctx.vat.end_deferred(io, self.ctx.promise, none, null, .{ .tail = .{
             .promise = self.ctx.promise,
             .slot = request.slot,
+            .params = self.ctx.params_slot,
         } });
-        if (!ended) request.discard(io);
+        if (!ended_now) {
+            request.discard(io);
+            self.ctx.vat.post_uncancelable(io, .{ .params_end = self.ctx.params_slot });
+        }
     }
 
     /// Hands the results, or `failure`, to the actor: see `end_deferred`.
@@ -3493,17 +3518,26 @@ pub const RawDeferred = struct {
         // The handle ends its call once: used again, it would end another
         // call that took its promise entry since.
         if (self.ctx.promise.index == none) return;
-        defer self.ctx.promise.index = none;
+        defer self.ended();
         self.drop_pipeline(io);
         const command: Command = .{ .deferred_return = .{
             .promise = self.ctx.promise,
             .failed = failure != null,
+            .params = self.ctx.params_slot,
         } };
         const vat = self.ctx.vat;
         const results = self.ctx.results_slot;
-        const ended = vat.end_deferred(io, self.ctx.promise, results, failure, command);
+        if (vat.end_deferred(io, self.ctx.promise, results, failure, command)) return;
         // Results written meanwhile go back unused.
-        if (!ended and results != none) vat.post_uncancelable(io, .{ .discard = results });
+        if (results != none) vat.post_uncancelable(io, .{ .discard = results });
+        vat.post_uncancelable(io, .{ .params_end = self.ctx.params_slot });
+    }
+
+    /// The handle ended its call, and may no longer read its params.
+    fn ended(self: *RawDeferred) void {
+        self.ctx.promise.index = none;
+        const before = self.ctx.vat.handles.fetchSub(1, .release);
+        assert(before > 0);
     }
 
     /// A pipeline built but never set goes back unused.
@@ -3605,9 +3639,6 @@ fn fail_deferred(vat: *Vat) void {
         assert(p.state == .pending and p.route == .local);
         assert(vat.deferred > 0);
         vat.deferred -= 1;
-        // A task may still hold clients read from the params through its
-        // handle: they stay until `deinit`.
-        p.params = none;
         vat.complete(@intCast(i), none, .init(.disconnected, "vat shut down"));
         vat.promise_unref(@intCast(i));
     }
