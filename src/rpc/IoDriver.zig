@@ -83,8 +83,8 @@ pub fn attach(vat: *Vat, io: Io, group: *Io.Group, stream: Io.net.Stream) rpc.Er
 /// in the calling task, before it returns: what `transport` points to
 /// need stay valid only until then. A failed handshake returns
 /// `error.Disconnected`, or `error.Canceled` if the task was canceled,
-/// and the stream stays the caller's. A server
-/// should call it from a task of its own for each connection it accepts:
+/// and the stream stays the caller's. A server should call it from a task
+/// of its own for each connection it accepts:
 /// called from its accept loop, a slow or hostile client's handshake
 /// would hold back every accept after it.
 pub fn attach_over(

@@ -99,9 +99,13 @@ server implements. `rpc.Server.of(Calculator, &impl)` builds the dispatch at
 compile time from `impl`'s methods, named as each interface's client names
 them; a missing method is a compile error unless `impl` declares
 `pub const partial = true`. Methods, and a `release` hook, must be `pub`:
-`Server.of` does not see the others.
-Capability fields read and write as clients, and every results struct has a
-`Pipeline` for calls on capabilities it will hold.
+`Server.of` does not see the others. The RPC API is `capnp.rpc`.
+Capability fields read and write as clients: a getter lends the message's
+reference, and a setter takes one of its own, so the caller still releases
+the client it set. `vat.local_client(io, server)` makes a client for a
+server in this program. Every results struct has a `Pipeline` for calls on
+capabilities it will hold. A call that fails ends `wait` with
+`error.Failed`, and `promise.failure().?.reason()` gives the peer's reason.
 
 ```zig
 var request = try calculator.evaluate(io);
@@ -125,6 +129,17 @@ then end every task that uses it before `deinit`. A client lets go of its
 capabilities first, and a server ends every `Deferred` it handed out.
 
 ```zig
+const rpc = capnp.rpc;
+
+const Impl = struct {
+    pub fn evaluate(_: *Impl, call: rpc.Call(Calculator.Methods.evaluate)) rpc.Error!void {
+        const params = try call.params();
+        const results = try call.results();
+        _ = .{ params, results }; // Read the one, write the other.
+    }
+};
+var impl: Impl = .{};
+
 var vat: rpc.Vat = undefined;
 try vat.init(gpa, io, .{ .bootstrap = rpc.Server.of(Calculator, &impl) });
 var actors: Io.Group = .init;
@@ -146,6 +161,21 @@ calculator.raw.release(io);
 rpc.IoDriver.shutdown(&vat, io);
 connections.cancel(io);
 actors.cancel(io);
+vat.deinit();
+```
+
+On io_uring the driver owns the loop, whose `run` returns its ring's
+errors:
+
+```zig
+var driver: rpc.UringDriver = undefined;
+try driver.init(&vat, gpa);
+var loop = try io.concurrent(rpc.UringDriver.run, .{&driver});
+_ = try driver.attach(io, stream);
+// ... calls ...
+driver.shutdown(io);
+try loop.await(io);
+driver.deinit();
 vat.deinit();
 ```
 
@@ -259,10 +289,10 @@ give WebSocket over TLS. On either driver, `attach_over` runs the
 handshakes in the task that calls it and returns once they end, so what the
 transport points to need stay valid only until then, and a failed handshake
 returns `error.Disconnected` (or `error.Canceled`, if the task was canceled)
-and leaves the stream to the caller. A server
-therefore attaches each accepted connection from a task of its own, or one
-slow client's handshake holds back the accepts after it. The io_uring loop
-then decrypts and unframes what it reads into message buffers.
+and leaves the stream to the caller. A server therefore attaches each
+accepted connection from a task of its own, or one slow client's handshake
+holds back the accepts after it. The io_uring loop then decrypts and
+unframes what it reads into message buffers.
 
 ```zig
 _ = try rpc.IoDriver.attach_over(&vat, io, &group, stream, .{

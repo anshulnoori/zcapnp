@@ -156,14 +156,14 @@ pub const Server = struct {
     /// generated client names them. A struct that declares `pub const partial = true;`
     /// may leave methods out; calls to them fail as unimplemented. Of two
     /// inherited methods with one name, a function that takes one's `Call`
-    /// serves only it, which leaves the other out, while a generic one
-    /// (`call: anytype`) serves both, told apart by `@TypeOf(call).Method`,
-    /// as a C++ server overrides each overload.
+    /// serves only it, which leaves the other out, as only a partial impl
+    /// may; a generic one (`call: anytype`) serves both, told apart by
+    /// `@TypeOf(call).Method`, as a C++ server overrides each overload.
     /// A `pub fn release(self: *Impl) void`, or `*const Impl`, runs once the
     /// last client is released; a schema method named `release` or
-    /// `partial` is a method, not the hook or the flag. Methods and the hook
-    /// must be `pub`: `Server.of` cannot see the rest, so a hook that is
-    /// not never runs.
+    /// `partial` is a method, not the hook or the flag, and any other
+    /// `release` is a compile error. Methods and the hook must be `pub`:
+    /// `Server.of` cannot see a hook that is not, which then never runs.
     pub fn of(comptime Interface: type, impl: anytype) Server {
         const Impl = @typeInfo(@TypeOf(impl)).pointer.child;
         const S = struct {
@@ -265,7 +265,8 @@ fn check_impl(comptime Interface: type, comptime Impl: type) void {
             if (partial) continue;
             @compileError(@typeName(Impl) ++ "." ++ M.name ++ " serves another `" ++
                 M.name ++ "`, not " ++ @typeName(I) ++
-                "'s; serve it too, or declare `pub const partial = true;`");
+                "'s; serve both with one generic function (`call: anytype`), " ++
+                "or declare `pub const partial = true;`");
         }
         // `Error`'s whole set, spelled out, would be hundreds of characters.
         @compileError(@typeName(Impl) ++ "." ++ M.name ++ " must be fn (*" ++ @typeName(Impl) ++
@@ -533,7 +534,8 @@ pub fn Call(comptime M: type) type {
         /// shutdown: each holds a message slot, and `Vat.deinit` keeps the
         /// vat's memory while one is open (`Usage.handles` counts them). A
         /// method that hands its handle to a task it cannot start fails it:
-        /// `catch return deferred.fail(io, ...)`.
+        /// `catch return deferred.fail(io, ...)`. Its methods take `*Self`:
+        /// a task keeps it in a `var`.
         pub fn defer_return(self: Self) Deferred(M) {
             assert(self.running());
             return .{ .raw = self.ctx.defer_return() };

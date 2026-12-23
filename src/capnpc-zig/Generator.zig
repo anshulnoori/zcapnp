@@ -800,6 +800,9 @@ fn emit_field(
             try g.close("}}", .{});
             if (side == .builder) {
                 try g.line("", .{});
+                const own = "/// The message takes a reference of its own: " ++
+                    "the caller still releases `_value`.";
+                try g.line(own, .{});
                 try g.open(
                     "pub fn set_{s}(self: @This(), _value: {s}.Client) capnp.Error!void {{",
                     .{ cap, path },
