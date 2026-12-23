@@ -169,6 +169,31 @@ connection on one io_uring: reads land in registered message buffers and are
 parsed in place, and writes go out in batches. When the buffers exceed the
 memory-lock limit or 1 GiB, it falls back to plain reads and writes.
 
+Message buffers come from one pool of `slots_max` slots of
+`message_bytes_max` bytes each, which all sessions share. Left null, it is
+the most the sessions can hold at once, `sessions_max * (7 * calls_max + 2)
++ calls_max` slots, which never runs short but grows with `sessions_max`;
+the least allowed is `sessions_max + calls_max`. Each session keeps one slot
+to read with, so only its own frames hold its peer back. Past the rest, a
+call whose results find no slot is answered `overloaded`, and readers wait.
+On Linux the pool is mapped with `MAP_NORESERVE`, so only the pages messages
+touch become resident, but it reserves `slots_max * message_bytes_max` bytes
+of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,
+`calls_max` 32, and 1 MiB messages. A host with strict overcommit
+(`vm.overcommit_memory=2`) counts all of it, and `init` fails with
+`error.OutOfMemory` when the mapping is refused. If hosts refuse it, the plan
+is slots the size of a segment, with a few full-size ones for large
+messages, which needs about 1/28 of that address space.
+
+`vat.metrics(io)` returns counters and gauges for an exporter, read through
+a barrier on the actor: sessions accepted and refused, aborts by side and
+kind, calls answered `overloaded`, whether io_uring registered the buffers,
+and the slots, sessions, questions, answers, and queued bytes in use, in all
+and for the busiest session. `vat.session_usage(io, session)` gives one
+session's bytes and messages in and out, and what waits to be written.
+`Options.on_session` is told on the actor when a session opens, aborts, and
+closes. Per call, this costs two byte counts.
+
 `attach_over`, on either driver, runs a connection over the transports the
 C++ reference offers besides TCP. With `.websocket`, each message travels as
 one binary WebSocket message, as capnp's `WebSocketMessageStream` sends it,
@@ -232,7 +257,9 @@ on them. Each connection keeps `calls_max` answers, in flight or returned,
 of its own, and takes more from a pool of `sessions_max * calls_max` (64
 with the defaults) that all connections share, as a client that holds many
 responses at once needs. A call past both is answered `overloaded`. One
-peer can take the shared pool, never another connection's own answers.
+peer takes at most `4 * calls_max` answers from the pool, so its answers
+and their messages hold no more than its share of the message slots, and
+never another connection's own answers.
 
 As in C++, a peer can stall when every call in flight waits on it, on
 callbacks whose `Return`s it sent after the held call. Shutting the vat
