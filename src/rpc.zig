@@ -177,8 +177,19 @@ pub const Server = struct {
     }
 };
 
+/// A `release` that takes only the impl is the hook, and must return
+/// `void`: one that returns an error would be dropped unnoticed.
 fn has_release_hook(comptime Impl: type) bool {
-    return @hasDecl(Impl, "release") and @TypeOf(Impl.release) == fn (*Impl) void;
+    if (!@hasDecl(Impl, "release")) return false;
+    const Hook = fn (*Impl) void;
+    if (@TypeOf(Impl.release) == Hook) return true;
+    const info = @typeInfo(@TypeOf(Impl.release));
+    if (info == .@"fn" and info.@"fn".param_types.len == 1 and
+        info.@"fn".param_types[0] == *Impl)
+    {
+        @compileError(@typeName(Impl) ++ ".release must be " ++ @typeName(Hook));
+    }
+    return false;
 }
 
 /// Whether `M` is a `-> stream` method: capnpc-zig marks those.
