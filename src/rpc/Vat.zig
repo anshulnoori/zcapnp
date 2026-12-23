@@ -1027,6 +1027,9 @@ const Session = struct {
     parked: List = .{},
     /// Holds the std.Io reader back: see `ReadGate`.
     gate: ReadGate = .{},
+    /// Frames the std.Io reader may read ahead, under `read_ahead_max`: see
+    /// `writes_changed`.
+    window: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
     /// Whether the session's own read slot is free: see `read_slot_try`.
     /// It stays the session's while held, past a close, so a later session
     /// here gets it back once it is freed.
@@ -1698,6 +1701,7 @@ fn reset_session(s: *Session) void {
     assert(s.answers_count == 0 and s.answers_head == none);
     assert(s.questions_head == none);
     s.answers_pending = 0;
+    s.window.store(std.math.maxInt(u32), .monotonic);
     s.imports.clearRetainingCapacity();
     s.exports.clearRetainingCapacity();
     s.embargoes = 0;
@@ -1792,10 +1796,17 @@ pub fn apply_later(vat: *Vat) void {
 /// waits for an answer to end, and should watch its connection for the end
 /// while it waits again: nothing else would see the peer hang up.
 pub fn read_wait(vat: *Vat, io: Io, session: u16, watched: bool) Io.Cancelable!bool {
-    const gate = &vat.sessions[session].gate;
-    if (!try gate.wait(io, read_ahead_max(vat.options), watched)) return false;
+    const s = &vat.sessions[session];
+    const gate = &s.gate;
+    if (!try gate.wait(io, vat.read_window(s), watched)) return false;
     gate.post(1);
     return true;
+}
+
+/// Frames the std.Io reader of `s` may have read ahead: see
+/// `writes_changed`.
+fn read_window(vat: *const Vat, s: *const Session) u32 {
+    return @min(read_ahead_max(vat.options), s.window.load(.monotonic));
 }
 
 /// The frame `read_wait` let the reader read was not posted.
@@ -1804,9 +1815,49 @@ pub fn read_unpost(vat: *Vat, session: u16) void {
 }
 
 /// Whether a driver that reads on the actor may read `session` now: no
-/// call of its peer waits for an answer to end. Actor only.
+/// call of its peer waits for an answer to end, and its replies do not wait
+/// to be written past its share (`writes_held`). Actor only.
 pub fn read_allowed(vat: *Vat, session: u16) bool {
-    return vat.sessions[session].parked.is_empty();
+    const s = &vat.sessions[session];
+    return s.parked.is_empty() and !vat.writes_held(s);
+}
+
+/// Slots of a session's replies left unwritten, with one for each of its
+/// calls in flight, which may add one, past which its reader is held: its
+/// own read slot and half the shared rest, so a peer that does not read
+/// leaves the other half to every other session. It sends no more calls
+/// meanwhile, so its replies stop growing; `slots_unwritten_max` aborts
+/// only one that grows on regardless, as this vat's calls to it may.
+fn unwritten_cap(vat: *const Vat) u32 {
+    const shared = vat.slots.len - vat.options.sessions_max;
+    return @intCast(@min(slots_unwritten_max(vat.options), 1 + shared / 2));
+}
+
+/// Whether `s`'s reader is held for its unwritten replies: see
+/// `unwritten_cap`.
+fn writes_held(vat: *const Vat, s: *const Session) bool {
+    return s.slots_unwritten + s.answers_pending >= vat.unwritten_cap();
+}
+
+/// A session's unwritten replies or calls in flight changed. Each frame
+/// its reader reads may add one, so it reads ahead only as many as the
+/// room left under `unwritten_cap`, and none once that is gone: frames read
+/// before it stopped wait in `parked`. Once there is room again, they go
+/// first.
+fn writes_changed(vat: *Vat, s: *Session) void {
+    if (s.state != .open) return;
+    const used = s.slots_unwritten + s.answers_pending;
+    const cap = vat.unwritten_cap();
+    if (used >= cap) return s.gate.pause(vat.io);
+    const window = @min(read_ahead_max(vat.options), cap - used);
+    s.window.store(window, .monotonic);
+    // A reader waiting for room wakes at the end of each half of its window.
+    s.gate.half_left = @min(s.gate.half_left, @max(1, window / 2));
+    if (!s.parked.is_empty()) {
+        vat.unparks_pending = true;
+    } else if (s.gate.paused.load(.monotonic)) {
+        s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
+    }
 }
 
 /// Whether commands wait in the inbox or in `later`, for a driver about
@@ -2303,8 +2354,10 @@ fn slot_written(vat: *Vat, index: u32) void {
     assert(slot.writing);
     slot.writing = false;
     if (slot.out_session != no_owner) {
-        unqueue(&vat.sessions[slot.out_session], slot_frame_bytes(slot.bytes));
-        vat.sessions[slot.out_session].slots_unwritten -= 1;
+        const s = &vat.sessions[slot.out_session];
+        unqueue(s, slot_frame_bytes(slot.bytes));
+        s.slots_unwritten -= 1;
+        vat.writes_changed(s);
         if (slot.out_return) vat.returns_written(slot.out_session, 1);
         slot.out_session = no_owner;
         slot.out_return = false;
@@ -2393,6 +2446,7 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
         return;
     }
     s.slots_unwritten += 1;
+    vat.writes_changed(s);
     slot.out_session = session;
     const root = slot.builder.get_root(wire.Message) catch unreachable;
     if (root.which() == .@"return") {
@@ -2707,16 +2761,22 @@ fn send_due(vat: *Vat) void {
 
 fn unpark(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
-    if (s.state != .open or s.parked.is_empty() or vat.answers_full(session)) return;
+    if (s.state != .open or s.parked.is_empty()) return;
+    if (vat.answers_full(session) or vat.writes_held(s)) return;
     vat.slot_park_end(session);
     var list = s.parked;
     s.parked = .{};
     while (list.head != none) {
-        // A call parked again: the frames after it wait again behind it,
-        // with the references they hold. After an abort, they go.
+        // A call parked again, or the peer's replies reached their cap: the
+        // frames left wait again, with the references they hold. After an
+        // abort, they go.
         if (s.state == .open and !s.parked.is_empty()) {
             vat.slots[s.parked.tail].next = list.head;
             s.parked.tail = list.tail;
+            break;
+        }
+        if (s.state == .open and vat.writes_held(s)) {
+            s.parked = list;
             break;
         }
         const index = list.head;
@@ -2725,7 +2785,7 @@ fn unpark(vat: *Vat, session: u16) void {
         if (s.state == .open) vat.receive_frame(session, index);
         vat.slot_unref(index);
     }
-    if (s.state == .open and s.parked.is_empty()) {
+    if (s.state == .open and s.parked.is_empty() and !vat.writes_held(s)) {
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
         if (s.input_ended) vat.end_session(session, .init(.disconnected, "disconnected"));
     }
@@ -4905,6 +4965,7 @@ fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
         // A call held back for an answer in flight may go now.
         if (!s.parked.is_empty()) vat.unparks_pending = true;
         vat.send_return(index);
+        vat.writes_changed(s);
     }
     vat.wake_later(index);
     vat.redeliver(&p.queued);
@@ -5152,7 +5213,7 @@ const Violation = error{Violation};
 /// Handles one frame a driver read into a slot. Actor only.
 pub fn receive(vat: *Vat, session: u16, index: u32) void {
     const s = &vat.sessions[session];
-    s.gate.take(vat.io, read_ahead_max(vat.options));
+    s.gate.take(vat.io, vat.read_window(s));
     const slot = &vat.slots[index];
     assert(slot.state == .free);
     slot.state = .frame;
@@ -5167,8 +5228,9 @@ pub fn receive(vat: *Vat, session: u16, index: u32) void {
     s.usage.bytes_in += (vat.frame_bytes(slot.bytes) catch unreachable).?;
     defer vat.slot_unref(index);
     if (s.state != .open) return;
-    // Behind a parked call, frames wait their turn.
-    if (!s.parked.is_empty()) return vat.park(session, index);
+    // Behind a parked call, frames wait their turn, and while the peer's
+    // replies wait to be written.
+    if (!s.parked.is_empty() or vat.writes_held(s)) return vat.park(session, index);
     vat.receive_frame(session, index);
 }
 
@@ -5267,6 +5329,7 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
     vat.answers.putAssumeCapacityContext(key, p, vat.answer_ids());
     s.answers_pending += 1;
     assert(s.answers_pending <= vat.options.calls_max);
+    vat.writes_changed(s);
     return p;
 }
 

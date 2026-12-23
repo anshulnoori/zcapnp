@@ -11131,7 +11131,9 @@ fn test_shutdown_after_abort(driver: Driver) !void {
     const fd = raw.stream.socket.handle;
     try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small));
     const vat = &raw.node.vat;
-    try flood_then_refused(io, &raw, 120);
+    // Under the replies past which the vat would hold its reader, which
+    // would never read the refused frame: 2.4 MB still blocks the writer.
+    try flood_then_refused(io, &raw, 40);
     // Until the vat aborted the session itself: `attach` returns before the
     // actor opens it, so a session not yet open reads as ended too.
     const state = &vat.sessions[raw.session].state;
@@ -11602,6 +11604,69 @@ fn test_non_reading_peer_keeps_its_share(driver: Driver) !void {
 
 test "a peer that never reads takes only its share of the slots" {
     for (drivers) |driver| try test_non_reading_peer_keeps_its_share(driver);
+}
+
+/// A peer that sends without reading is held once its replies and calls in
+/// flight reach its share, half the shared slots, and an honest peer beside
+/// it keeps getting results, not `overloaded`, with as few slots as `init`
+/// allows: `calls_max` alone would let the first take all the shared ones.
+fn test_non_reading_peer_leaves_honest_one_its_results(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.slots_max = options.sessions_max + options.calls_max;
+    var impl: DeferFoo = .{ .hold = false };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    const attacker = raw.stream;
+    defer if (raw.stream.socket.handle != attacker.socket.handle) attacker.close(io);
+    const receive_bytes: c_int = 4096;
+    const rcvbuf = std.posix.SO.RCVBUF;
+    try std.posix.setsockopt(attacker.socket.handle, std.posix.SOL.SOCKET, rcvbuf, std.mem.asBytes(&receive_bytes));
+    var flooder: PairFlooder = .{ .stream = attacker };
+    var task = try io.concurrent(PairFlooder.run, .{ &flooder, io });
+    defer {
+        flooder.stop.store(true, .release);
+        task.cancel(io) catch {};
+    }
+    // Until its replies stop growing.
+    var held: u32 = 0;
+    var steady: u32 = 0;
+    while (steady < 200) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+        const u = try vat.sync(io);
+        steady = if (u.slots == held) steady + 1 else 0;
+        held = u.slots;
+    }
+    // Its share, its read slot, and the frame read as its reader stopped.
+    const shared = vat.slots.len - options.sessions_max;
+    try testing.expect(held <= shared / 2 + 2);
+    try raw.connect(io);
+    const id = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    for (1..3 * @as(u32, options.calls_max)) |question| {
+        try raw.send_call(io, &minter, .{
+            .question = @intCast(question),
+            .target = id,
+            .interface_id = TestInterface.type_id,
+            .method_id = TestInterface.Methods.foo.id,
+        });
+        var reply = try raw.next_return(@intCast(question));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+        try raw.send_finish(io, @intCast(question), true);
+    }
+    // The first peer is held, not answered past its share.
+    try testing.expect((try vat.metrics(io)).sessions_open >= 1);
+}
+
+test "a peer that never reads leaves an honest peer its results" {
+    for (drivers) |driver| try test_non_reading_peer_leaves_honest_one_its_results(driver);
 }
 
 /// A client with many calls waiting for a question, which drops each

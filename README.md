@@ -261,6 +261,12 @@ peer takes at most `4 * calls_max` answers from the pool, so its answers
 and their messages hold no more than its share of the message slots, and
 never another connection's own answers.
 
+A peer's replies waiting to be written, with its calls in flight, may fill
+its read slot and half the shared message slots. Past that the vat holds its
+reader, which reads ahead only as many frames as there is room for, so a
+peer that never reads keeps the other half free for every other session, and
+the vat aborts it only if what it is owed grows on regardless.
+
 As in C++, a peer can stall when every call in flight waits on it, on
 callbacks whose `Return`s it sent after the held call. Shutting the vat
 down ends a stall, and so does the peer going: the io_uring driver polls a
