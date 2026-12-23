@@ -361,6 +361,7 @@ pub fn Promise(comptime M: type) type {
         raw: Vat.RawPromise,
 
         const Self = @This();
+        pub const Method = M;
 
         /// Waits for the call to return. The response stays valid, and may
         /// move, until `deinit`. Panics inside a server method, which runs
@@ -400,6 +401,8 @@ pub fn Promise(comptime M: type) type {
 pub fn Response(comptime M: type) type {
     return struct {
         raw: Vat.RawResponse,
+
+        pub const Method = M;
 
         pub fn results(self: @This()) Error!M.Results.Reader {
             return capnp.read_as(M.Results, try self.raw.content());
@@ -544,6 +547,7 @@ pub fn Deferred(comptime M: type) type {
         raw: Vat.RawDeferred,
 
         const Self = @This();
+        pub const Method = M;
 
         /// The params, held by the handle until it ends the call.
         pub fn params(self: *Self) Error!M.Params.Reader {

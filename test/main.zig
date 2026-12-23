@@ -1354,6 +1354,11 @@ test "inherited methods of one name are served apart, and the client names them 
     const get_fn = @typeInfo(@TypeOf(gaps.MoreDerived.Client.get)).@"fn";
     const Get = @typeInfo(get_fn.return_type.?).error_union.payload;
     comptime std.debug.assert(Get == rpc.Request(gaps.Derived.Methods.get));
+    // A generic worker finds the method a handle, promise or response is for.
+    const Close = gaps.Closer.Methods.close;
+    comptime std.debug.assert(rpc.Deferred(Close).Method == Close);
+    comptime std.debug.assert(rpc.Promise(Close).Method == Close);
+    comptime std.debug.assert(rpc.Response(Close).Method == Close);
 
     const io = testing.io;
     var vat: rpc.Vat = undefined;
