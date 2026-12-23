@@ -120,6 +120,35 @@ const response = try read.wait(io);
 const result = (try response.results()).get_value();
 ```
 
+A vat's life, on the std.Io driver: start its actor, attach connections,
+then end every task that uses it before `deinit`. A client lets go of its
+capabilities first, and a server ends every `Deferred` it handed out.
+
+```zig
+var vat: rpc.Vat = undefined;
+try vat.init(gpa, io, .{ .bootstrap = rpc.Server.of(Calculator, &impl) });
+var actors: Io.Group = .init;
+var connections: Io.Group = .init;
+try actors.concurrent(io, rpc.IoDriver.run, .{&vat});
+
+// A server attaches each connection it accepts.
+const stream = try listener.accept(io);
+_ = rpc.IoDriver.attach(&vat, io, &connections, stream) catch stream.close(io);
+
+// A client attaches its connection and bootstraps the peer's capability.
+const conn = try address.connect(io, .{ .mode = .stream });
+const session = try rpc.IoDriver.attach(&vat, io, &connections, conn);
+const calculator: Calculator.Client = .{ .raw = try vat.bootstrap(io, session) };
+// ... calls ...
+calculator.raw.release(io);
+
+// The end: fail what is in flight, end every connection, then the actor.
+rpc.IoDriver.shutdown(&vat, io);
+connections.cancel(io);
+actors.cancel(io);
+vat.deinit();
+```
+
 A `Vat` holds every table, message buffer, and client, allocated once at
 `init` with the sizes in `rpc.Options`. One actor runs it, so its tables need
 no locks; any task can hold clients, send requests, and wait on promises.
