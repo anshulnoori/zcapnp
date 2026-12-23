@@ -667,9 +667,9 @@ const NodeStream = struct {
     failed: u32 = none,
     /// A local server runs a stream call: later calls wait in `queued`.
     busy: bool = false,
-    /// Its local server's stream call was freed, and the calls that waited
-    /// go once the command is handled: the next in `Vat.servers_due`.
-    due: bool = false,
+    /// Its local server's stream call ended, and the calls that waited go
+    /// once the command is handled: the next in `Vat.servers_due`. The
+    /// node stays `busy` until then.
     due_next: u32 = none,
 };
 
@@ -1387,7 +1387,7 @@ tails: List = .{},
 /// Calls to deliver once the redeliveries running return: see
 /// `redeliver_list`.
 ready: List = .{},
-/// Nodes whose local server's stream call was freed, linked through
+/// Nodes whose local server's stream call ended, linked through
 /// `NodeStream.due_next`: see `servers_redeliver`.
 servers_due: u32 = none,
 /// Redeliveries running, one inside another.
@@ -2877,7 +2877,8 @@ fn park(vat: *Vat, session: u16, index: u32) void {
     }
 }
 
-/// Sends the calls due after settled questions, then delivers frames that
+/// Gives local stream servers whose call ended the calls that waited, sends
+/// the calls due after settled questions, then delivers frames that
 /// waited for answers to end, in order, until the first call that still
 /// finds none free. Tail calls those frames start, and the calls sent, may
 /// end answers or settle questions in turn.
@@ -2896,26 +2897,6 @@ fn run_tails_and_unparks(vat: *Vat) void {
     }
 }
 
-/// A stream call on a local server is freed, during its tail call: the
-/// server takes the calls that waited once the command is handled, as
-/// `send_due` sends, since freeing runs no call.
-fn server_due(vat: *Vat, index: u32) void {
-    const p = &vat.promises[index];
-    assert(p.stream.role == .server);
-    // Nobody holds the promise, so nothing could see the failure.
-    assert(!p.failed);
-    const node = p.stream.node;
-    p.stream.role = .none;
-    p.stream.node = .{};
-    const w = &vat.clients[node.index].stream;
-    assert(vat.clients[node.index].generation == node.generation);
-    assert(w.busy);
-    assert(!w.due);
-    w.due = true;
-    w.due_next = vat.servers_due;
-    vat.servers_due = node.index;
-}
-
 /// Each node in `servers_due` takes the calls that waited, and drops the
 /// reference `stream_serve` took. A queued stream call freed in its
 /// dispatch makes its node due again, so each turn after a node's first
@@ -2925,9 +2906,8 @@ fn servers_redeliver(vat: *Vat) void {
         const at = vat.servers_due;
         if (at == none) return;
         const e = &vat.clients[at];
-        assert(e.stream.due and e.stream.busy);
+        assert(e.stream.busy);
         vat.servers_due = e.stream.due_next;
-        e.stream.due = false;
         e.stream.due_next = none;
         e.stream.busy = false;
         // Only until a stream call makes it busy again: the rest stay
@@ -3021,9 +3001,10 @@ fn parked_drop(vat: *Vat, session: u16) void {
     vat.touch(s);
 }
 
-/// What a command left to do once it is handled: tail calls, unparks,
-/// waiting calls and aborts, until none is left. A teardown in `run_aborts`
-/// can start tail calls and free questions; each session aborts once.
+/// What a command left to do once it is handled: calls behind ended stream
+/// calls, tail calls, unparks, waiting calls and aborts, until none is left.
+/// A teardown in `run_aborts` can start tail calls and free questions; each
+/// session aborts once.
 fn run_deferred(vat: *Vat) void {
     for (0..vat.sessions.len + 1) |_| {
         vat.run_tails_and_unparks();
@@ -3685,9 +3666,10 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
     }
     // A window holds a reference until its call ends. A stream call that
     // ended with a tail call and lost its caller cancels that: its server
-    // takes the next call, as it would once the tail call returned.
+    // takes the next call once the command is handled, as it would once
+    // the tail call returned.
     assert(p.stream.role != .window);
-    if (p.stream.role == .server) vat.server_due(index);
+    if (p.stream.role == .server) vat.stream_ended(index);
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     if (p.pipeline != none) vat.slot_unref(p.pipeline);
@@ -3871,8 +3853,8 @@ fn stream_room(vat: *Vat, at: u32) bool {
 
 /// A stream call, promise `index`, runs on node `at`'s local server: later
 /// calls to the node wait until it ends. It holds the node until then: its
-/// params hold it too, but go before `stream_ended` runs, and may be the
-/// last holder once the capability's holders let go.
+/// params hold it too, but go before `servers_redeliver` lets it go, and
+/// may be the last holder once the capability's holders let go.
 fn stream_serve(vat: *Vat, at: u32, index: u32) void {
     const e = &vat.clients[at];
     assert(e.kind == .local);
@@ -3885,8 +3867,9 @@ fn stream_serve(vat: *Vat, at: u32, index: u32) void {
     p.stream.node = .{ .index = at, .generation = e.generation };
 }
 
-/// Promise `index` is done: its node's window gets the room back, or its
-/// local server takes the calls that waited. A failure fails later stream
+/// Promise `index` is done or freed: its node's window gets the room back,
+/// or its local server takes the calls that waited once the command is
+/// handled (see `servers_redeliver`). A failure fails later stream
 /// calls through the node, and on a local server every later call.
 fn stream_ended(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
@@ -3901,7 +3884,6 @@ fn stream_ended(vat: *Vat, index: u32) void {
             const e = &vat.clients[node.index];
             assert(e.generation == node.generation);
             assert(e.stream.busy);
-            e.stream.busy = false;
             // A call that failed before the tail call it made was canceled,
             // or its results went to the caller: C++ breaks the server only
             // when the call, its tail call included, is rejected.
@@ -3920,9 +3902,11 @@ fn stream_ended(vat: *Vat, index: u32) void {
                     vat.promise_unref(t);
                 }
             }
-            vat.redeliver_uncanceled(&e.queued);
-            // The reference `stream_serve` took.
-            vat.client_unref_index(node.index);
+            // The server takes the calls that waited once the command is
+            // handled, as `send_due` sends: this can run in a free, which
+            // starts no call. It stays busy until then.
+            e.stream.due_next = vat.servers_due;
+            vat.servers_due = node.index;
         },
         .window => {
             // The window is where the node leads now.
