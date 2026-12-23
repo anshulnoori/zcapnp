@@ -40,3 +40,8 @@ interface Door extends(Closer, Shutter) {}
 interface Base { get @0 () -> (n :Int32); }
 interface Derived extends(Base) { get @0 () -> (s :Text); }
 interface MoreDerived extends(Derived) {}
+# An interface reached by two paths, which the client names once.
+interface Shared { shared @0 () -> (); }
+interface Left extends(Shared) { left @0 () -> (); }
+interface Right extends(Shared) { right @0 () -> (); }
+interface Both extends(Left, Right) {}

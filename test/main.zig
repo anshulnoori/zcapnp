@@ -1350,7 +1350,9 @@ test "inherited methods of one name are served apart, and the client names them 
     // ambiguous; a method hides its superclass's.
     comptime std.debug.assert(!@hasDecl(gaps.Door.Client, "close"));
     comptime std.debug.assert(@hasDecl(gaps.Door.Client, "open"));
-    const Get = @typeInfo(@typeInfo(@TypeOf(gaps.MoreDerived.Client.get)).@"fn".return_type.?).error_union.payload;
+    comptime std.debug.assert(@hasDecl(gaps.Both.Client, "shared"));
+    const get_fn = @typeInfo(@TypeOf(gaps.MoreDerived.Client.get)).@"fn";
+    const Get = @typeInfo(get_fn.return_type.?).error_union.payload;
     comptime std.debug.assert(Get == rpc.Request(gaps.Derived.Methods.get));
 
     const io = testing.io;
