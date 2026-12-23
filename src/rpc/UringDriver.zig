@@ -632,7 +632,7 @@ fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16
     }
     const bytes = vat.slot_bytes(c.read_slot);
     assert(c.read_bytes < bytes.len);
-    const free = bytes[c.read_bytes..];
+    const free = bytes[c.read_bytes..][0..read_len(vat, bytes[0..c.read_bytes], bytes.len)];
     if (driver.registered) {
         var iovec: posix.iovec = .{ .base = free.ptr, .len = free.len };
         _ = try ring.read_fixed(user_data(.read, session), c.fd, &iovec, 0, 0);
@@ -640,6 +640,23 @@ fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16
         _ = try ring.read(user_data(.read, session), c.fd, .{ .buffer = free }, 0);
     }
     c.reading = true;
+}
+
+/// Bytes a read takes past the frame it is in, at most: the start of the
+/// frames after it, which `move_tail` copies out.
+const read_ahead_bytes = 16 * 1024;
+
+/// How much of a slot holding `have` to read into: the rest of its frame,
+/// and at most `read_ahead_bytes` past it, so a large frame ends its read
+/// and leaves no large tail to copy, as TigerBeetle's `MessageBuffer`
+/// receives a message into its own buffer. A frame not yet sized reads as
+/// much.
+fn read_len(vat: *Vat, have: []const u8, slot_len: usize) usize {
+    assert(have.len < slot_len);
+    const all = slot_len - have.len;
+    // A frame the vat refuses is read as one not yet sized, and refused.
+    const size = (vat.frame_bytes(have) catch null) orelse return @min(all, read_ahead_bytes);
+    return @min(all, (size -| have.len) + read_ahead_bytes);
 }
 
 /// Gathers the frames waiting in the outbox into one write. After a write
