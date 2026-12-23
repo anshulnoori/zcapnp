@@ -6058,6 +6058,85 @@ test "an unimplemented echo of a question only a waiting call holds" {
     for (drivers) |driver| try test_return_frees_held_question(driver, true);
 }
 
+/// As above, with two calls waiting on the first question's results and a
+/// `Return` that needs a `Finish`. The `Return` settles the question once
+/// its `Finish` is queued; the `Finish` names the question the waiting
+/// calls target, so it goes behind both of them, though they go out only
+/// once the frame is handled, and the second only once the peer returns
+/// another question.
+fn test_finish_behind_calls_naming_it(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const client: t.TestMoreStuff.Client = .{
+        .raw = try raw.node.vat.bootstrap(io, raw.session),
+    };
+    defer client.raw.release(io);
+    try raw.send_return_cap(io, &minter, try raw.next_bootstrap(), .{ .sender_hosted = 0 });
+    _ = try raw.sync(io, 0);
+    var finish = try raw.next_kind(.finish);
+    finish.deinit();
+
+    var promises: [Pair.options.calls_max]rpc.Promise(t.TestMoreStuff.Methods.get_held) = undefined;
+    var questions: [Pair.options.calls_max]u32 = undefined;
+    for (&promises, &questions) |*p, *q| {
+        p.* = try send_now(try client.get_held(io), io);
+        q.* = try raw.next_call();
+    }
+    defer for (promises[1..]) |*p| p.deinit(io);
+    const cap = try promises[0].pipeline().get_cap(io);
+    var foos: [2]rpc.Promise(TestInterface.Methods.foo) = undefined;
+    for (&foos) |*f| f.* = try send_now(try cap.foo(io), io);
+    defer for (&foos) |*f| f.deinit(io);
+    cap.raw.release(io);
+    _ = try raw.sync(io, 0);
+    promises[0].deinit(io);
+    _ = try raw.sync(io, 0);
+
+    try raw.send_return_caps(io, &minter, questions[0], &.{});
+    _ = try raw.sync(io, 0);
+    var calls: u32 = 0;
+    while (true) {
+        var m = (try raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .call => {
+                const target = try (try root.get_call()).get_target();
+                try testing.expectEqual(.promised_answer, target.which());
+                const pa = try target.get_promised_answer();
+                try testing.expectEqual(questions[0], pa.get_question_id());
+                calls += 1;
+                // The first took the freed question; the second waits for
+                // another, and the `Finish` behind it.
+                if (calls == 1) {
+                    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+                    defer msg.deinit();
+                    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+                    ret.set_answer_id(questions[1]);
+                    ret.set_no_finish_needed(true);
+                    _ = try ret.init_results();
+                    try raw.send_message(io, &msg);
+                }
+            },
+            .finish => {
+                if ((try root.get_finish()).get_question_id() != questions[0]) continue;
+                try testing.expectEqual(2, calls);
+                return;
+            },
+            else => {},
+        }
+    }
+}
+
+test "a returned question's Finish goes behind the waiting calls naming it" {
+    for (drivers) |driver| try test_finish_behind_calls_naming_it(driver);
+}
+
 /// Peer A gives the vat a promise, which peer B gets from it. When A goes
 /// away, B hears that the promise broke, as when A resolves it to an
 /// exception, and as `rpc.c++` rejects each import's promise.
