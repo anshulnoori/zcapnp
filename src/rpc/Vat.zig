@@ -896,9 +896,10 @@ pub const Command = union(enum) {
     dropped,
     /// An unsent request.
     discard: u32,
-    /// A deferred call finished. Its failure, if any, is in its promise.
-    /// Carries the handle's reference to the params.
-    deferred_return: struct { promise: Handle, failed: bool, params: u32 },
+    /// A deferred call finished with the results in `result`. Its failure,
+    /// if any, is in its promise. Carries the handle's reference to the
+    /// params.
+    deferred_return: struct { promise: Handle, result: u32, failed: bool, params: u32 },
     /// A deferred call ended with the call built in `slot`: see `tail_start`.
     /// Carries the handle's reference to the params.
     tail: struct { promise: Handle, slot: u32, params: u32 },
@@ -1492,7 +1493,7 @@ pub fn apply(vat: *Vat, command: Command) void {
             vat.slot_unref(slot);
         },
         .deferred_return => |d| {
-            vat.finish_deferred(d.promise.index, d.failed);
+            vat.finish_deferred(d.promise.index, d.result, d.failed);
             vat.slot_unref(d.params);
         },
         .params_end => |slot| vat.slot_unref(slot),
@@ -3528,7 +3529,7 @@ pub const RawDeferred = struct {
         defer self.ended();
         assert(self.ctx.results_slot == none);
         self.drop_pipeline(io);
-        const ended_now = self.ctx.vat.end_deferred(io, self.ctx.promise, none, null, .{ .tail = .{
+        const ended_now = self.ctx.vat.end_deferred(io, self.ctx.promise, null, .{ .tail = .{
             .promise = self.ctx.promise,
             .slot = request.slot,
             .params = self.ctx.params_slot,
@@ -3546,14 +3547,15 @@ pub const RawDeferred = struct {
         if (self.ctx.promise.index == none) return;
         defer self.ended();
         self.drop_pipeline(io);
+        const results = self.ctx.results_slot;
         const command: Command = .{ .deferred_return = .{
             .promise = self.ctx.promise,
+            .result = results,
             .failed = failure != null,
             .params = self.ctx.params_slot,
         } };
         const vat = self.ctx.vat;
-        const results = self.ctx.results_slot;
-        if (vat.end_deferred(io, self.ctx.promise, results, failure, command)) return;
+        if (vat.end_deferred(io, self.ctx.promise, failure, command)) return;
         // Results written meanwhile go back unused.
         if (results != none) vat.post_uncancelable(io, .{ .discard = results });
         vat.post_uncancelable(io, .{ .params_end = self.ctx.params_slot });
@@ -3594,18 +3596,18 @@ fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
 pub var test_end_posted: if (builtin.is_test) ?*const fn () void else void =
     if (builtin.is_test) null else {};
 
-/// Posts `command`, which ends deferred call `h` with `result` or
-/// `failure`, and returns true, unless a shutdown failed the call first,
-/// or the method that deferred it failed: then the caller frees what the
-/// handle built and returns its params with `params_end`. `fail_deferred` closes the inbox under `deferred_lock`,
-/// so the end is posted under it too; but posting never waits there, as
-/// the actor, which alone makes room in the inbox, may wait for the lock.
-/// A full inbox is waited for without it, and the hold put back. Any task.
+/// Posts `command`, which ends deferred call `h`, with `failure` if any,
+/// and returns true, unless a shutdown failed the call first, or the
+/// method that deferred it failed: then the caller frees what the handle
+/// built and returns its params with `params_end`. `fail_deferred` closes
+/// the inbox under `deferred_lock`, so the end is posted under it too; but
+/// posting never waits there, as the actor, which alone makes room in the
+/// inbox, may wait for the lock. A full inbox is waited for without it,
+/// and the hold put back. Any task.
 fn end_deferred(
     vat: *Vat,
     io: Io,
     h: Handle,
-    result: u32,
     failure: ?Failure,
     command: Command,
 ) bool {
@@ -3619,7 +3621,6 @@ fn end_deferred(
         }
         assert(p.state == .pending and p.route == .local);
         // The promise is the deferred call's until the command is applied.
-        p.result = result;
         if (failure) |f| p.failure = f;
         // Cleared before the post: once the actor applies it, the entry may
         // be freed and held by the next deferred call. The lock hides the
@@ -3629,10 +3630,7 @@ fn end_deferred(
             vat.post_in_method(command) catch unreachable; // Not closed.
             break :posted true;
         } else (vat.inbox.putUncancelable(io, (&command)[0..1], 0) catch unreachable) == 1;
-        if (!posted) {
-            p.deferred_held.store(held_tag(h), .release);
-            p.result = none;
-        }
+        if (!posted) p.deferred_held.store(held_tag(h), .release);
         if (builtin.is_test and posted) if (test_end_posted) |hook| hook();
         vat.deferred_lock.unlock(io);
         if (vat.wake) |w| w.function(w.ctx);
@@ -3670,18 +3668,12 @@ fn fail_deferred(vat: *Vat) void {
     }
 }
 
-fn finish_deferred(vat: *Vat, index: u32, failed: bool) void {
+fn finish_deferred(vat: *Vat, index: u32, result: u32, failed: bool) void {
     const p = &vat.promises[index];
-    assert(p.state == .pending);
+    assert(p.state == .pending and p.result == none);
     assert(vat.deferred > 0);
     vat.deferred -= 1;
-    const result = p.result;
-    p.result = none;
-    if (failed) {
-        vat.complete(index, result, p.failure);
-    } else {
-        vat.complete(index, result, null);
-    }
+    vat.complete(index, result, if (failed) p.failure else null);
     vat.promise_unref(index);
 }
 
