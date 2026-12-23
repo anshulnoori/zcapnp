@@ -6083,13 +6083,14 @@ fn next_return_has_results(raw: *Raw, answer: u32) !bool {
 fn test_starved_peer_reads_and_is_refused(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
-    options.slots_max = options.sessions_max + options.calls_max;
+    options.slots_max = rpc.Vat.slots_min(options);
     var r: RawMoreStuff = undefined;
     try r.init(io, driver, options);
     defer r.deinit(io);
     // Results stay until their `Finish`, each in a slot.
+    const tries = 3 * options.calls_max;
     var question: u32 = 1;
-    while (question <= options.calls_max) : (question += 1) {
+    while (question <= tries) : (question += 1) {
         try r.call(io, .{
             .question = question,
             .target = 0,
@@ -6099,7 +6100,7 @@ fn test_starved_peer_reads_and_is_refused(driver: Driver) !void {
         });
         if (!try next_return_has_results(&r.raw, question)) break;
     }
-    try testing.expect(question <= options.calls_max);
+    try testing.expect(question <= tries);
     // The first peer's frames took the shared slot left: hold it, so only
     // its results' do.
     const vat = &r.raw.node.vat;
@@ -10166,7 +10167,7 @@ test "a session's tables do not grow with the vat's sessions" {
             .sessions_max = sessions,
             .calls_max = 32,
             .message_bytes_max = 1024 * 1024,
-            .slots_max = @as(u32, sessions) + 32,
+            .slots_max = @as(u32, sessions) + 2 * 32,
         });
         defer vat.deinit();
         cost.* = vat.table_bytes / sessions;
@@ -11719,7 +11720,7 @@ test "a peer that never reads takes only its share of the slots" {
 fn test_non_reading_peer_leaves_honest_one_its_results(driver: Driver) !void {
     const io = testing.io;
     var options = Pair.options;
-    options.slots_max = options.sessions_max + options.calls_max;
+    options.slots_max = rpc.Vat.slots_min(options);
     var impl: DeferFoo = .{ .hold = false };
     var raw: Raw = undefined;
     try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
@@ -11773,6 +11774,41 @@ fn test_non_reading_peer_leaves_honest_one_its_results(driver: Driver) !void {
 
 test "a peer that never reads leaves an honest peer its results" {
     for (drivers) |driver| try test_non_reading_peer_leaves_honest_one_its_results(driver);
+}
+
+/// With as few slots as `init` allows, a peer whose every call waits on the
+/// vat's call back to it is not held before its returns are read: they are
+/// what its calls wait on.
+fn test_callbacks_at_slots_min(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    try r.raw.send_finish(io, 0, false);
+    const calls = options.calls_max;
+    for (1..calls + 1) |question| {
+        try r.call(io, .{
+            .question = @intCast(question),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.call_foo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+    }
+    var callbacks: [Pair.options.calls_max]u32 = undefined;
+    for (callbacks[0..calls]) |*q| q.* = try r.raw.next_call();
+    for (callbacks[0..calls]) |q| try r.raw.send_return_caps(io, &r.minter, q, &.{});
+    const vat = &r.raw.node.vat;
+    for (0..2000) |_| {
+        if ((try vat.sync(io)).deferred == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.CallsStalled;
+}
+
+test "a peer's calls that wait on calls back to it end with the fewest slots" {
+    for (drivers) |driver| try test_callbacks_at_slots_min(driver);
 }
 
 /// A client with many calls waiting for a question, which drops each

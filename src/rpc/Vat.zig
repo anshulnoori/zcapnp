@@ -73,7 +73,7 @@ pub const Options = struct {
     /// Capabilities in one message.
     caps_per_message_max: u16 = 64,
     /// Message slots of the whole vat, each of `message_bytes_max`, which
-    /// sessions share: at least `sessions_max + calls_max`. Each session
+    /// sessions share: at least `slots_min`. Each session
     /// keeps one slot of them to read with, so its reader never waits on
     /// another peer while its own frames hold none. Past the rest, a call
     /// whose results find no slot is answered `overloaded`, and readers
@@ -1437,6 +1437,15 @@ pub fn slots_count(o: Options) u32 {
     return index_count(n * (5 * c + read_ahead_max(o) + 2) + answers_shared_max(o) + c);
 }
 
+/// The fewest slots `init` allows: a read slot for each session, and two
+/// for each call, so that half of them, a session's share past which its
+/// reader is held (see `unwritten_cap`), still holds all its calls in
+/// flight and one reply. With less, a peer whose calls wait on its own
+/// replies to the vat's calls would hold its reader before it read them.
+pub fn slots_min(o: Options) u32 {
+    return o.sessions_max + 2 * @as(u32, o.calls_max);
+}
+
 /// Frames a std.Io reader reads ahead of the actor: see `ReadGate`.
 pub fn read_ahead_max(o: Options) u32 {
     return o.calls_max;
@@ -1589,8 +1598,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         options.calls_max > 0 and options.caps_max > 0 and
         // A bootstrap's results carry one.
         options.caps_per_message_max > 0 and
-        // A read slot for each session, and local calls' share.
-        slots_count(options) >= @as(u64, options.sessions_max) + options.calls_max;
+        slots_count(options) >= slots_min(options);
     if (!valid) @panic("rpc.Options out of range: see Vat.Options");
     if (!options_fit(options)) return error.OutOfMemory;
     vat.* = .{
@@ -2075,14 +2083,16 @@ fn hung_up_starved(vat: *Vat, session: u16) void {
     vat.abort_session(session, .init(.disconnected, "disconnected"));
 }
 
-/// Whether the peer's parked calls may wait on the peer itself: they wait
-/// for its calls in flight, not only for replies to be written. A frame
-/// that waits for a slot may wait on every peer: a peer that is gone gets
-/// no reply.
+/// Whether the peer's parked frames may wait on the peer itself: its calls
+/// in flight may wait for replies parked behind them, not only for replies
+/// to be written. A frame that waits for a slot may wait on every peer: a
+/// peer that is gone gets no reply.
 fn stall_possible(vat: *Vat, session: u16) bool {
     const s = &vat.sessions[session];
     if (s.parked.is_empty()) return false;
-    return s.parked_for_slot or s.answers_pending >= vat.options.calls_max;
+    if (s.parked_for_slot or s.answers_pending >= vat.options.calls_max) return true;
+    // Held for its replies, it reads none of its own: they may be parked.
+    return vat.writes_held(s) and s.answers_pending > 0;
 }
 
 /// Aborts an open session, and closes its outbox, so its writer ends.

@@ -173,9 +173,10 @@ Message buffers come from one pool of `slots_max` slots of
 `message_bytes_max` bytes each, which all sessions share. Left null, it is
 the most the sessions can hold at once, `sessions_max * (7 * calls_max + 2)
 + calls_max` slots, which never runs short but grows with `sessions_max`;
-the least allowed is `sessions_max + calls_max`. Each session keeps one slot
-to read with, so only its own frames hold its peer back. Past the rest, a
-call whose results find no slot is answered `overloaded`, and readers wait.
+the least allowed is `sessions_max + 2 * calls_max` (`Vat.slots_min`). Each
+session keeps one slot to read with, so only its own frames hold its peer
+back. Past the rest, a call whose results find no slot is answered
+`overloaded`, and readers wait.
 On Linux the pool is mapped with `MAP_NORESERVE`, so only the pages messages
 touch become resident, but it reserves `slots_max * message_bytes_max` bytes
 of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,
