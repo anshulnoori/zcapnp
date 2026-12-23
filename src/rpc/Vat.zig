@@ -1104,8 +1104,17 @@ const ReadGate = struct {
 
     /// Reader: waits until it may read another frame, and returns true. A
     /// reader that is not `watched` returns false instead once paused, to
-    /// watch its connection while it waits.
-    fn wait(gate: *ReadGate, io: Io, max: u32, watched: bool) Io.Cancelable!bool {
+    /// watch its connection while it waits. It may read ahead `cap` frames,
+    /// or fewer while `window` is smaller, which it looks at again on each
+    /// wake: the actor wakes it when the window changes.
+    fn wait(
+        gate: *ReadGate,
+        io: Io,
+        cap: u32,
+        window: *const std.atomic.Value(u32),
+        watched: bool,
+    ) Io.Cancelable!bool {
+        const max = @min(cap, window.load(.monotonic));
         if (!gate.paused.load(.acquire)) {
             const posted = gate.posted.load(.monotonic);
             if (posted -% gate.taken_seen < max) return true;
@@ -1118,7 +1127,7 @@ const ReadGate = struct {
         // that look sees it and signals.
         gate.waiting.store(true, .seq_cst);
         defer gate.waiting.store(false, .monotonic);
-        while (gate.blocked(max / 2)) {
+        while (gate.blocked(@min(cap, window.load(.seq_cst)) / 2)) {
             if (!watched and gate.paused.load(.seq_cst)) return false;
             try gate.moved.wait(io, &gate.mutex);
         }
@@ -1874,7 +1883,7 @@ pub fn apply_later(vat: *Vat) void {
 pub fn read_wait(vat: *Vat, io: Io, session: u16, watched: bool) Io.Cancelable!bool {
     const s = &vat.sessions[session];
     const gate = &s.gate;
-    if (!try gate.wait(io, vat.read_window(s), watched)) return false;
+    if (!try gate.wait(io, read_ahead_max(vat.options), &s.window, watched)) return false;
     gate.post(1);
     return true;
 }
@@ -1945,7 +1954,10 @@ fn writes_changed(vat: *Vat, s: *Session) void {
         return s.gate.pause(vat.io);
     }
     const window = @min(read_ahead_max(vat.options), cap - used);
-    s.window.store(window, .monotonic);
+    const moved = s.window.load(.monotonic) != window;
+    // Stored before the gate looks for a waiting reader, which sets
+    // `waiting` before it looks at the window.
+    if (moved) s.window.store(window, .seq_cst);
     // A reader waiting for room wakes at the end of each half of its window.
     s.gate.half_left = @min(s.gate.half_left, @max(1, window / 2));
     if (!s.parked.is_empty()) {
@@ -1953,6 +1965,10 @@ fn writes_changed(vat: *Vat, s: *Session) void {
     } else if (s.gate.paused.load(.monotonic)) {
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
         vat.touch(s);
+    } else if (moved) {
+        // A window that grew may let a waiting reader go before the end
+        // of a half the actor counts.
+        s.gate.wake(vat.io, window);
     }
 }
 

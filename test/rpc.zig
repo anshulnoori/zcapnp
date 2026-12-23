@@ -12344,6 +12344,119 @@ test "two vats bursting large replies at each other do not stall" {
     for (drivers) |driver| try test_vats_bursting_at_each_other(driver);
 }
 
+/// Holds every `foo` call, and ends them with no results, so their
+/// `Return`s take no slot. Once `stall` is set, the next call instead holds
+/// the actor for 100 ms and returns.
+const HoldFoo = struct {
+    held: [16]rpc.Deferred(TestInterface.Methods.foo) = undefined,
+    count: u32 = 0,
+    mutex: Io.Mutex = .init,
+    stall: std.atomic.Value(bool) = .init(false),
+
+    pub const partial = true;
+
+    pub fn foo(self: *HoldFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        if (self.stall.swap(false, .acq_rel)) {
+            testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            return;
+        }
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.held[self.count] = call.defer_return();
+        self.count += 1;
+    }
+
+    fn end(self: *HoldFoo, io: Io, n: u32) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        assert(n <= self.count);
+        self.count -= n;
+        for (self.held[self.count..][0..n]) |*d| d.finish(io);
+    }
+};
+
+/// Holds the actor in a session's `open`, once armed, until the test lets
+/// it go, then ends `foo`'s calls left: the window grows before the actor
+/// takes the frames read meanwhile.
+const HoldActor = struct {
+    io: Io,
+    foo: *HoldFoo,
+    armed: std.atomic.Value(bool) = .init(false),
+    entered: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+
+    fn call(context: *anyopaque, event: rpc.Vat.SessionEvent) void {
+        const self: *HoldActor = @ptrCast(@alignCast(context));
+        if (event.event != .open or !self.armed.swap(false, .acq_rel)) return;
+        self.entered.store(true, .release);
+        while (!self.go.load(.acquire)) self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        self.foo.end(self.io, self.foo.count);
+    }
+};
+
+/// A std.Io reader that waits on a small read window is woken once the
+/// window grows: its frames are not left unread for want of the wake at
+/// the end of a half the actor counts against the larger window. The first
+/// frame it read holds the actor, so a reader woken only by that take
+/// looks again before the actor takes the rest.
+fn test_reader_woken_when_window_grows(driver: Driver) !void {
+    const io = testing.io;
+    var foo: HoldFoo = .{};
+    var hold: HoldActor = .{ .io = io, .foo = &foo };
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    options.on_session = .{ .context = &hold, .call = HoldActor.call };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &foo), options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    const s = &vat.sessions[raw.session];
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const target = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    // Calls in flight shrink the window to 2, and the actor's half to 1.
+    const cap = 1 + (options.slots_max.? - options.sessions_max) / 2;
+    const calls = cap - 2;
+    for (1..calls + 1) |q| try send_foo(&raw, io, &minter, @intCast(q), target);
+    while ((try vat.sync(io)).deferred < calls) try io.sleep(.fromMilliseconds(1), .awake);
+    // Two end: the window is 4, the half still 1.
+    foo.end(io, 2);
+    while ((try vat.sync(io)).deferred > calls - 2) try io.sleep(.fromMilliseconds(1), .awake);
+    while ((try vat.metrics(io)).queued_messages > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expectEqual(4, s.window.load(.acquire));
+    // The actor waits in another session's `open` while the reader reads
+    // a window of frames and waits.
+    hold.armed.store(true, .release);
+    const other, const vat_end = try loopback(io);
+    defer other.close(io);
+    _ = try raw.node.attach(io, &raw.connections, vat_end);
+    while (!hold.entered.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    foo.stall.store(true, .release);
+    try send_foo(&raw, io, &minter, calls + 1, target);
+    var release: capnp.MessageBuilder = try .init(testing.allocator);
+    defer release.deinit();
+    (try (try release.init_root(rpc.wire.Message)).init_release()).set_id(5);
+    for (0..7) |_| try raw.send_message(io, &release);
+    while (!s.gate.waiting.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expectEqual(4, s.gate.posted.load(.acquire) -% s.gate.taken.load(.acquire));
+    hold.go.store(true, .release);
+    try raw.send_bootstrap(io, calls + 2);
+    const frames: u64 = 2 + calls + 8 + 1;
+    for (0..2000) |_| {
+        if ((try vat.session_usage(io, raw.session)).messages_in == frames) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.ReaderNotWoken;
+}
+
+test "a std.Io reader waiting on a small read window is woken once it grows" {
+    for (drivers) |driver| switch (driver) {
+        .io => try test_reader_woken_when_window_grows(driver),
+        else => {},
+    };
+}
+
 /// A peer that reads everything sends calls carrying many new capabilities
 /// while the vat's import table is full: each refused import costs a
 /// `Release`, and they fit the session's records, so it is not aborted.
