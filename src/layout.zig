@@ -1011,11 +1011,7 @@ pub const PointerBuilder = struct {
     /// `zero_target` for a pointer `w` to a struct, a list, or a landing pad.
     fn zero_object(self: PointerBuilder, w: u64) void {
         const t = self.resolve().?;
-        if (kind_of(w) == .far) {
-            const far: FarPointer = @bitCast(w);
-            const pad_words: u32 = if (far.double) 2 else 1;
-            @memset(word_slice(self.msg.bytes(far.segment_id), far.pad_offset_words, pad_words), 0);
-        }
+        self.zero_pads(w);
         switch (kind_of(t.tag)) {
             .@"struct" => self.msg.struct_at(t).view().zero_pointers(),
             .list => {
@@ -1025,6 +1021,21 @@ pub const PointerBuilder = struct {
             .far, .other => unreachable,
         }
         @memset(word_slice(self.msg.bytes(t.seg), t.start, object_words(t)), 0);
+    }
+
+    /// Zeroes the landing pads of `w`, the pointer's word, if it is far.
+    fn zero_pads(self: PointerBuilder, w: u64) void {
+        if (kind_of(w) != .far) return;
+        const far: FarPointer = @bitCast(w);
+        const pad_words: u32 = if (far.double) 2 else 1;
+        @memset(word_slice(self.msg.bytes(far.segment_id), far.pad_offset_words, pad_words), 0);
+    }
+
+    /// Nulls the pointer and zeroes its landing pads, but not its object,
+    /// as C++'s `zeroPointerAndFars`.
+    fn detach(self: PointerBuilder) void {
+        self.zero_pads(self.get());
+        self.set(0);
     }
 
     fn write_near(self: PointerBuilder, target_word: u32, tag: u64) void {
@@ -1131,7 +1142,20 @@ pub const PointerBuilder = struct {
         if (kind_of(t.tag) != .@"struct") return error.UnexpectedPointerType;
         const old = self.msg.struct_at(t);
         if (old.data_words >= data_words and old.ptr_count >= ptr_count) return old;
-        self.set(0); // Detach, so init_struct does not zero the old struct yet.
+        return self.upgrade_struct(t, old, data_words, ptr_count);
+    }
+
+    /// Moves `old`, the smaller struct at `t`, to a new one of at least
+    /// the given size.
+    fn upgrade_struct(
+        self: PointerBuilder,
+        t: BuilderTarget,
+        old: StructBuilder,
+        data_words: u16,
+        ptr_count: u16,
+    ) Error!StructBuilder {
+        @branchHint(.cold);
+        self.detach(); // So init_struct does not zero the old struct yet.
         const new = try self.init_struct(
             @max(data_words, old.data_words),
             @max(ptr_count, old.ptr_count),
@@ -1224,7 +1248,7 @@ pub const PointerBuilder = struct {
             old.ptr_count >= ptr_count) return old;
         // Move each element into a list of structs of the current size.
         const old_data_words: u16 = @intCast(words_for_bits(old.data_bits));
-        self.set(0); // Detach, so init_struct_list does not zero the old list yet.
+        self.detach(); // So init_struct_list does not zero the old list yet.
         const new = try self.init_struct_list(
             old.len,
             @max(data_words, old_data_words),

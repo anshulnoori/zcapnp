@@ -578,3 +578,29 @@ test "EmptyStructListAmplification" {
     try expect_fails(l.get(0));
     try expect_fails(l.get(10));
 }
+
+// As C++'s `zeroPointerAndFars`: an upgrade through a far pointer zeroes the
+// old landing pad, so the message carries nothing that no pointer reaches.
+test "an upgrade through a far pointer zeroes its landing pad" {
+    for ([_]bool{ false, true }) |list| {
+        var mb = try capnp.MessageBuilder.init(gpa);
+        defer mb.deinit();
+        mb.arena.next_size = 2;
+        mb.arena.grow = false;
+        const root = try (try mb.root_pointer()).init_struct(0, 1);
+        const p = root.get_pointer(0);
+        if (list) {
+            const l = try p.init_list(.four_bytes, 2);
+            l.write_data(u32, 0, 7);
+            const upgraded = try p.get_list(.inline_composite, 1, 0, null);
+            try testing.expectEqual(7, upgraded.get_struct(0).read_data(u32, 0, 0));
+        } else {
+            const old = try p.init_struct(1, 0);
+            old.write_data(u64, 0, 0x1111, 0);
+            const upgraded = try p.get_struct(2, 0, null);
+            try testing.expectEqual(0x1111, upgraded.read_data(u64, 0, 0));
+        }
+        // Segment 1 held the pad and the old object.
+        try testing.expect(std.mem.allEqual(u8, mb.segment(1), 0));
+    }
+}
