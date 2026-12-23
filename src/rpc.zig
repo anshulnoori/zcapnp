@@ -188,20 +188,28 @@ pub const Server = struct {
     }
 };
 
-/// A `release` that takes only the impl is the hook. It must take it by
-/// pointer and return `void`, or it is a compile error: a hook on a copy,
-/// or one that returns an error, would go unnoticed.
+/// A `release` that takes only the impl is the hook, and one that takes a
+/// `Call` is a method. Any other is a compile error, as is a hook that does
+/// not take the impl by pointer and return `void`: a hook on a copy, one
+/// that takes more, or one that returns an error, would go unnoticed.
 fn has_release_hook(comptime Impl: type) bool {
     if (!@hasDecl(Impl, "release")) return false;
     const info = @typeInfo(@TypeOf(Impl.release));
-    if (info != .@"fn" or info.@"fn".param_types.len != 1) return false;
-    // A generic one would go unnoticed too.
-    const Self = info.@"fn".param_types[0] orelse
-        @compileError(@typeName(Impl) ++ ".release must be fn (*" ++ @typeName(Impl) ++ ") void");
-    if (Self != *Impl and Self != *const Impl and Self != Impl) return false;
-    if (Self == Impl or info.@"fn".return_type != void) {
-        @compileError(@typeName(Impl) ++ ".release must be fn (*" ++ @typeName(Impl) ++ ") void");
+    if (info != .@"fn") return false;
+    const message = @typeName(Impl) ++ ".release must be fn (*" ++ @typeName(Impl) ++ ") void";
+    const params = info.@"fn".param_types;
+    if (params.len == 2) {
+        if (params[1]) |P| {
+            if (@typeInfo(P) == .@"struct" and @hasDecl(P, "Method") and P == Call(P.Method)) {
+                return false;
+            }
+        }
     }
+    if (params.len != 1) @compileError(message);
+    // A generic one would go unnoticed too.
+    const Self = params[0] orelse @compileError(message);
+    if (Self != *Impl and Self != *const Impl and Self != Impl) return false;
+    if (Self == Impl or info.@"fn".return_type != void) @compileError(message);
     return true;
 }
 
