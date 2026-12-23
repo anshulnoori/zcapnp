@@ -3892,14 +3892,18 @@ fn stream_ended(vat: *Vat, index: u32) void {
             assert(e.generation == node.generation);
             assert(e.stream.busy);
             e.stream.busy = false;
-            if (p.failed and e.stream.failed == none) {
+            // A call that failed before the tail call it made was canceled,
+            // or its results went to the caller: C++ breaks the server only
+            // when the call, its tail call included, is rejected.
+            const t = p.tail;
+            const rejected = p.failed and (t == none or vat.promises[t].state == .done);
+            if (rejected and e.stream.failed == none) {
                 vat.promise_ref(index);
                 e.stream.failed = index;
                 // The server keeps only the failure: a tail call it ended
                 // with is done, and its question finishes now, as a
                 // window's does.
-                const t = p.tail;
-                if (t != none and vat.promises[t].state == .done) {
+                if (t != none) {
                     assert(vat.promises[t].tail_of == index);
                     p.tail = none;
                     vat.promises[t].tail_of = none;

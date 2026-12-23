@@ -10637,6 +10637,48 @@ fn test_stream_tail_dropped_queued(driver: Driver) !void {
     for (backend.held[0..backend.count]) |*d| d.finish(io, null);
 }
 
+// A peer that canceled a stream call during its tail call broke the local
+// server: every later call failed "canceled". C++ breaks a server only
+// when the call, its tail call included, is rejected; a canceled call is
+// not.
+test "a stream call canceled during its tail call leaves its server working" {
+    for (drivers) |driver| try test_stream_tail_canceled(driver);
+}
+
+fn test_stream_tail_canceled(driver: Driver) !void {
+    const io = testing.io;
+    var backend: DeferAll = .{};
+    var proxy: StreamTailProxy = .{ .backend = .{} };
+    var raw: Raw = undefined;
+    try raw.init(io, driver, proxy.server());
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const vat = &raw.node.vat;
+    const backend_cap = try vat.local_client(io, backend.server());
+    defer backend_cap.release(io);
+    proxy.backend = backend_cap;
+    const boot = try raw.bootstrap_export(io);
+    const before = try raw.sync(io, 0);
+    try raw.send_call(io, &minter, .{ .question = 1, .target = boot, .interface_id = 1, .method_id = 0 });
+    _ = try raw.sync(io, 1);
+    try testing.expectEqual(1, backend.count);
+    try raw.send_finish(io, 1, false);
+    var r1 = try raw.next_return(1);
+    r1.deinit();
+    try raw.send_call(io, &minter, .{ .question = 2, .target = boot, .interface_id = 1, .method_id = 0 });
+    var r2 = try raw.next_return(2);
+    defer r2.deinit();
+    const ret = try (try r2.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+    try testing.expectEqual(2, proxy.calls);
+    try raw.send_finish(io, 2, false);
+    for (backend.held[0..backend.count]) |*d| d.finish(io, null);
+    const after = try raw.sync(io, 0);
+    try testing.expectEqual(before.promises, after.promises);
+}
+
 /// Holds the two capabilities its call's params name, calls the first,
 /// and defers its return.
 const EmbargoCycleServer = struct {
