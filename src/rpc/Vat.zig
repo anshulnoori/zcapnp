@@ -4797,10 +4797,6 @@ fn return_take_from_other(
         return vat.violate("takeFromOtherQuestion names a call not redirected here");
     }
     a.taken = true;
-    // Settling the question sends the calls waiting for one: the other
-    // answer may be one of them, which can fail and end.
-    vat.promise_ref(other);
-    defer vat.promise_unref(other);
     vat.question_returned(q, no_finish_needed);
     if (!wanted) return;
     if (o.state == .done) return vat.take_result(q, other);
