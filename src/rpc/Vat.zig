@@ -889,6 +889,9 @@ const Session = struct {
     peer_hung_up: bool = false,
     /// The driver reads no more: see `Vat.input_ended`.
     input_ended: bool = false,
+    /// The first parked frame waits for a free slot, not an answer: see
+    /// `send_unimplemented`.
+    parked_for_slot: bool = false,
     /// The stream, which `shutdown` hangs up: a reader, a writer, or a
     /// handshake blocked on the peer would not end otherwise. The std.Io
     /// driver keeps it while the session is taken; io_uring, during the
@@ -1162,6 +1165,9 @@ answers_shared: u32 = 0,
 unparks_pending: bool = false,
 /// A session has `waiting_due` set.
 waiting_due_pending: bool = false,
+/// Sessions whose first parked frame waits for a free slot: each command
+/// applied meanwhile retries them.
+slot_parks: u32 = 0,
 /// The vat got `shutdown`: calls to local servers and promises fail.
 /// Atomic where `stream_keep` reads it, from an attaching task.
 stopping: bool = false,
@@ -1515,6 +1521,7 @@ fn reset_session(s: *Session) void {
     s.peer_hung_up = false;
     s.input_ended = false;
     assert(s.parked.is_empty());
+    assert(!s.parked_for_slot);
     assert(!s.gate.paused.load(.monotonic));
     // Its reader is done: the actor took every frame it posted.
     s.gate.posted.store(0, .monotonic);
@@ -1711,10 +1718,13 @@ fn input_ended(vat: *Vat, session: u16) void {
 }
 
 /// Whether the peer's parked calls may wait on the peer itself: they wait
-/// for its calls in flight, not only for replies to be written.
+/// for its calls in flight, not only for replies to be written. A frame
+/// that waits for a slot may wait on every peer: a peer that is gone gets
+/// no reply.
 fn stall_possible(vat: *Vat, session: u16) bool {
     const s = &vat.sessions[session];
-    return !s.parked.is_empty() and s.answers_pending >= vat.options.calls_max;
+    if (s.parked.is_empty()) return false;
+    return s.parked_for_slot or s.answers_pending >= vat.options.calls_max;
 }
 
 /// Aborts an open session, and closes its outbox, so its writer ends.
@@ -2346,6 +2356,8 @@ fn park(vat: *Vat, session: u16, index: u32) void {
 fn run_tails_and_unparks(vat: *Vat) void {
     vat.send_due();
     vat.run_tails();
+    // A slot may have freed, here or in a task that gave one back.
+    if (vat.slot_parks > 0) vat.unparks_pending = true;
     while (vat.unparks_pending or vat.waiting_due_pending) {
         vat.unparks_pending = false;
         for (0..vat.sessions.len) |i| vat.unpark(@intCast(i));
@@ -2374,6 +2386,7 @@ fn send_due(vat: *Vat) void {
 fn unpark(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state != .open or s.parked.is_empty() or vat.answers_full(session)) return;
+    vat.slot_park_end(session);
     var list = s.parked;
     s.parked = .{};
     while (list.head != none) {
@@ -2396,10 +2409,20 @@ fn unpark(vat: *Vat, session: u16) void {
     }
 }
 
+/// The first parked frame of `session` no longer waits for a slot.
+fn slot_park_end(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    if (!s.parked_for_slot) return;
+    s.parked_for_slot = false;
+    assert(vat.slot_parks > 0);
+    vat.slot_parks -= 1;
+}
+
 /// The session ended: its parked frames go, and its reader reads on to the
 /// end of the connection.
 fn parked_drop(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
+    vat.slot_park_end(session);
     var at = s.parked.head;
     s.parked = .{};
     while (at != none) {
@@ -4853,15 +4876,22 @@ fn handle(vat: *Vat, session: u16, index: u32) (Error || Violation)!void {
             vat.teardown(session, .init(.disconnected, f.reason()));
         },
         .unimplemented => try vat.handle_unimplemented(session, try m.get_unimplemented()),
-        else => vat.send_unimplemented(session, m),
+        else => vat.send_unimplemented(session, index, m),
     }
 }
 
-/// Sends a message back as `unimplemented`, as the protocol asks for any
-/// message a vat does not handle.
-fn send_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) void {
-    const fresh = vat.try_take_big() orelse
-        return vat.abort_session(session, .init(.overloaded, "no slot to answer unimplemented"));
+/// Sends message `index` back as `unimplemented`, as the protocol asks for
+/// any message a vat does not handle. With no slot free, the message parks
+/// until one frees, and the frames after it wait behind it.
+fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reader) void {
+    const s = &vat.sessions[session];
+    const fresh = vat.try_take_big() orelse {
+        assert(s.parked.is_empty());
+        assert(!s.parked_for_slot);
+        s.parked_for_slot = true;
+        vat.slot_parks += 1;
+        return vat.park(session, index);
+    };
     vat.slot_build(fresh);
     const ok = blk: {
         const root = vat.slots[fresh].builder.init_root(wire.Message) catch break :blk false;

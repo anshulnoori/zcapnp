@@ -6894,6 +6894,49 @@ test "a message the vat does not implement is echoed" {
     for (drivers) |driver| try test_unimplemented_echo(driver);
 }
 
+/// A message the vat does not implement, with no slot free to echo it
+/// from, waits for one with the frames after it, and the peer stays.
+fn test_unimplemented_waits_for_slot(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    const id = try raw.bootstrap_export(io);
+    const vat = &raw.node.vat;
+    // The actor hands its cached slots back after each batch.
+    _ = try vat.sync(io);
+    while (@atomicLoad(u32, &vat.slots_cached, .monotonic) > 0) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
+    provide.set_question_id(3);
+    (try provide.init_target()).set_imported_cap(id);
+    try raw.send_message(io, &msg);
+    try raw.send_bootstrap(io, 5);
+    while ((try vat.sync(io)).parked == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expectEqual(1, (try vat.sync(io)).sessions);
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    // Any command retries it.
+    _ = try vat.sync(io);
+    var echo = try raw.next();
+    defer if (echo) |*m| m.deinit();
+    const root = try echo.?.get_root(rpc.wire.Message);
+    try testing.expectEqual(rpc.wire.Message.Which.unimplemented, root.which());
+    try testing.expectEqual(rpc.wire.Message.Which.provide, (try root.get_unimplemented()).which());
+    try testing.expectEqual(id, try raw.return_export(5));
+}
+
+test "an unimplemented message waits for a slot to echo it from" {
+    for (drivers) |driver| try test_unimplemented_waits_for_slot(driver);
+}
+
 /// A call the peer answers with `unimplemented` fails as
 /// unimplemented.
 fn test_unimplemented_call(driver: Driver) !void {
