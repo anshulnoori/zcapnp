@@ -51,6 +51,9 @@ const Op = enum(u8) { wake, read, write, poll, readable };
 
 vat: *Vat,
 gpa: std.mem.Allocator,
+/// Made disabled by `init`, and enabled by `run` on the loop's thread,
+/// which alone submits to it.
+ring: IoUring,
 connections: []Connection,
 /// Each connection's `write_batch_max` record frames, by session.
 records: []Vat.RecordBuffer,
@@ -175,7 +178,15 @@ const Layer = struct {
 /// must be thread-safe: a connection over WebSocket or TLS allocates its
 /// state from the task that attaches it, and its write buffer from the
 /// loop.
+///
+/// Fails `error.IoUringDenied` when the kernel refuses io_uring to this
+/// process, as a container's seccomp profile does by default (Docker 25
+/// and later, containerd 2.0) and as `kernel.io_uring_disabled` does, and
+/// `error.IoUringUnsupported` on a kernel without io_uring or older than
+/// `kernel_min`. Nothing falls back to `IoDriver`: the caller chooses it.
 pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
+    var ring = try init_ring(vat.options.sessions_max);
+    errdefer ring.deinit();
     const connections = try gpa.alloc(Connection, vat.options.sessions_max);
     errdefer gpa.free(connections);
     @memset(connections, .{});
@@ -194,6 +205,7 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
     driver.* = .{
         .vat = vat,
         .gpa = gpa,
+        .ring = ring,
         .connections = connections,
         .records = records,
         .event_fd = @intCast(rc),
@@ -215,6 +227,7 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
 pub fn deinit(driver: *UringDriver) void {
     for (driver.connections) |c| assert(c.state == .free);
     driver.vat.wake = null;
+    driver.ring.deinit();
     _ = linux.close(driver.event_fd);
     driver.gpa.free(driver.connections);
     driver.gpa.free(driver.records);
@@ -321,10 +334,14 @@ pub fn shutdown(driver: *UringDriver, io: Io) void {
 }
 
 /// The loop: runs the vat until `shutdown` and every connection closed.
-/// The ring belongs to the calling thread.
+/// The ring belongs to the calling thread. Call it once.
 pub fn run(driver: *UringDriver) !void {
-    var ring = try init_ring(driver.vat.options.sessions_max);
-    defer ring.deinit();
+    const ring = &driver.ring;
+    // The thread that enables the ring is the one that submits to it.
+    switch (linux.errno(linux.io_uring_register(ring.fd, .REGISTER_ENABLE_RINGS, null, 0))) {
+        .SUCCESS => {},
+        else => |e| return posix.unexpectedErrno(e),
+    }
     const vat = driver.vat;
     // The loop waits on the ring, never through `Io`: a method or release
     // hook must not spend a cancelation of this thread either.
@@ -345,8 +362,8 @@ pub fn run(driver: *UringDriver) !void {
             c.marked = false;
             // A step queues at most a read, a poll, and a write; the wake
             // read takes one more. Many connections fill the queue.
-            if (ring.sq_ready() + 4 > ring_entries) try driver.enter(&ring, .submit);
-            try driver.step(&ring, c, session);
+            if (ring.sq_ready() + 4 > ring_entries) try driver.enter(ring, .submit);
+            try driver.step(ring, c, session);
             // Frames left for the next turn.
             if (c.held_back) driver.mark(session);
             if (c.starved and !c.listed_starved) {
@@ -359,7 +376,7 @@ pub fn run(driver: *UringDriver) !void {
         // connection stepped before it: queuing touched that connection,
         // so it is in `next` and the loop does not sleep.
         driver.mark_touched_and_starved();
-        if (std.debug.runtime_safety) try driver.assert_rest_idle(&ring);
+        if (std.debug.runtime_safety) try driver.assert_rest_idle(ring);
         const busy = driver.next_count > 0;
         // Slots this turn freed reach tasks waiting for one before the loop
         // sleeps.
@@ -385,12 +402,12 @@ pub fn run(driver: *UringDriver) !void {
         driver.sleeping.store(true, .seq_cst);
         if (busy or driver.vat.inbox_pending()) {
             driver.sleeping.store(false, .monotonic);
-            try driver.enter(&ring, .submit);
+            try driver.enter(ring, .submit);
         } else {
-            try driver.enter(&ring, .wait);
+            try driver.enter(ring, .wait);
             driver.sleeping.store(false, .monotonic);
         }
-        try driver.reap(&ring);
+        try driver.reap(ring);
     }
 }
 
@@ -437,24 +454,60 @@ fn reap(driver: *UringDriver, ring: *IoUring) !void {
 /// reading is held back, and a write.
 const connection_ops_max = 3;
 
-/// The completion queue holds a completion for every operation that can
-/// be in flight, the wake's too, so none waits in the kernel for room.
-fn init_ring(sessions_max: u16) !IoUring {
+/// The oldest Linux the driver runs on: 5.10 made a ring that starts
+/// disabled, so one thread makes it and another submits to it.
+pub const kernel_min = "5.10";
+
+/// What the ring may run with, the fastest first: each kernel takes the
+/// first it knows. 6.1 runs completions' work only when the loop waits
+/// for them, for one thread; 5.19 runs it at the loop's next syscall
+/// instead of interrupting it.
+const setups = [_]u32{
+    linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN,
+    linux.IORING_SETUP_COOP_TASKRUN,
+    0,
+};
+
+/// Operations the driver issues, which `kernel_min` has.
+const ops_needed = [_]linux.IORING_OP{ .READ, .WRITEV, .POLL_ADD };
+
+/// Makes the ring, disabled. Its completion queue holds a completion for
+/// every operation that can be in flight, the wake's too, so none waits
+/// in the kernel for room.
+fn init_ring(sessions_max: u16) error{ IoUringDenied, IoUringUnsupported, SystemResources }!IoUring {
     const ops_max = connection_ops_max * @as(u32, sessions_max) + 1;
     // The kernel clamps it to its most, 64Ki: past 21,845 sessions, a
     // full queue holds the rest, as IORING_FEAT_NODROP does, until reaped.
     const cq_entries = std.math.ceilPowerOfTwoAssert(u32, @max(2 * ring_entries, ops_max));
-    const fast = linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
-    const sized = linux.IORING_SETUP_CQSIZE | linux.IORING_SETUP_CLAMP;
-    var p = std.mem.zeroInit(linux.io_uring_params, .{ .flags = fast | sized, .cq_entries = cq_entries });
-    return IoUring.init_params(ring_entries, &p) catch |err| switch (err) {
-        error.ArgumentsInvalid => {
-            // Kernels before 6.1 lack these flags.
-            p = std.mem.zeroInit(linux.io_uring_params, .{ .flags = sized, .cq_entries = cq_entries });
-            return IoUring.init_params(ring_entries, &p);
-        },
-        else => err,
-    };
+    const always = linux.IORING_SETUP_R_DISABLED | linux.IORING_SETUP_CQSIZE |
+        linux.IORING_SETUP_CLAMP;
+    for (setups) |fast| {
+        var p = std.mem.zeroInit(linux.io_uring_params, .{
+            .flags = always | fast,
+            .cq_entries = cq_entries,
+        });
+        var ring = IoUring.init_params(ring_entries, &p) catch |err| switch (err) {
+            // A flag this kernel lacks.
+            error.ArgumentsInvalid => continue,
+            // A seccomp profile, or `kernel.io_uring_disabled`.
+            error.PermissionDenied => return error.IoUringDenied,
+            // No io_uring, or one before 5.4.
+            error.SystemOutdated => return error.IoUringUnsupported,
+            error.SystemResources,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            => return error.SystemResources,
+            else => return error.IoUringUnsupported,
+        };
+        errdefer ring.deinit();
+        assert(ring.cq.cqes.len >= @min(cq_entries, 1 << 16));
+        if (ring.features & linux.IORING_FEAT_NODROP == 0) return error.IoUringUnsupported;
+        const probe = ring.get_probe() catch return error.IoUringUnsupported;
+        for (ops_needed) |op| if (!probe.is_supported(op)) return error.IoUringUnsupported;
+        return ring;
+    }
+    // Before 5.10, which made `IORING_SETUP_R_DISABLED`.
+    return error.IoUringUnsupported;
 }
 
 fn user_data(op: Op, session: u16) u64 {

@@ -171,6 +171,20 @@ place, and writes go out in batches. The std.Io driver's threads cost about
 against 1.6 GB in all on io_uring, so a server with that many sessions
 should run on io_uring.
 
+`UringDriver` needs Linux 5.10 or newer and runs fastest on 6.1 or newer.
+`init` fails with `error.IoUringUnsupported` on an older kernel, and with
+`error.IoUringDenied` when the kernel refuses io_uring to the process: by
+default Docker 25 and later and containerd 2.0 refuse it with their
+seccomp profiles, and `sysctl kernel.io_uring_disabled` refuses it to some
+or every process. To allow it, run the container with a seccomp profile
+that permits `io_uring_setup`, `io_uring_enter` and `io_uring_register`
+(in Kubernetes, a `Localhost` profile; `RuntimeDefault` refuses them) and
+set `kernel.io_uring_disabled=0` on the host. Nothing falls back on its
+own: to run without io_uring, run the vat with `rpc.IoDriver` instead,
+which needs only a `std.Io` and serves the same peers, at about half the
+call rate. `run` ends only once `shutdown` is posted and every connection
+closed; canceling its task does not end it.
+
 Message buffers come from one pool of `slots_max` slots of
 `message_bytes_max` bytes each, which all sessions share. Left null, it is
 the most the sessions can hold at once, `sessions_max * (7 * calls_max + 2)
