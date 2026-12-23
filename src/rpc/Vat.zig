@@ -1276,10 +1276,12 @@ fn records_limit(o: Options) u32 {
     return index_count(@as(u64, records_per_session(o)) + write_batch_max);
 }
 
-/// Handles a session's outbox can hold: each slot at most once, every
-/// record in use, and an `Abort`.
+/// Handles a session's outbox can hold: the slots it may leave unwritten
+/// (`send_slot` aborts past them, and a slot counts until `.written`, after
+/// the driver took its handle), every record in use, and an `Abort`.
 fn outbox_count(vat: *const Vat) u32 {
-    return index_count(@as(u64, vat.slots.len) + records_limit(vat.options) + 1);
+    const o = vat.options;
+    return index_count(@as(u64, slots_unwritten_max(o)) + records_limit(o) + 1);
 }
 
 /// Bytes of the segment table before a built message's one segment.
