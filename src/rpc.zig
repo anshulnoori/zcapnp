@@ -154,7 +154,11 @@ pub const Server = struct {
     /// The server for `impl`, a pointer to a struct with a method for each
     /// method of `Interface` and its superclasses, named as the generated
     /// client names them. A struct that declares `pub const partial = true;`
-    /// may leave methods out; calls to them fail as unimplemented. A
+    /// may leave methods out; calls to them fail as unimplemented. Of two
+    /// inherited methods with one name, a function that takes one's `Call`
+    /// serves it and the other fails as unimplemented, while a generic one
+    /// (`call: anytype`) serves both, told apart by `@TypeOf(call).Method`,
+    /// as a C++ server overrides each overload. A
     /// `pub fn release(self: *Impl) void`, or `*const Impl`, runs once the
     /// last client is released; a schema method named `release` or
     /// `partial` is a method, not the hook or the flag.
@@ -215,6 +219,26 @@ fn interfaces_of(comptime Interface: type) []const type {
     }
 }
 
+/// Whether `Impl` serves method `M`: with a function of its name that takes
+/// its `Call`, or a generic one, which serves each method of that name an
+/// interface inherits, as a C++ server overrides each overload.
+fn serves(comptime Impl: type, comptime M: type) bool {
+    if (!@hasDecl(Impl, M.name)) return false;
+    const F = @TypeOf(@field(Impl, M.name));
+    if (F == fn (*Impl, Call(M)) Error!void) return true;
+    const info = @typeInfo(F);
+    return info == .@"fn" and info.@"fn".is_generic;
+}
+
+/// Whether `Impl` serves another method of `M`'s name that `Interface`
+/// inherits. `M` is then unimplemented, as a C++ overload not overridden.
+fn serves_other(comptime Interface: type, comptime Impl: type, comptime M: type) bool {
+    for (interfaces_of(Interface)) |I| for (I.methods) |N| {
+        if (N != M and std.mem.eql(u8, N.name, M.name) and serves(Impl, N)) return true;
+    };
+    return false;
+}
+
 fn check_impl(comptime Interface: type, comptime Impl: type) void {
     const partial = @hasDecl(Impl, "partial") and @TypeOf(Impl.partial) == bool and Impl.partial;
     for (interfaces_of(Interface)) |I| for (I.methods) |M| {
@@ -223,10 +247,9 @@ fn check_impl(comptime Interface: type, comptime Impl: type) void {
             @compileError(@typeName(Impl) ++ " lacks method `" ++ M.name ++ "` of " ++
                 @typeName(I) ++ "; add it, or declare `pub const partial = true;`");
         }
+        if (serves(Impl, M) or serves_other(Interface, Impl, M)) continue;
         const Expected = fn (*Impl, Call(M)) Error!void;
-        if (@TypeOf(@field(Impl, M.name)) != Expected) {
-            @compileError(@typeName(Impl) ++ "." ++ M.name ++ " must be " ++ @typeName(Expected));
-        }
+        @compileError(@typeName(Impl) ++ "." ++ M.name ++ " must be " ++ @typeName(Expected));
     };
 }
 
@@ -242,9 +265,9 @@ fn dispatch_method(
         inline 0...count - 1 => |id| {
             const M = I.methods[id];
             comptime assert(M.id == id);
-            if (!@hasDecl(Impl, M.name)) return error.Unimplemented;
+            if (comptime !serves(Impl, M)) return error.Unimplemented;
             ctx.stream = comptime is_stream(M);
-            return @field(Impl, M.name)(self, .{ .ctx = ctx });
+            return @field(Impl, M.name)(self, Call(M){ .ctx = ctx });
         },
         else => return error.Unimplemented,
     }

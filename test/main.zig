@@ -1305,3 +1305,114 @@ test "a message builder moved while building still builds" {
     defer msg.deinit();
     try testing.expectEqual(42, (try msg.get_root(ani.Hlc)).get_counter());
 }
+
+const rpc = capnp.rpc;
+
+/// Serves both `close` methods `Door` inherits, as a C++ server overrides
+/// each overload, and leaves `open` out.
+const DoorImpl = struct {
+    pub const partial = true;
+
+    pub fn close(_: *DoorImpl, call: anytype) rpc.Error!void {
+        const results = try call.results();
+        if (@TypeOf(call).Method == gaps.Closer.Methods.close) {
+            results.set_n(1);
+        } else {
+            try results.set_s("shut");
+        }
+    }
+};
+
+/// Serves `Shutter`'s `close` only: `Closer`'s fails as unimplemented.
+const ShutterDoorImpl = struct {
+    pub const partial = true;
+
+    pub fn close(_: *ShutterDoorImpl, call: rpc.Call(gaps.Shutter.Methods.close)) rpc.Error!void {
+        try (try call.results()).set_s("only");
+    }
+};
+
+const DerivedImpl = struct {
+    pub fn get(_: *DerivedImpl, call: anytype) rpc.Error!void {
+        const results = try call.results();
+        if (@TypeOf(call).Method == gaps.Base.Methods.get) {
+            results.set_n(7);
+        } else {
+            try results.set_s("seven");
+        }
+    }
+};
+
+// An interface that inherits two methods of one name, and one that declares
+// its superclass's method again, as C++ capnpc and `rpc.c++` take them.
+test "inherited methods of one name are served apart, and the client names them as C++" {
+    // Neither `close` hides the other, as C++ finds a call to either
+    // ambiguous; a method hides its superclass's.
+    comptime std.debug.assert(!@hasDecl(gaps.Door.Client, "close"));
+    comptime std.debug.assert(@hasDecl(gaps.Door.Client, "open"));
+    const Get = @typeInfo(@typeInfo(@TypeOf(gaps.MoreDerived.Client.get)).@"fn".return_type.?).error_union.payload;
+    comptime std.debug.assert(Get == rpc.Request(gaps.Derived.Methods.get));
+
+    const io = testing.io;
+    var vat: rpc.Vat = undefined;
+    try vat.init(gpa, io, .{});
+    defer vat.deinit();
+    var actor = try io.concurrent(rpc.IoDriver.run, .{&vat});
+    defer {
+        rpc.IoDriver.shutdown(&vat, io);
+        actor.await(io) catch {};
+    }
+
+    var door_impl: DoorImpl = .{};
+    const door = try vat.local_client(io, rpc.Server.of(gaps.Door, &door_impl));
+    defer door.release(io);
+    var shutter_impl: ShutterDoorImpl = .{};
+    const shutter = try vat.local_client(io, rpc.Server.of(gaps.Door, &shutter_impl));
+    defer shutter.release(io);
+    var derived_impl: DerivedImpl = .{};
+    const derived = try vat.local_client(io, rpc.Server.of(gaps.MoreDerived, &derived_impl));
+    defer derived.release(io);
+
+    {
+        var request = try gaps.Closer.Client.close(.{ .raw = door }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        try testing.expectEqual(1, (try (try promise.wait(io)).results()).get_n());
+    }
+    {
+        var request = try gaps.Shutter.Client.close(.{ .raw = door }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        try testing.expectEqualStrings("shut", try (try (try promise.wait(io)).results()).get_s());
+    }
+    {
+        var request = try gaps.Shutter.Client.close(.{ .raw = shutter }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        try testing.expectEqualStrings("only", try (try (try promise.wait(io)).results()).get_s());
+    }
+    {
+        var request = try gaps.Closer.Client.close(.{ .raw = shutter }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        try testing.expectError(error.Unimplemented, promise.wait(io));
+    }
+    {
+        var request = try gaps.MoreDerived.Client.get(.{ .raw = derived }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        try testing.expectEqualStrings("seven", try (try (try promise.wait(io)).results()).get_s());
+    }
+    {
+        var request = try gaps.Base.Client.get(.{ .raw = derived }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        try testing.expectEqual(7, (try (try promise.wait(io)).results()).get_n());
+    }
+}

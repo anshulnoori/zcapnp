@@ -392,24 +392,21 @@ fn emit_method(
 }
 
 /// Emits `Client`, with a request function for every method of the
-/// interface and of the interfaces it extends.
+/// interface and of the interfaces it extends, named as C++ looks names up
+/// over virtual bases: a method hides its superclasses' methods of its
+/// name, and of two that neither hides, the client has neither, as C++
+/// fails to compile a call to either: cast it to its interface's client.
 fn emit_client(g: *Generator, interface_id: u64) Error!void {
     try g.line("", .{});
     try g.open("pub const Client = struct {{", .{});
     try g.line("raw: capnp.rpc.Client = .{{}},", .{});
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var todo: std.ArrayList(u64) = .empty;
-    var done: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    try todo.append(g.arena, interface_id);
-    while (todo.pop()) |id| {
-        if ((try done.getOrPut(g.arena, id)).found_existing) continue;
-        const n = try g.node(id);
-        const iface = n.get_interface();
+    const ids = try g.interfaces_of(interface_id);
+    for (ids) |id| {
         const path = try g.type_path(id);
-        const methods = try iface.get_methods();
+        const methods = try (try g.node(id)).get_interface().get_methods();
         for (0..methods.len()) |i| {
             const name = try g.snake_case(try methods.get(@intCast(i)).get_name());
-            if ((try seen.getOrPut(g.arena, name)).found_existing) continue;
+            if (!try g.hides_all(ids, id, name)) continue;
             const ident = std.zig.fmtIdP(name);
             const m = try std.fmt.allocPrint(g.arena, "{s}.Methods.{f}", .{ path, ident });
             try g.line("", .{});
@@ -421,10 +418,38 @@ fn emit_client(g: *Generator, interface_id: u64) Error!void {
             try g.line("return self.raw.request(io, {s});", .{m});
             try g.close("}}", .{});
         }
-        const supers = try iface.get_superclasses();
-        for (0..supers.len()) |i| try todo.append(g.arena, supers.get(@intCast(i)).get_id());
     }
     try g.close("}};", .{});
+}
+
+/// Interface `id` and every interface it extends, each once, `id` first.
+fn interfaces_of(g: *Generator, id: u64) Error![]const u64 {
+    var list: std.ArrayList(u64) = .empty;
+    try list.append(g.arena, id);
+    var next: usize = 0;
+    while (next < list.items.len) : (next += 1) {
+        const supers = try (try g.node(list.items[next])).get_interface().get_superclasses();
+        for (0..supers.len()) |i| {
+            const s = supers.get(@intCast(i)).get_id();
+            if (std.mem.findScalar(u64, list.items, s) == null) try list.append(g.arena, s);
+        }
+    }
+    return list.items;
+}
+
+/// Whether interface `id`'s method `name` hides every other method of that
+/// name among `ids`: each is in an interface `id` extends.
+fn hides_all(g: *Generator, ids: []const u64, id: u64, name: []const u8) Error!bool {
+    const bases = try g.interfaces_of(id);
+    for (ids) |other| {
+        if (other == id or std.mem.findScalar(u64, bases, other) != null) continue;
+        const methods = try (try g.node(other)).get_interface().get_methods();
+        for (0..methods.len()) |i| {
+            const n = try g.snake_case(try methods.get(@intCast(i)).get_name());
+            if (std.mem.eql(u8, n, name)) return false;
+        }
+    }
+    return true;
 }
 
 /// The schema compiler places every slot inside its struct's sections; a

@@ -31,3 +31,12 @@ struct Nested {
     l @5 :List(UInt8);
   }
 }
+# Two interfaces with a method of one name, and one that extends both,
+# which C++ serves with an overload for each.
+interface Closer { close @0 () -> (n :UInt8); }
+interface Shutter { close @0 () -> (s :Text); open @1 () -> (); }
+interface Door extends(Closer, Shutter) {}
+# A subinterface that declares a method its superclass has, which hides it.
+interface Base { get @0 () -> (n :Int32); }
+interface Derived extends(Base) { get @0 () -> (s :Text); }
+interface MoreDerived extends(Derived) {}
