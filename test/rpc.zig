@@ -6015,6 +6015,41 @@ test "answers of one peer leave others their own" {
     for (drivers) |driver| try test_answers_of_one_peer_leave_others_their_own(driver);
 }
 
+/// A reader whose session's own slot holds a frame takes a shared slot only
+/// once its peer sends: one idle on the connection holds none.
+fn test_idle_reader_holds_no_shared_slot(driver: Driver) !void {
+    const io = testing.io;
+    var impl: DeferFoo = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const target = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    try send_foo(&raw, io, &minter, 1, target);
+    const vat = &raw.node.vat;
+    while ((try vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    // Shared slots: those in use hold messages, and none is a reader's.
+    _ = try vat.sync(io);
+    const shared = vat.slots[0 .. vat.slots.len - vat.options.sessions_max];
+    var in_use: usize = 0;
+    for (shared) |*slot| in_use += @intFromBool(slot.state != .free);
+    var reserves: usize = 0;
+    for (vat.sessions) |*s| reserves += @intFromBool(s.reserve_free.load(.acquire));
+    try testing.expectEqual(shared.len - in_use, try free_slots(io, vat) - reserves);
+    impl.hold = false;
+    _ = try impl.finish_all(io);
+    var reply = try raw.next_return(1);
+    reply.deinit();
+}
+
+test "a reader idle on its connection holds no shared slot" {
+    for (drivers) |driver| try test_idle_reader_holds_no_shared_slot(driver);
+}
+
 test "answers past the table are overloaded" {
     var small = Pair.options;
     small.answers_shared_max = 3;
@@ -9074,12 +9109,12 @@ fn test_hang_up_while_starved(driver: Driver) !void {
     var taken: std.ArrayList(u32) = .empty;
     defer taken.deinit(testing.allocator);
     while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
-    // The reader reads these into the slot it holds and the session's
-    // own, then waits for another.
+    // At most one slot is left, the session's own: the reader waits for one
+    // to read the second of these into, or both.
     try send_foo(&raw, io, &minter, 3, target);
     try send_foo(&raw, io, &minter, 4, target);
-    while ((try vat.sync(io)).deferred < 3) try io.sleep(.fromMilliseconds(1), .awake);
     try io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expect((try vat.sync(io)).deferred <= 3);
     try raw.stream.shutdown(io, .send);
     var abort = try raw.next_kind(.abort);
     abort.deinit();

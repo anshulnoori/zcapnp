@@ -215,6 +215,13 @@ fn read_loop(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!void {
         // and while far ahead of the actor.
         const go = try vat.read_wait(io, session, false);
         if (!go and !try read_held(vat, io, session, link)) return;
+        // A slot only once the peer sends: an idle reader holds none that
+        // other sessions could answer with.
+        link.in.fill(1) catch |err| {
+            vat.read_unpost(session);
+            if (link.canceled(err)) return error.Canceled;
+            return;
+        };
         const slot = read_slot(vat, io, session, link) catch |err| {
             vat.read_unpost(session);
             return err;

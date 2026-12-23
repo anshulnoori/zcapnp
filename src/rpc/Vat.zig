@@ -2208,7 +2208,8 @@ fn slot_reserved(vat: *const Vat, index: u32) bool {
     return index >= vat.slots.len - vat.options.sessions_max;
 }
 
-fn reserve_take(vat: *Vat, session: u16) ?u32 {
+/// The session's own read slot, if it is free now. Any task.
+pub fn reserve_take(vat: *Vat, session: u16) ?u32 {
     const s = &vat.sessions[session];
     if (!s.reserve_free.swap(false, .acquire)) return null;
     return vat.reserve_slot(session);

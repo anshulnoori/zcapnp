@@ -46,7 +46,7 @@ comptime {
 
 /// What a completion is for, in the low byte of its user data. The session
 /// is in the bytes above it.
-const Op = enum(u8) { wake, read, write, poll };
+const Op = enum(u8) { wake, read, write, poll, readable };
 
 vat: *Vat,
 gpa: std.mem.Allocator,
@@ -100,6 +100,10 @@ const Connection = struct {
     polling: bool = false,
     /// The watch saw the peer hang up, which the vat was told.
     hung_up: bool = false,
+    /// Waiting for the peer to send, before a read takes a shared slot:
+    /// see `queue_read`. Then the peer sent, or hung up.
+    watching: bool = false,
+    readable: bool = false,
     /// Entries of the write in flight, and an iovec for each entry's frame,
     /// or one for all of them once encoded: see `Vat.records_limit`. The
     /// frames of its records are in the driver's `records`, off the
@@ -505,18 +509,35 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     if (c.state == .open and c.outbox_closed and c.iovec_count == 0 and layer_ended) {
         driver.disconnect(c, session);
     }
-    if (c.state == .closing and !c.reading and !c.writing and !c.polling and c.outbox_closed) {
+    if (c.state == .closing and !c.reading and !c.writing and !c.polling and !c.watching and
+        c.outbox_closed)
+    {
         driver.close(c, session);
     }
 }
 
 fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
     const vat = driver.vat;
+    if (c.watching) return;
     if (c.read_slot == none) {
-        c.read_slot = vat.read_slot_try(session) orelse {
-            c.starved = true; // Retried next turn.
-            return;
+        // The session's own slot first. Without it, a shared one only once
+        // the peer sent: an idle connection holds none that other sessions
+        // could answer with, which costs a busy one a poll per read while
+        // its frames hold its own.
+        c.read_slot = vat.reserve_take(session) orelse slot: {
+            if (!c.readable) {
+                const ready = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.HUP |
+                    linux.EPOLL.ERR;
+                _ = try ring.poll_add(user_data(.readable, session), c.fd, ready);
+                c.watching = true;
+                return;
+            }
+            break :slot vat.try_take_big() orelse {
+                c.starved = true; // Retried next turn.
+                return;
+            };
         };
+        c.readable = false;
         c.read_bytes = 0;
     }
     const bytes = vat.slot_bytes(c.read_slot);
@@ -640,6 +661,12 @@ fn complete(driver: *UringDriver, cqe: linux.io_uring_cqe) void {
             driver.written(c, session, cqe.res);
         },
         .poll => driver.polled(&driver.connections[session], session, cqe.res),
+        .readable => {
+            const c = &driver.connections[session];
+            assert(c.watching);
+            c.watching = false;
+            c.readable = true;
+        },
     }
 }
 
