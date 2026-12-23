@@ -4249,6 +4249,12 @@ pub const CallContext = struct {
     /// until it ends. Set by `Server.of`'s dispatch.
     stream: bool = false,
 
+    /// Whether its method runs, on this thread: a context is valid only
+    /// then. Reads nothing through `self`, which may be gone.
+    pub fn running(self: *const CallContext) bool {
+        return method_ctx == self;
+    }
+
     pub fn params_content(self: *CallContext) Error!layout.PointerReader {
         const call = try (try self.params_reader.get_root(wire.Message)).get_call();
         return (try call.get_params()).get_content();
@@ -4765,6 +4771,9 @@ fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
 /// The vat whose actor runs a server method on this thread, if one does.
 threadlocal var method_vat: ?*const Vat = null;
 
+/// The context of the server method this thread runs, if it runs one.
+threadlocal var method_ctx: ?*const CallContext = null;
+
 /// Whether `promise_free_ready` runs on this thread, the actor's: it sends
 /// a `Finish` and settles a question, and must complete or take nothing.
 threadlocal var freeing: bool = false;
@@ -4803,9 +4812,12 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     p.params = index;
     assert(!freeing and frees_running == 0);
     const outer = method_vat;
+    const outer_ctx = method_ctx;
     method_vat = vat;
+    method_ctx = &ctx;
     const dispatched = server.vtable.dispatch(server.ptr, &ctx);
     method_vat = outer;
+    method_ctx = outer_ctx;
     dispatched catch |err| {
         if (ctx.tail_slot != none) vat.slot_unref(ctx.tail_slot);
         if (ctx.pipeline_slot != none) vat.slot_unref(ctx.pipeline_slot);

@@ -433,6 +433,9 @@ pub const Pipeline = struct {
 /// What a server method sees of the call it handles.
 pub const CallContext = Vat.CallContext;
 
+/// What a server method gets of its call. Valid only while the method
+/// runs, on the actor: hand a task the `Deferred` from `defer_return`,
+/// never the `Call`, which safe builds check.
 pub fn Call(comptime M: type) type {
     return struct {
         ctx: *CallContext,
@@ -441,17 +444,20 @@ pub fn Call(comptime M: type) type {
         pub const Method = M;
 
         pub fn params(self: Self) Error!M.Params.Reader {
+            assert(self.ctx.running());
             return capnp.read_as(M.Params, try self.ctx.params_content());
         }
 
         /// The results, started empty on first use.
         pub fn results(self: Self) Error!M.Results.Builder {
+            assert(self.ctx.running());
             return capnp.get_as(M.Results, try self.ctx.results_content(null));
         }
 
         /// Sets the results to a deep copy of `value`, as C++'s
         /// `setResults` does.
         pub fn set_results(self: Self, value: M.Results.Reader) Error!void {
+            assert(self.ctx.running());
             return (try self.ctx.results_content(null)).set_struct(value._r);
         }
 
@@ -460,6 +466,7 @@ pub fn Call(comptime M: type) type {
         /// `deinit` it. Fails with `Overloaded` when no message slot is
         /// free, since the method may not wait.
         pub fn tail_request(self: Self, target: Client, comptime N: type) Error!Request(N) {
+            assert(self.ctx.running());
             comptime check_tail(M, N);
             return .{ .raw = try self.ctx.tail_request(target, N.interface_id, N.id) };
         }
@@ -468,6 +475,7 @@ pub fn Call(comptime M: type) type {
         /// gets its results, and its calls pipelined on this one go to it.
         /// Write no results, before or after; the method may not defer too.
         pub fn tail_call(self: Self, request: anytype) void {
+            assert(self.ctx.running());
             comptime check_tail(M, @TypeOf(request.*).Method);
             self.ctx.tail_call(request.take());
         }
@@ -477,6 +485,7 @@ pub fn Call(comptime M: type) type {
         /// use, in a message slot taken without waiting: fails with
         /// `Overloaded` when none is free, and the call goes on without one.
         pub fn pipeline(self: Self) Error!M.Results.Builder {
+            assert(self.ctx.running());
             return capnp.get_as(M.Results, try self.ctx.pipeline_content(null));
         }
 
@@ -485,6 +494,7 @@ pub fn Call(comptime M: type) type {
         /// need not wait for a deferred call's results. Those results
         /// should hold the same capabilities.
         pub fn set_pipeline(self: Self) void {
+            assert(self.ctx.running());
             self.ctx.set_pipeline();
         }
 
@@ -500,11 +510,13 @@ pub fn Call(comptime M: type) type {
         /// method that hands its handle to a task it cannot start fails it:
         /// `catch return deferred.fail(io, ...)`.
         pub fn defer_return(self: Self) Deferred(M) {
+            assert(self.ctx.running());
             return .{ .raw = self.ctx.defer_return() };
         }
 
         /// Whether the caller canceled the call.
         pub fn is_canceled(self: Self) bool {
+            assert(self.ctx.running());
             return self.ctx.is_canceled();
         }
     };
