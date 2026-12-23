@@ -13334,6 +13334,23 @@ test "a client writes no request for a host or path that would break its lines" 
     }
 }
 
+// std.http's head parser took these as whole heads, and its header
+// iterator then failed on them: a client crashed the server.
+test "a server refuses an upgrade head that does not end in a blank line" {
+    const requests = [_][]const u8{
+        "GET  HTTP/1.1\r\nTde\r\na\r\n",
+        "GET / HTTP/1.1\r\nx\r\n",
+        "GET / HTTP/1.1\r\nUpgrade: websocket\r\n\n\r\n",
+    };
+    for (requests) |request| {
+        var in: Io.Reader = .fixed(request);
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectError(error.HandshakeFailed, ws.accept(&in, &out.writer));
+        try testing.expectEqual(0, out.written().len);
+    }
+}
+
 test "a server refuses an upgrade to another WebSocket version, as C++" {
     const head = "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";

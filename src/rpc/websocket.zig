@@ -121,32 +121,40 @@ pub fn read_response(in: *Io.Reader, key: [24]u8) HandshakeError!void {
 
 /// Accepts a WebSocket as its server: reads the upgrade request and
 /// writes its answer, which the caller flushes through every layer below.
-/// Any path is accepted.
+/// As C++'s server, it needs a `GET`, `Upgrade: websocket`, a key and
+/// version 13, each header once: C++ joins a repeated header's values,
+/// which then match nothing. Any path is accepted. A head past
+/// `head_bytes_max` is refused.
 pub fn accept(in: *Io.Reader, out: *Io.Writer) HandshakeError!void {
-    var server: std.http.Server = .init(in, out);
-    server.reader.max_head_len = @min(server.reader.max_head_len, head_bytes_max);
-    var request = server.receiveHead() catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-        else => return error.HandshakeFailed,
-    };
-    const key = switch (request.upgradeRequested()) {
-        .websocket => |key| key orelse return error.HandshakeFailed,
-        .other, .none => return error.HandshakeFailed,
-    };
-    // As C++'s server, which takes only version 13.
-    var version: ?[]const u8 = null;
-    var headers = request.iterateHeaders();
-    while (headers.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "sec-websocket-version")) {
+    var buffer: [line_bytes_max]u8 = undefined;
+    var left: usize = head_bytes_max;
+    const request = try take_line(in, &buffer, &left);
+    if (!std.mem.startsWith(u8, request, "GET ")) return error.HandshakeFailed;
+    if (!std.mem.endsWith(u8, request, " HTTP/1.1")) return error.HandshakeFailed;
+    var accepted: ?[28]u8 = null;
+    var upgraded: ?bool = null;
+    var version: ?bool = null;
+    while (true) {
+        const line = try take_line(in, &buffer, &left);
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.HandshakeFailed;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
+            if (accepted != null) return error.HandshakeFailed;
+            accepted = accept_key(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            if (upgraded != null) return error.HandshakeFailed;
+            upgraded = std.ascii.eqlIgnoreCase(value, "websocket");
+        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-version")) {
             if (version != null) return error.HandshakeFailed;
-            version = header.value;
+            version = std.mem.eql(u8, value, "13");
         }
     }
-    if (!std.mem.eql(u8, version orelse "", "13")) return error.HandshakeFailed;
-    _ = request.respondWebSocket(.{ .key = key }) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-        else => return error.HandshakeFailed,
-    };
+    if (upgraded != true or version != true) return error.HandshakeFailed;
+    const key = accepted orelse return error.HandshakeFailed;
+    try out.print("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" ++
+        "Upgrade: websocket\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{&key});
 }
 
 /// One line of an HTTP head, without its line ending, copied into
