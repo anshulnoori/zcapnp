@@ -7981,6 +7981,127 @@ test "a vat with a deferred handle never ended leaks at deinit" {
     }
 }
 
+// A connection's step can hand the vat frames, such as the rest of a burst
+// past the frame budget of a turn, and the vat can then queue a frame for a
+// connection stepped earlier in the turn. The io_uring loop slept with it
+// queued, until something else woke it.
+test "a frame queued for a connection stepped earlier in the turn goes out" {
+    for (drivers) |driver| {
+        const ms = try forward_after_burst(driver, Pair.options.calls_max);
+        try testing.expect(ms < 2000);
+    }
+}
+
+/// Forwards every call to `target`, with a tail call.
+const ForwardAll = struct {
+    target: rpc.Client = .{},
+
+    fn server(self: *ForwardAll) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *ForwardAll = @ptrCast(@alignCast(ptr));
+        ctx.tail_call(try ctx.tail_request(self.target, 1, 0));
+    }
+};
+
+/// Counts the calls it gets.
+const CountCalls = struct {
+    calls: std.atomic.Value(u32) = .init(0),
+    fn server(self: *CountCalls) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+    fn dispatch(ptr: *anyopaque, _: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *CountCalls = @ptrCast(@alignCast(ptr));
+        _ = self.calls.fetchAdd(1, .release);
+    }
+};
+
+fn forward_after_burst(driver: Driver, finishes: u32) !u64 {
+    const io = testing.io;
+    var far_impl: CountCalls = .{};
+    var far: Node = undefined;
+    var far_actors: Io.Group = .init;
+    var far_connections: Io.Group = .init;
+    var o = Pair.options;
+    o.bootstrap = far_impl.server();
+    try far.start(io, .io, o, &far_actors);
+    defer {
+        far.stop(io);
+        far_connections.cancel(io);
+        far_actors.cancel(io);
+        far.deinit();
+    }
+    var proxy: ForwardAll = .{};
+    var raw: Raw = undefined;
+    raw.actors = .init;
+    raw.connections = .init;
+    raw.frames_sent = 0;
+    raw.bytes_sent = 0;
+    var vo = Pair.options;
+    vo.bootstrap = proxy.server();
+    try raw.node.start(io, driver, vo, &raw.actors);
+    // The far peer first: session 0, stepped before the raw peer's.
+    const x, const y = try loopback(io);
+    const s_far = try raw.node.attach(io, &raw.connections, y);
+    try testing.expectEqual(0, s_far);
+    _ = try far.attach(io, &far_connections, x);
+    proxy.target = try raw.node.vat.bootstrap(io, s_far);
+    try raw.connect(io);
+    try testing.expectEqual(1, raw.session);
+    defer {
+        proxy.target.release(io);
+        raw.deinit(io);
+    }
+    const boot = try raw.bootstrap_export(io);
+    // Settled: the proxy's bootstrap of the far peer and the raw peer's.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    _ = try raw.node.vat.sync(io);
+    _ = try far.vat.sync(io);
+    try io.sleep(.fromMilliseconds(100), .awake);
+    // One write: `finishes` Finish frames for unknown questions, which the
+    // vat ignores without a reply, then a call the proxy forwards.
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for (0..finishes) |k| {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const finish = try (try msg.init_root(rpc.wire.Message)).init_finish();
+        finish.set_question_id(@intCast(100 + k));
+        try capnp.write_message(&out.writer, &msg);
+    }
+    {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const c = try (try msg.init_root(rpc.wire.Message)).init_call();
+        c.set_question_id(1);
+        c.set_interface_id(1);
+        c.set_method_id(0);
+        (try c.init_target()).set_imported_cap(boot);
+        const params = try c.init_params();
+        _ = try params.get_content().init_struct(0, 0);
+        try capnp.write_message(&out.writer, &msg);
+    }
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    try raw.send(io, out.written());
+    // Only the far vat is looked at: a barrier on the proxy would wake it.
+    var ms: u64 = 0;
+    while (ms < 2000) {
+        if (far_impl.calls.load(.acquire) == 1) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+        const ns = Io.Clock.awake.now(io).nanoseconds - start;
+        ms = @intCast(@divTrunc(ns, std.time.ns_per_ms));
+    }
+    // Any command wakes the proxy's loop, so the call ends either way.
+    _ = try raw.node.vat.sync(io);
+    for (0..1000) |_| {
+        if (far_impl.calls.load(.acquire) == 1) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return ms;
+}
+
 test "a task waiting for a free promise or slot fails Closed at shutdown" {
     for (drivers) |driver| try test_pool_wait_at_shutdown(driver);
 }

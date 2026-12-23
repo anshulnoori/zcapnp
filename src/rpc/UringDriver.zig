@@ -321,6 +321,9 @@ pub fn run(driver: *UringDriver) !void {
     while (true) {
         driver.apply_commands();
         var busy = false;
+        // A step that hands the vat frames can queue frames for a
+        // connection stepped before it: the next turn writes them.
+        const sent = vat.frames_sent;
         for (driver.connections, 0..) |*c, i| {
             // A step queues at most a read or a poll, and a write; the wake
             // read takes one more. Many connections fill the queue.
@@ -328,6 +331,7 @@ pub fn run(driver: *UringDriver) !void {
             try driver.step(&ring, c, @intCast(i));
             busy = busy or c.held_back;
         }
+        busy = busy or vat.frames_sent != sent;
         // Slots this turn freed reach tasks waiting for one before the loop
         // sleeps.
         vat.slots_spill();
