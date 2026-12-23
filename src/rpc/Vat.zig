@@ -1358,10 +1358,11 @@ dropped: Io.Queue(u32),
 wake: ?struct { ctx: *anyopaque, function: *const fn (ctx: *anyopaque) void } = null,
 /// The bootstrap capability's client, made on first use and held by the vat.
 bootstrap_client: u32 = none,
-/// Tasks waiting for a result that may spin before they sleep, at most,
-/// set by a driver whose actor runs on a thread of its own: one fewer than
-/// the cores, which the actor needs too. More spinners would take the
-/// cores the actor and the woken tasks need.
+/// A task waiting for a result spins before it sleeps only while fewer
+/// than this many others wait, spinning or asleep, so at most this many
+/// spin. Set by a driver whose actor runs on a thread of its own: one
+/// fewer than the cores, which the actor needs too. More spinners would
+/// take the cores the actor and the woken tasks need.
 spinners_max: u32 = 0,
 /// Tasks waiting for a result, spinning or asleep.
 waiters: std.atomic.Value(u32) = .init(0),
