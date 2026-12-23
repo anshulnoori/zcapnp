@@ -12775,6 +12775,48 @@ test "a handle whose method failed frees its results once and keeps its params" 
     }
 }
 
+/// A handle that ends its call with a tail call gives its params back,
+/// both when the tail call starts and when the method's failure ended the
+/// call first.
+fn test_deferred_tail_slots(comptime Impl: type, driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var far: DeferFoo = .{ .hold = false };
+    const target: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &far)),
+    };
+    defer target.raw.release(io);
+    var impl: Impl = .{};
+    const client: TestInterface.Client = .{
+        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+    };
+    defer client.raw.release(io);
+    const before = try node.vat.sync(io);
+    var promise = try send_now(try client.foo(io), io);
+    _ = try node.vat.sync(io);
+    var request = try target.foo(io);
+    defer request.deinit(io);
+    impl.held.?.tail_call(io, &request);
+    _ = promise.wait(io) catch {};
+    promise.deinit(io);
+    _ = try node.vat.sync(io);
+    try testing.expectEqual(before.slots, (try node.vat.sync(io)).slots);
+}
+
+test "a deferred handle's tail call gives its params back" {
+    for (drivers) |driver| {
+        try test_deferred_tail_slots(KeepFoo, driver);
+        try test_deferred_tail_slots(DeferThenFail, driver);
+    }
+}
+
 /// Defers its first call, and the call that reuses that call's promise.
 const ReusedDeferFoo = struct {
     first: ?rpc.Deferred(TestInterface.Methods.foo) = null,
