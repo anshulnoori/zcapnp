@@ -240,8 +240,24 @@ pub const Descriptor = union(enum) {
     }
 };
 
+/// An exception a record carries: its kind, and its reason's place in the
+/// session's `reasons`, or `reason_none` when none was free, which sends
+/// the kind's name instead.
+pub const RecordFailure = struct {
+    kind: wire.Exception.Type,
+    reason: u16 = reason_none,
+
+    fn write(f: RecordFailure, e: wire.Exception.Builder, reasons: []const Failure) layout.Error!void {
+        e.set_type(f.kind);
+        try e.set_reason(if (f.reason == reason_none) @tagName(f.kind) else reasons[f.reason].reason());
+    }
+};
+
+pub const reason_none = std.math.maxInt(u16);
+
 /// A message with no payload, as plain values: the writer builds its frame.
-/// Records hold no references, so dropping one unwritten frees nothing.
+/// Records hold no references, so dropping one unwritten frees nothing but
+/// its reason, if it has one.
 pub const Record = union(enum) {
     bootstrap: u32,
     finish: struct { question: u32, release: bool },
@@ -251,7 +267,7 @@ pub const Record = union(enum) {
             empty,
             sent_elsewhere,
             canceled,
-            failure: Failure,
+            failure: RecordFailure,
             /// The results are those of this vat's question to the peer.
             take_from_other: u32,
         },
@@ -261,14 +277,23 @@ pub const Record = union(enum) {
         release_param_caps: bool = false,
     },
     release: struct { id: u32, count: u32 },
-    resolve: struct { id: u32, to: union(enum) { cap: Descriptor, failure: Failure } },
+    resolve: struct { id: u32, to: union(enum) { cap: Descriptor, failure: RecordFailure } },
     disembargo: struct {
         target: WireTarget,
         context: union(enum) { sender_loopback: u32, receiver_loopback: u32 },
     },
-    abort: Failure,
+    abort: RecordFailure,
 
-    fn build(record: *const Record, m: wire.Message.Builder) layout.Error!void {
+    fn failure(record: *const Record) ?RecordFailure {
+        return switch (record.*) {
+            .@"return" => |r| if (r.result == .failure) r.result.failure else null,
+            .resolve => |r| if (r.to == .failure) r.to.failure else null,
+            .abort => |f| f,
+            else => null,
+        };
+    }
+
+    fn build(record: *const Record, reasons: []const Failure, m: wire.Message.Builder) layout.Error!void {
         switch (record.*) {
             .bootstrap => |q| (try m.init_bootstrap()).set_question_id(q),
             .finish => |f| {
@@ -286,7 +311,7 @@ pub const Record = union(enum) {
                     .empty => _ = try ret.init_results(),
                     .sent_elsewhere => ret.set_results_sent_elsewhere(),
                     .canceled => ret.set_canceled(),
-                    .failure => |*f| try write_exception(try ret.init_exception(), f),
+                    .failure => |f| try f.write(try ret.init_exception(), reasons),
                     .take_from_other => |q| ret.set_take_from_other_question(q),
                 }
             },
@@ -300,7 +325,7 @@ pub const Record = union(enum) {
                 resolve.set_promise_id(r.id);
                 switch (r.to) {
                     .cap => |d| try d.write(try resolve.init_cap()),
-                    .failure => |*f| try write_exception(try resolve.init_exception(), f),
+                    .failure => |f| try f.write(try resolve.init_exception(), reasons),
                 }
             },
             .disembargo => |d| {
@@ -312,7 +337,7 @@ pub const Record = union(enum) {
                     .receiver_loopback => |id| ctx.set_receiver_loopback(id),
                 }
             },
-            .abort => |*f| try write_exception(try m.init_abort(), f),
+            .abort => |f| try f.write(try m.init_abort(), reasons),
         }
     }
 };
@@ -738,13 +763,10 @@ const Session = struct {
     /// Calls waiting for a free question, in order, and the records that
     /// must not overtake them: see `queue_record_ordered`. A node below
     /// `slots.len` is a call's slot, linked through `Slot.next`; from there
-    /// on, it is `waiting_records[node - slots.len]`, linked through
-    /// `waiting_next`.
+    /// on, it is `records[node - slots.len]`, linked through `waiting_next`.
     waiting: List = .{},
-    /// The records in `waiting`, in order, from `waiting_records_head`.
-    waiting_records: []Record,
     waiting_next: []u32,
-    waiting_records_head: u32 = 0,
+    /// Records in `waiting`. None carries a reason.
     waiting_records_count: u32 = 0,
     /// A question settled: the calls waiting for one go out once the
     /// command is handled, see `send_due`.
@@ -785,21 +807,33 @@ const Session = struct {
     returns_unwritten: u32 = 0,
     /// What the driver writes, in order, as handles: a slot's index, or
     /// `slots.len` plus a record's place in `records`. A handle is four
-    /// bytes, where an `Entry` is up to 160, and the queue copies each
+    /// bytes, where an `Entry` is up to 52, and the queue copies each
     /// under the lock the driver's writer contends for. It holds every
     /// slot once and every record in use: see `outbox_count`.
     outbox: Io.Queue(u32),
     outbox_buffer: []u32,
-    /// Records the outbox names, reused in turn: one is in use from its
-    /// put until its driver is done with it (`records_written`), and at
-    /// most `records_limit` and an `Abort` are.
+    /// Records waiting or named by the outbox, from one pool: one in the
+    /// outbox is in use from its put until its driver is done with it
+    /// (`records_written`), and at most `records_limit` and an `Abort` are
+    /// in use at once. The free ones' places, as a stack.
     records: []Record,
-    records_next: u32 = 0,
-    /// Records put in the outbox, and of those, the ones its driver is
-    /// done with, in order. Both wrap. The driver adds to `records_done`
-    /// once a batch, on a line of its own, as the actor writes the rest.
+    records_free: []u32,
+    records_free_count: u32 = 0,
+    /// The places of the records put in the outbox, in order: the driver
+    /// is done with them in that order.
+    records_order: []u32,
+    /// Records put in the outbox; of those, the ones its driver is done
+    /// with, and the ones the actor took back. All wrap. The driver adds to
+    /// `records_done` once a batch, on a line of its own, as the actor
+    /// writes the rest.
     records_put: u32 = 0,
+    records_reclaimed: u32 = 0,
     records_done: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    /// The reasons of records' exceptions, each in use as long as its
+    /// record: see `RecordFailure`. The free ones' places, as a stack.
+    reasons: []Failure,
+    reasons_free: []u16,
+    reasons_free_count: u32 = 0,
     /// Why the session aborts once the actor finishes what it is doing:
     /// a record found no room, or the peer broke the protocol where the
     /// actor could not stop.
@@ -1225,6 +1259,13 @@ fn records_per_session(o: Options) u32 {
     return index_count(5 * c + 2 * @as(u64, o.caps_max) + nodes_per_session(o) + 4 + refused);
 }
 
+/// Reasons a session's records may carry at once: a `Return` per call in
+/// flight, a `Resolve` per capability exported to it, and an `Abort`. A
+/// record that finds none free sends its exception's kind as the reason.
+fn reasons_per_session(o: Options) u32 {
+    return @as(u32, o.calls_max) + o.caps_max + 1;
+}
+
 /// Most handles a driver takes from an outbox before it is done with them.
 pub const write_batch_max = 64;
 
@@ -1279,7 +1320,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .inbox = undefined,
         .dropped = undefined,
     };
-    comptime assert(@sizeOf(Entry) <= 160);
+    comptime assert(@sizeOf(Record) <= 48);
     io.random(std.mem.asBytes(&vat.ids.seed));
     errdefer vat.arena.deinit();
     const a = vat.arena.allocator();
@@ -1365,12 +1406,16 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
 
 fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
     const o = vat.options;
+    const records = records_limit(o) + 1;
     s.* = .{
-        .waiting_records = try a.alloc(Record, records_limit(o)),
-        .waiting_next = try a.alloc(u32, records_limit(o)),
+        .waiting_next = try a.alloc(u32, records),
         .outbox = undefined,
         .outbox_buffer = try a.alloc(u32, vat.outbox_count()),
-        .records = try a.alloc(Record, records_limit(o) + 1),
+        .records = try a.alloc(Record, records),
+        .records_free = try a.alloc(u32, records),
+        .records_order = try a.alloc(u32, records),
+        .reasons = try a.alloc(Failure, reasons_per_session(o)),
+        .reasons_free = try a.alloc(u16, reasons_per_session(o)),
     };
     try s.imports.ensureTotalCapacityContext(a, o.caps_max, vat.ids);
     try s.exports.ensureTotalCapacity(a, o.caps_max);
@@ -1388,13 +1433,16 @@ fn reset_session(s: *Session) void {
     s.embargoes_forwarded = 0;
     s.nodes = 0;
     assert(s.waiting.is_empty());
-    s.waiting_records_head = 0;
     assert(s.waiting_records_count == 0);
     s.waiting_due = false;
+    for (s.records_free, 0..) |*at, i| at.* = @intCast(i);
+    s.records_free_count = @intCast(s.records_free.len);
+    for (s.reasons_free, 0..) |*at, i| at.* = @intCast(i);
+    s.reasons_free_count = @intCast(s.reasons_free.len);
     s.questions = 0;
     s.outbox = .init(s.outbox_buffer);
-    s.records_next = 0;
     s.records_put = 0;
+    s.records_reclaimed = 0;
     s.records_done.store(0, .monotonic);
     // Its driver returned every slot and record it was given.
     assert(s.slots_unwritten == 0);
@@ -1958,9 +2006,8 @@ fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
         .record => |record| blk: {
             // The oldest record in use is `records_next` less this many.
             assert(s.records_put -% s.records_done.load(.acquire) < s.records.len);
-            const at = s.records_next;
-            s.records[at] = record;
-            s.records_next = (at + 1) % @as(u32, @intCast(s.records.len));
+            const at = vat.record_take(s, record);
+            s.records_order[s.records_put % s.records_order.len] = at;
             s.records_put +%= 1;
             break :blk @intCast(vat.slots.len + at);
         },
@@ -2012,7 +2059,7 @@ pub fn records_written(vat: *Vat, session: u16, handles: []const u32) u32 {
 /// what it is doing, so no handler sees its session end midway.
 fn queue_record(vat: *Vat, session: u16, record: Record) void {
     const s = &vat.sessions[session];
-    if (!vat.record_admitted(session)) return;
+    if (!vat.record_admitted(session)) return vat.reason_free(s, record.failure());
     _ = vat.outbox_put(s, .{ .record = record });
 }
 
@@ -2027,13 +2074,59 @@ fn queue_record_ordered(vat: *Vat, session: u16, record: Record) void {
 
 /// Queues an admitted record at the end of a session's `waiting`.
 fn waiting_record_push(vat: *Vat, s: *Session, record: Record) void {
-    const len: u32 = @intCast(s.waiting_records.len);
-    assert(s.waiting_records_count < len);
-    const k = (s.waiting_records_head + s.waiting_records_count) % len;
-    s.waiting_records[k] = record;
-    s.waiting_next[k] = none;
+    assert(record.failure() == null);
+    const at = vat.record_take(s, record);
+    s.waiting_next[at] = none;
     s.waiting_records_count += 1;
-    vat.waiting_push(s, @intCast(vat.slots.len + k));
+    vat.waiting_push(s, @intCast(vat.slots.len + at));
+}
+
+/// A free place in the session's record pool, holding `record`.
+fn record_take(vat: *Vat, s: *Session, record: Record) u32 {
+    vat.records_reclaim(s);
+    assert(s.records_free_count > 0);
+    s.records_free_count -= 1;
+    const at = s.records_free[s.records_free_count];
+    s.records[at] = record;
+    return at;
+}
+
+fn record_give_back(s: *Session, at: u32) void {
+    assert(s.records_free_count < s.records_free.len);
+    s.records_free[s.records_free_count] = at;
+    s.records_free_count += 1;
+}
+
+/// Takes back the records the driver is done with, and their reasons.
+fn records_reclaim(vat: *Vat, s: *Session) void {
+    const done = s.records_done.load(.acquire);
+    while (s.records_reclaimed != done) {
+        const at = s.records_order[s.records_reclaimed % s.records_order.len];
+        vat.reason_free(s, s.records[at].failure());
+        record_give_back(s, at);
+        s.records_reclaimed +%= 1;
+    }
+}
+
+/// `failure` as a record carries it to `session`'s peer, its reason kept
+/// in a free place of the session's `reasons` if there is one.
+fn record_failure(vat: *Vat, session: u16, failure: Failure) RecordFailure {
+    const s = &vat.sessions[session];
+    vat.records_reclaim(s);
+    if (s.reasons_free_count == 0) return .{ .kind = failure.kind };
+    s.reasons_free_count -= 1;
+    const at = s.reasons_free[s.reasons_free_count];
+    s.reasons[at] = failure;
+    return .{ .kind = failure.kind, .reason = at };
+}
+
+fn reason_free(vat: *Vat, s: *Session, failure: ?RecordFailure) void {
+    _ = vat;
+    const f = failure orelse return;
+    if (f.reason == reason_none) return;
+    assert(s.reasons_free_count < s.reasons_free.len);
+    s.reasons_free[s.reasons_free_count] = f.reason;
+    s.reasons_free_count += 1;
 }
 
 /// The link after node `node` of a session's `waiting`.
@@ -2067,11 +2160,10 @@ fn waiting_pop(vat: *Vat, s: *Session) u32 {
 
 /// Takes the first waiting record, once `waiting_pop` took its node.
 fn waiting_record_pop(vat: *Vat, s: *Session, node: u32) Record {
-    assert(node - vat.slots.len == s.waiting_records_head);
     assert(s.waiting_records_count > 0);
-    const record = s.waiting_records[s.waiting_records_head];
-    const records_len: u32 = @intCast(s.waiting_records.len);
-    s.waiting_records_head = (s.waiting_records_head + 1) % records_len;
+    const at = node - @as(u32, @intCast(vat.slots.len));
+    const record = s.records[at];
+    record_give_back(s, at);
     s.waiting_records_count -= 1;
     return record;
 }
@@ -2084,7 +2176,7 @@ fn waiting_names(vat: *Vat, session: u16, kind: std.meta.Tag(WireTarget), id: u3
     while (node != none) : (node = vat.waiting_next_of(s, node).*) {
         const target = if (node < vat.slots.len)
             vat.slots[node].wire_target
-        else switch (s.waiting_records[node - vat.slots.len]) {
+        else switch (s.records[node - vat.slots.len]) {
             .disembargo => |d| d.target,
             else => continue,
         };
@@ -2253,17 +2345,19 @@ pub fn handle_frame(vat: *Vat, session: u16, out: u32, buffer: *RecordBuffer) []
         assert(slot.writing);
         return slot.bytes[0 .. header_room + slot.builder.segment(0).len];
     }
-    return encode_record(&vat.sessions[session].records[out - vat.slots.len], buffer);
+    const s = &vat.sessions[session];
+    return encode_record(&s.records[out - vat.slots.len], s.reasons, buffer);
 }
 
-/// Builds a record's frame: one segment, behind its segment table.
-pub fn encode_record(record: *const Record, buffer: *RecordBuffer) []const u8 {
+/// Builds a record's frame, its exception's reason from `reasons`: one
+/// segment, behind its segment table.
+pub fn encode_record(record: *const Record, reasons: []const Failure, buffer: *RecordBuffer) []const u8 {
     // The arena keeps its segment list inline, and the one segment fits.
     var builder: layout.BuilderArena = .init_buffer(.failing, buffer.frame[word_bytes..]);
     builder.bounded = true;
     const ok = blk: {
         const root = builder.init_root(wire.Message) catch break :blk false;
-        record.build(root) catch break :blk false;
+        record.build(reasons, root) catch break :blk false;
         break :blk true;
     };
     // Records are small and fixed in shape: `record_bytes_max` fits the
@@ -4124,7 +4218,7 @@ fn send_calls_waiting(vat: *Vat, session: u16) void {
         const next = s.waiting.head;
         if (next == none) return;
         const asks = next < vat.slots.len or
-            s.waiting_records[next - vat.slots.len] == .bootstrap;
+            s.records[next - vat.slots.len] == .bootstrap;
         if (asks and s.questions == vat.options.calls_max) return;
         const node = vat.waiting_pop(s);
         if (node < vat.slots.len) {
@@ -4432,7 +4526,8 @@ fn send_return(vat: *Vat, index: u32) void {
 }
 
 fn return_failure(vat: *Vat, session: u16, id: u32, failure: Failure) void {
-    vat.queue_record(session, .{ .@"return" = .{ .id = id, .result = .{ .failure = failure } } });
+    const f = vat.record_failure(session, failure);
+    vat.queue_record(session, .{ .@"return" = .{ .id = id, .result = .{ .failure = f } } });
 }
 
 fn write_return(vat: *Vat, session: u16, index: u32, id: u32, no_finish_needed: bool) Error!void {
@@ -4466,11 +4561,6 @@ fn copy_results(vat: *Vat, from: u32, to: u32) Error!void {
     const dst = try (try vat.slots[to].builder.init_root(wire.Message)).init_return();
     const results = try dst.init_results();
     try results.get_content().copy_from((try src.get_results()).get_content());
-}
-
-fn write_exception(e: wire.Exception.Builder, f: *const Failure) layout.Error!void {
-    e.set_type(f.kind);
-    try e.set_reason(f.reason());
 }
 
 fn failure_of(e: wire.Exception.Reader) Failure {
@@ -4734,7 +4824,7 @@ fn answer_ids(vat: *const Vat) AnswerContext {
 fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
     vat.queue_record(session, .{ .@"return" = .{
         .id = id,
-        .result = .{ .failure = .init(.overloaded, "too many calls in flight") },
+        .result = .{ .failure = vat.record_failure(session, .init(.overloaded, "too many calls in flight")) },
         .no_finish_needed = true,
         .release_param_caps = true,
     } });
@@ -5749,11 +5839,11 @@ fn send_resolve(vat: *Vat, session: u16, id: u32) void {
     x.resolved = true;
     const index = vat.walk(id);
     const to: @FieldType(@FieldType(Record, "resolve"), "to") = switch (vat.clients[index].kind) {
-        .broken => |f| .{ .failure = f },
+        .broken => |f| .{ .failure = vat.record_failure(session, f) },
         else => if (vat.descriptor(session, vat.client_handle(index))) |d|
             .{ .cap = d }
         else |err|
-            .{ .failure = .from_error(err) },
+            .{ .failure = vat.record_failure(session, .from_error(err)) },
     };
     vat.queue_record(session, .{ .resolve = .{ .id = id, .to = to } });
 }
@@ -5791,7 +5881,7 @@ fn abort_session(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
     // Admitted always: `records` and `outbox_count` keep room for it.
-    _ = vat.outbox_put(s, .{ .record = .{ .abort = failure } });
+    _ = vat.outbox_put(s, .{ .record = .{ .abort = vat.record_failure(session, failure) } });
     vat.teardown(session, .init(.disconnected, failure.reason()));
 }
 

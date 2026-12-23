@@ -5488,7 +5488,8 @@ test "records fit their buffer" {
     // A longer reason, which the vat cuts.
     const long: [rpc.Vat.reason_bytes_max + 3]u8 = @splat('r');
     const reason = long[0..rpc.Vat.reason_bytes_max];
-    const failure: Vat.Failure = .init(.overloaded, &long);
+    const reasons = [_]Vat.Failure{.init(.overloaded, &long)};
+    const failure: Vat.RecordFailure = .{ .kind = .overloaded, .reason = 0 };
     const largest = [_]Vat.Record{
         .{ .@"return" = .{ .id = 0xffff_fffe, .result = .{ .failure = failure } } },
         .{ .resolve = .{ .id = 7, .to = .{ .failure = failure } } },
@@ -5504,7 +5505,7 @@ test "records fit their buffer" {
     };
     for (&largest) |*record| {
         var buffer: Vat.RecordBuffer = .{};
-        const frame = Vat.encode_record(record, &buffer);
+        const frame = Vat.encode_record(record, &reasons, &buffer);
         var r: Io.Reader = .fixed(frame);
         var m = try capnp.read_message(testing.allocator, &r, .{});
         defer m.deinit();
@@ -5538,6 +5539,15 @@ test "records fit their buffer" {
             else => unreachable,
         }
     }
+    // A record whose session had no reason free sends its kind's name.
+    var buffer: Vat.RecordBuffer = .{};
+    const bare: Vat.Record = .{ .abort = .{ .kind = .disconnected } };
+    var r: Io.Reader = .fixed(Vat.encode_record(&bare, &reasons, &buffer));
+    var m = try capnp.read_message(testing.allocator, &r, .{});
+    defer m.deinit();
+    const abort = try (try m.get_root(rpc.wire.Message)).get_abort();
+    try testing.expectEqual(rpc.wire.Exception.Type.disconnected, abort.get_type());
+    try testing.expectEqualStrings("disconnected", try abort.get_reason());
 }
 
 test "Basic" {
