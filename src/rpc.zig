@@ -488,7 +488,10 @@ pub fn Call(comptime M: type) type {
         /// first; a later end through the handle only frees the results
         /// written through it or before this, and the params, which it
         /// holds until then. End every handle, even after a failure or a
-        /// shutdown: `Vat.deinit` keeps its memory while one is open.
+        /// shutdown: each holds a message slot, and `Vat.deinit` keeps the
+        /// vat's memory while one is open (`Usage.handles` counts them). A
+        /// method that hands its handle to a task it cannot start fails it:
+        /// `catch return deferred.fail(io, ...)`.
         pub fn defer_return(self: Self) Deferred(M) {
             return .{ .raw = self.ctx.defer_return() };
         }

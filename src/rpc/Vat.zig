@@ -955,6 +955,9 @@ pub const Usage = struct {
     /// Calls whose methods deferred their return and have not finished:
     /// tasks that will post to the vat later, which no barrier can order.
     deferred: u32 = 0,
+    /// Deferred handles not yet ended, each holding its call's params,
+    /// even once the call ended: see `rpc.Call.defer_return`.
+    handles: u32 = 0,
     /// Frames held behind calls that wait for an answer to end, counted in
     /// `frames_received`: see `Session.parked`.
     parked: u32 = 0,
@@ -1679,6 +1682,7 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
     u.frames_sent = vat.frames_sent;
     u.frames_received = vat.frames_received;
     u.deferred = vat.deferred;
+    u.handles = vat.handles.load(.acquire);
     // Clients released by tasks count as free.
     vat.drain_dropped();
     var shared: u32 = 0;

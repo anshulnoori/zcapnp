@@ -7989,7 +7989,7 @@ test "a vat with a deferred handle never ended leaks at deinit" {
             .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
         };
         var promise = try send_now(try client.foo(io), io);
-        _ = try vat.sync(io);
+        try testing.expectEqual(1, (try vat.sync(io)).handles);
         if (end) impl.held.?.fail(io, .init(.failed, "ended"));
         promise.deinit(io);
         client.raw.release(io);
