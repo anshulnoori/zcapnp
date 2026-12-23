@@ -11126,13 +11126,21 @@ fn test_shutdown_after_abort(driver: Driver) !void {
     var raw: Raw = undefined;
     try raw.init(io, driver, null);
     defer raw.deinit(io);
-    // A small receive window, so the vat's writes block soon.
+    // Small buffers on both ends, so the vat's writes block soon: a new
+    // connection, as the vat's end must have its own set before `attach`.
     const small: c_int = 4096;
-    const fd = raw.stream.socket.handle;
-    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small));
+    const a, const b = try loopback(io);
+    const level = std.posix.SOL.SOCKET;
+    const bytes = std.mem.asBytes(&small);
+    try std.posix.setsockopt(a.socket.handle, level, std.posix.SO.RCVBUF, bytes);
+    try std.posix.setsockopt(b.socket.handle, level, std.posix.SO.SNDBUF, bytes);
+    raw.stream.close(io);
+    raw.stream = a;
+    raw.reader = a.reader(io, &raw.read_buffer);
+    raw.session = try raw.node.attach(io, &raw.connections, b);
     const vat = &raw.node.vat;
     // Under the replies past which the vat would hold its reader, which
-    // would never read the refused frame: 2.4 MB still blocks the writer.
+    // would never read the refused frame.
     try flood_then_refused(io, &raw, 40);
     // Until the vat aborted the session itself: `attach` returns before the
     // actor opens it, so a session not yet open reads as ended too.
