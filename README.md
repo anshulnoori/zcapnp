@@ -322,4 +322,7 @@ the C++ sample's schema, under the same license.
 
 ## License
 
-MIT
+MIT, in `LICENSE`. The io_uring driver's submit retry,
+`UringDriver.enter`, is adapted from TigerBeetle under the Apache License
+2.0, whose text is in `LICENSES/Apache-2.0.txt`; the function's comment
+names its source and what changed.

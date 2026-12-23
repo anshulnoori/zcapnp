@@ -323,7 +323,7 @@ pub fn shutdown(driver: *UringDriver, io: Io) void {
 /// The loop: runs the vat until `shutdown` and every connection closed.
 /// The ring belongs to the calling thread.
 pub fn run(driver: *UringDriver) !void {
-    var ring = try init_ring();
+    var ring = try init_ring(driver.vat.options.sessions_max);
     defer ring.deinit();
     const vat = driver.vat;
     // The loop waits on the ring, never through `Io`: a method or release
@@ -331,7 +331,6 @@ pub fn run(driver: *UringDriver) !void {
     const outer = vat.io.swapCancelProtection(.blocked);
     defer _ = vat.io.swapCancelProtection(outer);
     vat.touch_enabled = true;
-    var cqes: [ring_entries]linux.io_uring_cqe = undefined;
     // An event loop: it ends when the inbox closed and the last connection
     // with it.
     while (true) {
@@ -344,9 +343,9 @@ pub fn run(driver: *UringDriver) !void {
             const c = &driver.connections[session];
             assert(c.marked);
             c.marked = false;
-            // A step queues at most a read or a poll, and a write; the wake
+            // A step queues at most a read, a poll, and a write; the wake
             // read takes one more. Many connections fill the queue.
-            if (ring.sq_ready() + 3 > ring_entries) _ = try ring.submit();
+            if (ring.sq_ready() + 4 > ring_entries) try driver.enter(&ring, .submit);
             try driver.step(&ring, c, session);
             // Frames left for the next turn.
             if (c.held_back) driver.mark(session);
@@ -386,26 +385,74 @@ pub fn run(driver: *UringDriver) !void {
         driver.sleeping.store(true, .seq_cst);
         if (busy or driver.vat.inbox_pending()) {
             driver.sleeping.store(false, .monotonic);
-            _ = try ring.submit();
+            try driver.enter(&ring, .submit);
         } else {
-            // A signal handled on this thread ends the wait early, even
-            // under SA_RESTART: the loop looks again, as after a wake.
-            _ = ring.submit_and_wait(1) catch |err| switch (err) {
-                error.SignalInterrupt => 0,
-                else => return err,
-            };
+            try driver.enter(&ring, .wait);
             driver.sleeping.store(false, .monotonic);
         }
-        const n = try ring.copy_cqes(&cqes, 0);
+        try driver.reap(&ring);
+    }
+}
+
+/// Submits what is queued and, for `.wait`, waits for a completion.
+///
+/// Adapted from `IO.flush_submissions` in TigerBeetle
+/// (https://github.com/tigerbeetle/tigerbeetle), src/stdx/io/linux.zig at
+/// aea893f0298328321d57015d84717082358c2d2d, licensed under the Apache
+/// License 2.0 (LICENSES/Apache-2.0.txt). Changed: completions are handled
+/// here instead of queued, and a signal ends a wait instead of retrying it.
+fn enter(driver: *UringDriver, ring: *IoUring, mode: enum { submit, wait }) !void {
+    while (true) {
+        _ = ring.submit_and_wait(@intFromBool(mode == .wait)) catch |err| switch (err) {
+            // A signal handled on this thread ends a wait early, even
+            // under SA_RESTART: the loop looks again, as after a wake.
+            error.SignalInterrupt => if (mode == .wait) return else continue,
+            // The kernel lacks memory for the requests, or holds
+            // completions the ring has no room for: completions reaped
+            // free both (see liburing issue 281).
+            error.SystemResources, error.CompletionQueueOvercommitted => {
+                try driver.reap(ring);
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+}
+
+/// Handles every completion, those the kernel held for want of room too.
+fn reap(driver: *UringDriver, ring: *IoUring) !void {
+    var cqes: [ring_entries]linux.io_uring_cqe = undefined;
+    while (true) {
+        const n = ring.copy_cqes(&cqes, 0) catch |err| switch (err) {
+            error.SignalInterrupt => continue,
+            else => return err,
+        };
+        if (n == 0) return;
         for (cqes[0..n]) |cqe| driver.complete(cqe);
     }
 }
 
-fn init_ring() !IoUring {
+/// Operations a connection has in flight at most: a read, a poll while
+/// reading is held back, and a write.
+const connection_ops_max = 3;
+
+/// The completion queue holds a completion for every operation that can
+/// be in flight, the wake's too, so none waits in the kernel for room.
+fn init_ring(sessions_max: u16) !IoUring {
+    const ops_max = connection_ops_max * @as(u32, sessions_max) + 1;
+    // The kernel clamps it to its most, 64Ki: past 21,845 sessions, a
+    // full queue holds the rest, as IORING_FEAT_NODROP does, until reaped.
+    const cq_entries = std.math.ceilPowerOfTwoAssert(u32, @max(2 * ring_entries, ops_max));
     const fast = linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
-    return IoUring.init(ring_entries, fast) catch |err| switch (err) {
-        // Kernels before 6.1 lack these flags.
-        error.ArgumentsInvalid => IoUring.init(ring_entries, 0),
+    const sized = linux.IORING_SETUP_CQSIZE | linux.IORING_SETUP_CLAMP;
+    var p = std.mem.zeroInit(linux.io_uring_params, .{ .flags = fast | sized, .cq_entries = cq_entries });
+    return IoUring.init_params(ring_entries, &p) catch |err| switch (err) {
+        error.ArgumentsInvalid => {
+            // Kernels before 6.1 lack these flags.
+            p = std.mem.zeroInit(linux.io_uring_params, .{ .flags = sized, .cq_entries = cq_entries });
+            return IoUring.init_params(ring_entries, &p);
+        },
         else => err,
     };
 }
