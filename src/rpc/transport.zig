@@ -27,7 +27,9 @@ const net_out_bytes = 64 * 1024;
 /// stay valid only until then.
 pub const Transport = struct {
     /// TLS 1.2 or 1.3, as its client (`std.crypto.tls.Client`). The std
-    /// library has no TLS server.
+    /// library has no TLS server. Std 0.17.1's client panics on a record
+    /// too short for the handshake message it holds, so only connect to
+    /// a server you trust not to send one.
     tls: ?Tls = null,
     /// Each message travels as one binary WebSocket message.
     websocket: ?WebSocket = null,
@@ -186,7 +188,6 @@ pub const Link = struct {
         return if (link.in == &link.tls.reader) room < TlsClient.min_buffer_len else room == 0;
     }
 
-    /// Takes `write_lock`, which only a WebSocket needs.
     /// Takes `write_lock`, which only a WebSocket needs, and `tls_lock`
     /// once TLS is shared.
     pub fn lock(link: *Link, io: Io) void {

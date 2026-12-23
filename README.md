@@ -96,8 +96,9 @@ that a message is already in it. `total_size` gives the words a value takes.
 For `interface Calculator` the plugin writes `Calculator.Client`, with a
 method per call that starts a request, and `Calculator.Methods`, which a
 server implements. `rpc.Server.of(Calculator, &impl)` builds the dispatch at
-compile time from `impl`'s methods, named as the client names them; a missing
-method is a compile error unless `impl` declares `pub const partial = true`.
+compile time from `impl`'s methods, named as each interface's client names
+them; a missing method is a compile error unless `impl` declares
+`pub const partial = true`.
 Capability fields read and write as clients, and every results struct has a
 `Pipeline` for calls on capabilities it will hold.
 

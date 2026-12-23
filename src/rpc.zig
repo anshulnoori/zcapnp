@@ -152,14 +152,14 @@ pub const Server = struct {
     };
 
     /// The server for `impl`, a pointer to a struct with a method for each
-    /// method of `Interface` and its superclasses, named as the generated
-    /// client names them. A struct that declares `pub const partial = true;`
+    /// method of `Interface` and its superclasses, named as each one's
+    /// generated client names them. A struct that declares `pub const partial = true;`
     /// may leave methods out; calls to them fail as unimplemented. Of two
     /// inherited methods with one name, a function that takes one's `Call`
     /// serves it and the other fails as unimplemented, while a generic one
     /// (`call: anytype`) serves both, told apart by `@TypeOf(call).Method`,
-    /// as a C++ server overrides each overload. A
-    /// `pub fn release(self: *Impl) void`, or `*const Impl`, runs once the
+    /// as a C++ server overrides each overload.
+    /// A `pub fn release(self: *Impl) void`, or `*const Impl`, runs once the
     /// last client is released; a schema method named `release` or
     /// `partial` is a method, not the hook or the flag.
     pub fn of(comptime Interface: type, impl: anytype) Server {
@@ -514,10 +514,12 @@ fn check_tail(comptime M: type, comptime N: type) void {
 
 /// A call whose method returned without finishing it. `finish`, `fail` and
 /// `tail_call` end it once: later ones on the same handle do nothing, and
-/// after one, only those may be called. Each handle must be ended, or
-/// `Vat.deinit` leaks the vat's memory, which the handle could still read. Copies of a handle are one handle:
-/// end the call through one of them only, as two copies that both end it
-/// free its results twice. Tasks that may both end it need a lock.
+/// after one, only those may be called. Each handle must be ended, and the
+/// call that ends it must have returned, before `Vat.deinit`, or deinit
+/// leaks the vat's memory, which the handle could still read. Copies of a
+/// handle are one handle: end the call through one of them only, as two
+/// copies that both end it free its results twice. Tasks that may both end
+/// it need a lock.
 pub fn Deferred(comptime M: type) type {
     return struct {
         raw: Vat.RawDeferred,

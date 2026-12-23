@@ -7893,6 +7893,10 @@ fn pool_wait_at_shutdown(driver: Driver, pool: Pool) !void {
     for (requests.items) |*r| r.deinit(io);
 }
 
+test "a task waiting for a free promise or slot fails Closed at shutdown" {
+    for (drivers) |driver| try test_pool_wait_at_shutdown(driver);
+}
+
 /// Sleeps in `foo`, a cancelation point of the task it runs on, and
 /// swallows a cancelation it meets there.
 const SleepFoo = struct {
@@ -8119,10 +8123,6 @@ fn forward_after_burst(driver: Driver, finishes: u32) !u64 {
         try io.sleep(.fromMilliseconds(5), .awake);
     }
     return ms;
-}
-
-test "a task waiting for a free promise or slot fails Closed at shutdown" {
-    for (drivers) |driver| try test_pool_wait_at_shutdown(driver);
 }
 
 /// The vat has megabytes queued for a peer that stopped reading but did
@@ -12688,8 +12688,8 @@ const DeferEcho = struct {
 };
 
 /// A shutdown fails a deferred call whose task read a client from its
-/// params: that client stays valid, as nothing frees the params under the
-/// task before `deinit`.
+/// params: that client stays valid, as the handle holds the params until it
+/// ends the call.
 fn test_shutdown_keeps_deferred_params(driver: Driver) !void {
     const io = testing.io;
     var node: Node = undefined;

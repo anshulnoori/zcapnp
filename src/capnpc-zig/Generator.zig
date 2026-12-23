@@ -395,7 +395,8 @@ fn emit_method(
 /// interface and of the interfaces it extends, named as C++ looks names up
 /// over virtual bases: a method hides its superclasses' methods of its
 /// name, and of two that neither hides, the client has neither, as C++
-/// fails to compile a call to either: cast it to its interface's client.
+/// fails to compile a call to either: call it through its own interface's
+/// client, built from `raw`.
 fn emit_client(g: *Generator, interface_id: u64) Error!void {
     try g.line("", .{});
     try g.open("pub const Client = struct {{", .{});

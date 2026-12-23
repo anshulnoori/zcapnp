@@ -1267,8 +1267,8 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     // Room for a command per slot, a call, a frame, or a write, and for
     // each probe's start and cancel.
     vat.inbox = .init(try a.alloc(Command, vat.slots.len + 2 * probes_max));
-    // What a method or hook posts names a slot (a call, discard, tail, or
-    // pipeline), a promise it drops or ends, or a client it resolves or
+    // What a method or hook posts names a slot (a call, discard, tail,
+    // pipeline, or params_end), a promise it drops or ends, or a client it resolves or
     // links, at most twice each.
     vat.later = try a.alloc(Command, index_count(@as(u64, vat.slots.len) +
         2 * @as(u64, promises_max) + 2 * @as(u64, clients_max)));
@@ -2100,9 +2100,10 @@ fn park(vat: *Vat, session: u16, index: u32) void {
     }
 }
 
-/// Delivers frames that waited for answers to end, in order, until the
-/// first call that still finds none free. Tail calls those frames start may
-/// end answers in turn.
+/// Sends the calls due after settled questions, then delivers frames that
+/// waited for answers to end, in order, until the first call that still
+/// finds none free. Tail calls those frames start, and the calls sent, may
+/// end answers or settle questions in turn.
 fn run_tails_and_unparks(vat: *Vat) void {
     vat.send_due();
     vat.run_tails();
@@ -3452,16 +3453,19 @@ pub const CallContext = struct {
         self.vat.deferred += 1;
         self.vat.promise_ref(self.promise.index);
         self.vat.promises[self.promise.index].deferred_held.store(held_tag(self.promise), .release);
-        // A pipeline built so far is the method's, set as it returns.
         var ctx = self.*;
+        // A pipeline built so far is the method's, set as it returns.
+        ctx.pipeline_slot = none;
+        ctx.pipeline_set = false;
         // The handle reads the params until it ends the call, which a
         // shutdown or the method failing may end first.
         const params = self.vat.promises[self.promise.index].params;
+        assert(params != none);
+        assert(self.vat.slots[params].refs > 0);
         self.vat.slots[params].refs += 1;
         ctx.params_slot = params;
-        _ = self.vat.handles.fetchAdd(1, .monotonic);
-        ctx.pipeline_slot = none;
-        ctx.pipeline_set = false;
+        const open = self.vat.handles.fetchAdd(1, .monotonic);
+        assert(open < self.vat.promises.len);
         // Results written so far are the handle's: a method that fails
         // after this must not free them too.
         self.results_slot = none;
@@ -3593,7 +3597,7 @@ pub var test_end_posted: if (builtin.is_test) ?*const fn () void else void =
 /// Posts `command`, which ends deferred call `h` with `result` or
 /// `failure`, and returns true, unless a shutdown failed the call first,
 /// or the method that deferred it failed: then the caller frees what the
-/// handle built. `fail_deferred` closes the inbox under `deferred_lock`,
+/// handle built and returns its params with `params_end`. `fail_deferred` closes the inbox under `deferred_lock`,
 /// so the end is posted under it too; but posting never waits there, as
 /// the actor, which alone makes room in the inbox, may wait for the lock.
 /// A full inbox is waited for without it, and the hold put back. Any task.
@@ -4129,8 +4133,8 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
     vat.promise_routed(p_index);
     // Only now that the call and those pipelined on it are out: dropping
     // its target, the frame it came in, and its capabilities can free
-    // another question, whose `Finish` settles it and sends the calls
-    // waiting behind this one.
+    // another question, whose `Finish` must follow this call; the calls
+    // that settle lets go wait for `send_due`.
     vat.client_unref(target);
     if (index != call_index) vat.slot_unref(call_index);
     for (slot.caps.items()) |c| vat.client_unref(c);
@@ -4725,8 +4729,8 @@ fn handle_return(
     const q = vat.question_waiting(session, ret.get_answer_id()) orelse
         return vat.violate("return for a question not in flight");
     const wanted = vat.question_wanted(q);
-    // `question_returned` sends the calls waiting for a free question,
-    // which may hold this one's last references.
+    // Releasing the params, or freeing the question once it returned, can
+    // drop this one's last references while it is in use here.
     const held = vat.promises[q].refs.load(.acquire) > 0;
     if (held) vat.promise_ref(q);
     defer if (held) vat.promise_unref(q);
