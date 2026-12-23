@@ -635,9 +635,11 @@ const PromiseEntry = struct {
     reader: layout.MessageReader = undefined,
     canceled: bool = false,
     /// While a task holds the call deferred and may still end it, the
-    /// call's `held_tag`, else 0. The task and a shutdown each take it,
-    /// under `Vat.deferred_lock`, and only the one that took it ends the
-    /// call: a stale handle, of an earlier call in this entry, never can.
+    /// call's `held_tag`, else 0. The task, a shutdown, and the failure of
+    /// the method that deferred it each take it under `Vat.deferred_lock`
+    /// (the task puts it back when the inbox is full), and only the one that
+    /// took it ends the call: a stale handle, of an earlier call in this
+    /// entry, never can.
     deferred_held: std.atomic.Value(u64) = .init(0),
     /// Set by the actor for a deferred call a shutdown took.
     deferred_taken: bool = false,
@@ -1000,8 +1002,8 @@ later_count: u32 = 0,
 /// Whether `apply_later` runs: commands it applies post for the next
 /// one, not for nested ones.
 later_applying: bool = false,
-/// Orders a task ending a deferred call before or after a shutdown: see
-/// `PromiseEntry.deferred_held`.
+/// Orders a task ending a deferred call before or after a shutdown or the
+/// failure of the method that deferred it: see `PromiseEntry.deferred_held`.
 deferred_lock: Io.Mutex = .init,
 /// Clients whose last reference is gone. Each client is in it at most once,
 /// so it holds them all and putting never waits: releasing a client is safe
@@ -3450,8 +3452,7 @@ pub const RawDeferred = struct {
         if (!ended) request.discard(io);
     }
 
-    /// Hands the results, or `failure`, to the actor. The promise is the
-    /// deferred call's until the command arrives, so writing it here is safe.
+    /// Hands the results, or `failure`, to the actor: see `end_deferred`.
     pub fn finish(self: *RawDeferred, io: Io, failure: ?Failure) void {
         // The handle ends its call once: used again, it would end another
         // call that took its promise entry since.
@@ -3493,17 +3494,17 @@ fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
     return (try (try root.get_return()).get_results()).get_content();
 }
 
+/// Tests only: runs in `end_deferred` right after it posted an end.
+pub var test_end_posted: if (builtin.is_test) ?*const fn () void else void =
+    if (builtin.is_test) null else {};
+
 /// Posts `command`, which ends deferred call `h` with `result` or
 /// `failure`, and returns true, unless a shutdown failed the call first,
 /// or the method that deferred it failed: then the caller frees what the
 /// handle built. `fail_deferred` closes the inbox under `deferred_lock`,
 /// so the end is posted under it too; but posting never waits there, as
 /// the actor, which alone makes room in the inbox, may wait for the lock.
-/// A full inbox is waited for without it. Any task.
-/// Tests only: runs in `end_deferred` right after it posted an end.
-pub var test_end_posted: if (builtin.is_test) ?*const fn () void else void =
-    if (builtin.is_test) null else {};
-
+/// A full inbox is waited for without it, and the hold put back. Any task.
 fn end_deferred(
     vat: *Vat,
     io: Io,
@@ -5120,13 +5121,13 @@ fn waits_for(vat: *Vat, from: u32, index: u32) bool {
     return vat.call_waits_in(p, &vat.clients[index].queued, index, none);
 }
 
+/// Tests only: the steps `call_waits_in` walked, on the actor.
+pub var test_walk_steps: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+
 /// Whether the unsent call of promise `start` waits in `list`: in it, or
 /// behind calls and embargoes that do, or at a node that forwards to node
 /// `node`, which is about to forward too, or for promise `own`, whose call
 /// is being delivered.
-/// Tests only: the steps `call_waits_in` walked, on the actor.
-pub var test_walk_steps: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
-
 fn call_waits_in(vat: *Vat, start: u32, list: *const List, node: u32, own: u32) bool {
     var p = start;
     for (0..vat.promises.len + vat.clients.len) |_| {

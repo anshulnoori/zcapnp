@@ -127,9 +127,10 @@ a method panics, and methods run with cancelation blocked, so canceling the
 actor takes effect once the method returns. A method may send calls, but
 only the actor frees message slots and promises, so a send there fails with
 `error.Overloaded` once none is free instead of waiting.
-`send`, `send_stream` and `tail_call` take a `*Request` and spend it: a
-`deinit` after them does nothing, and a second send is a bug that safe
-builds catch.
+`send`, `send_stream` and `tail_call` take a `*Request` and spend it, so
+`defer request.deinit(io)` right after building one is always safe: it does
+nothing once the request was spent, and discards it if `send` failed, which
+leaves it with the caller. A second send is a bug that safe builds catch.
 Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
 A method can end with a tail call, whose results its caller gets:
 `call.tail_request(target, M)` builds it and `call.tail_call(&request)` hands

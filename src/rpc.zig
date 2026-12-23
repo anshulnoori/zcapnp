@@ -135,7 +135,9 @@ pub fn new_promise(comptime C: type, vat: *Vat) Error!struct { client: C, resolv
 }
 
 /// What generated server code implements: one function that dispatches a
-/// call, and an optional hook run when the last reference goes away. The
+/// call, and an optional hook run when the last reference goes away. Each
+/// `local_client` makes a client of its own, whose hook runs once its last
+/// reference goes: to hand one server out many times, `dup` one client. The
 /// hook runs on the vat's actor, under the rules of a server method. It
 /// does not run for a server the vat still holds when it ends: one given
 /// as `Options.bootstrap` or to `set_bootstrap`, or released after
@@ -249,9 +251,10 @@ fn dispatch_method(
 }
 
 /// A call being built. `params` writes the parameters; `send` starts the
-/// call, and `deinit` discards it unsent. `send`, `send_stream` and
-/// `tail_call` take the request, so a `deinit` after them does nothing, and
-/// a second send is a bug that safe builds catch.
+/// call, and `deinit` discards it unsent. `send_stream` and `tail_call`
+/// always take the request, and `send` takes it when it succeeds, so
+/// `defer request.deinit(io)` after building one is always right. A second
+/// send is a bug that safe builds catch.
 pub fn Request(comptime M: type) type {
     return struct {
         raw: Vat.RawRequest,
@@ -484,7 +487,8 @@ fn check_tail(comptime M: type, comptime N: type) void {
 /// A call whose method returned without finishing it. `finish`, `fail` and
 /// `tail_call` end it once: later ones on the same handle do nothing, and
 /// after one, only those may be called. Copies of a handle are one handle:
-/// end the call through one of them only.
+/// end the call through one of them only, as two copies that both end it
+/// free its results twice. Tasks that may both end it need a lock.
 pub fn Deferred(comptime M: type) type {
     return struct {
         raw: Vat.RawDeferred,
