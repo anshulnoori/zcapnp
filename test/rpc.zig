@@ -16410,13 +16410,14 @@ fn test_tls_short_record(driver: Driver, body: []const u8, padding: usize) !void
         node.deinit();
     }
     const a, const b = try loopback(io);
+    // Freed after its task ends, which may still be in `flush`.
+    const server = try testing.allocator.create(ShortRecordServer);
+    defer testing.allocator.destroy(server);
     var server_task: Io.Group = .init;
     defer {
         server_task.cancel(io);
         b.close(io);
     }
-    const server = try testing.allocator.create(ShortRecordServer);
-    defer testing.allocator.destroy(server);
     server.* = .{ .peer = undefined, .body = body, .padding = padding };
     server.peer.init(io, b);
     try server_task.concurrent(io, ShortRecordServer.run, .{ server, io });
