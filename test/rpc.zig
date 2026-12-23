@@ -9017,6 +9017,49 @@ test "a failed io_uring write ends its session with every slot held" {
     } else return error.SessionStuckOpen;
 }
 
+test "a peer's reset raises no SIGPIPE on io_uring" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const posix = std.posix;
+    // At its default action the signal ends the process, and the run.
+    const default: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    var old: posix.Sigaction = undefined;
+    posix.sigaction(.PIPE, &default, &old);
+    defer posix.sigaction(.PIPE, &old, null);
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    const options: rpc.Options = .{ .sessions_max = 1, .calls_max = 2, .message_bytes_max = 16 * 1024 };
+    try node.start(io, .uring, options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const vat = &node.vat;
+    const peer, const stream = try loopback(io);
+    var connections: Io.Group = .init;
+    defer connections.cancel(io);
+    const session = try node.attach(io, &connections, stream);
+    const bootstrap = try vat.bootstrap(io, session);
+    defer bootstrap.release(io);
+    // Once the `Bootstrap` arrived, the peer resets: the vat reads the
+    // reset, then writes its `Abort` to the socket the peer reset.
+    var buffer: [64]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    _ = try reader.interface.take(8);
+    const reset: std.os.linux.linger = .{ .onoff = 1, .linger = 0 };
+    try posix.setsockopt(peer.socket.handle, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&reset));
+    peer.close(io);
+    for (0..500) |_| {
+        if ((try vat.sync(io)).sessions == 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.SessionStuckOpen;
+}
+
 test "a connection attached as the vat shuts down fails its calls" {
     for (drivers) |driver| try test_attach_racing_shutdown(driver);
 }

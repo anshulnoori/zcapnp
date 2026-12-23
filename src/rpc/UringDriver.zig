@@ -7,7 +7,7 @@
 //! handles what completed. Reads land in the vat's message slots: a frame
 //! is parsed where the kernel put it, and only the bytes read along with it
 //! are copied, each once, to fresh slots. Writes gather a batch of frames,
-//! one iovec each, into one `writev`. The slots are not registered with the
+//! one iovec each, into one `sendmsg`. The slots are not registered with the
 //! ring: pinning them all would cost their whole size in memory, for no
 //! speed that measures.
 //!
@@ -128,6 +128,8 @@ const Connection = struct {
     iovec_count: u32 = 0,
     /// The first iovec not yet fully written.
     iovec_at: u32 = 0,
+    /// The `sendmsg` in flight, which names the iovecs not yet written.
+    message: linux.msghdr_const = undefined,
     writing: bool = false,
     write_failed: bool = false,
     outbox_closed: bool = false,
@@ -469,7 +471,7 @@ const setups = [_]u32{
 };
 
 /// Operations the driver issues, which `kernel_min` has.
-const ops_needed = [_]linux.IORING_OP{ .READ, .WRITEV, .POLL_ADD };
+const ops_needed = [_]linux.IORING_OP{ .READ, .SENDMSG, .POLL_ADD };
 
 /// Makes the ring, disabled. Its completion queue holds a completion for
 /// every operation that can be in flight, the wake's too, so none waits
@@ -822,7 +824,19 @@ fn encode(driver: *UringDriver, c: *Connection, layer: *Layer) Io.Writer.Error!v
 fn submit_write(ring: *IoUring, c: *Connection, session: u16) !void {
     assert(c.iovec_at < c.iovec_count);
     const rest = c.iovecs[c.iovec_at..c.iovec_count];
-    _ = try ring.writev(user_data(.write, session), c.fd, rest, 0);
+    c.message = .{
+        .name = null,
+        .namelen = 0,
+        .iov = rest.ptr,
+        .iovlen = rest.len,
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+    // A peer that reset the connection fails the write with EPIPE instead
+    // of raising SIGPIPE, which would end the process unless something
+    // handles it.
+    _ = try ring.sendmsg(user_data(.write, session), c.fd, &c.message, linux.MSG.NOSIGNAL);
     c.writing = true;
 }
 
