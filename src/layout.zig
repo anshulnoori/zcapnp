@@ -346,7 +346,7 @@ pub const PointerReader = struct {
         return .{ .seg = default orelse &.{} };
     }
 
-    fn resolve(self: PointerReader) Error!?Target {
+    inline fn resolve(self: PointerReader) Error!?Target {
         if (self.seg.len == 0) return null;
         assert(self.word < seg_words(self.seg));
         const w = word_at(self.seg, self.word);
