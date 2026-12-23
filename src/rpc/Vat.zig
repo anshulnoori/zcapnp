@@ -54,14 +54,19 @@ pub const Options = struct {
     /// (on `IoDriver`, see `read_buffer_bytes`), and so does `shutdown`; a
     /// larger limit makes one unlikely. Returned answers stay until their
     /// `Finish`: each connection keeps `calls_max` answers, in flight or
-    /// returned, of its own, and more from a pool of `sessions_max *
-    /// calls_max` that all connections share. A call past both is answered
+    /// returned, of its own, and more from a pool that all connections
+    /// share, `answers_shared_max`. A call past both is answered
     /// `overloaded`.
     /// A tail call redirected to the peer (`sendResultsTo.yourself`) counts
     /// among this vat's calls until the peer finishes the answer it ends,
     /// which C++ does not cap: a peer holding `calls_max` such results
     /// holds this vat's further calls to it, on that connection alone.
     calls_max: u16 = 16,
+    /// Answers past each connection's own `calls_max` that all
+    /// connections share, as a client that holds many responses at once
+    /// needs. Null is `sessions_max * calls_max`. A vat with many sessions
+    /// that each hold few responses can set it far lower.
+    answers_shared_max: ?u32 = null,
     /// Capabilities on one connection, in each direction: given by the
     /// peer, and given to it.
     caps_max: u16 = 256,
@@ -1076,12 +1081,12 @@ arena: std.heap.ArenaAllocator,
 /// and the results), the frames a parked session holds (see
 /// `read_ahead_max`), and two spares; for the answers of the whole vat,
 /// three per answer in flight (the params, a pipeline the server sets, and
-/// the results) and one per returned answer kept for its `Finish` (the
-/// results), which `answers_max` bounds to 4C per session; and one per
-/// call for local calls.
+/// the results) and one per other answer kept for its `Finish` (the
+/// results), the shared ones; and one per call for local calls.
 pub fn slots_count(o: Options) u32 {
     const n: u64 = o.sessions_max;
-    return index_count(n * (6 * @as(u64, o.calls_max) + read_ahead_max(o) + 2) + o.calls_max);
+    const c: u64 = o.calls_max;
+    return index_count(n * (5 * c + read_ahead_max(o) + 2) + answers_shared_max(o) + c);
 }
 
 /// Frames a std.Io reader reads ahead of the actor: see `ReadGate`.
@@ -1103,7 +1108,7 @@ pub fn answers_max(o: Options) u32 {
 /// A call that finds neither is answered `overloaded`: holding it back
 /// would wait for `Finish`es that come after it.
 pub fn answers_shared_max(o: Options) u32 {
-    return index_count(@as(u64, o.sessions_max) * o.calls_max);
+    return o.answers_shared_max orelse index_count(@as(u64, o.sessions_max) * o.calls_max);
 }
 
 /// Answers one session may keep: its own, and the whole shared pool.

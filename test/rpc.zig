@@ -4712,13 +4712,14 @@ fn test_calls_returning_caps_past_the_limit(driver: Driver) !void {
 /// and waiting for their `Finish`, and may take the whole shared pool. A
 /// call past both gets `overloaded`, and the connection stays up: holding
 /// the call back would wait for those `Finish`es, which come after it.
-fn test_answers_past_the_table_are_overloaded(driver: Driver) !void {
+/// `answers_shared_max` sizes the pool.
+fn test_answers_past_the_table_are_overloaded(driver: Driver, options: rpc.Options) !void {
     const io = testing.io;
     var r: RawMoreStuff = undefined;
-    try r.init(io, driver, Pair.options);
+    try r.init(io, driver, options);
     defer r.deinit(io);
     // The bootstrap's answer, question 0, is one of them.
-    const kept = rpc.Vat.answers_per_session_max(Pair.options);
+    const kept = rpc.Vat.answers_per_session_max(options);
     for (1..kept + 1) |question| {
         try r.call(io, .{
             .question = @intCast(question),
@@ -5848,7 +5849,12 @@ test "answers of one peer leave others their own" {
 }
 
 test "answers past the table are overloaded" {
-    for (drivers) |driver| try test_answers_past_the_table_are_overloaded(driver);
+    var small = Pair.options;
+    small.answers_shared_max = 3;
+    for (drivers) |driver| {
+        try test_answers_past_the_table_are_overloaded(driver, Pair.options);
+        try test_answers_past_the_table_are_overloaded(driver, small);
+    }
 }
 
 test "callback stall ends with the peer" {
