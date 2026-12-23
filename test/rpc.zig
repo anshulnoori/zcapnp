@@ -197,11 +197,17 @@ const TestCallOrderImpl = struct {
 
 /// Calls `foo(123, true)` on `cap` and checks that it returns "foo".
 fn expect_foo(io: Io, cap: TestInterface.Client) !void {
+    if (expect_foo_gate) |gate| try gate.wait(io);
     var request = try cap.foo(io);
     const params = try request.params();
     params.set_i(123);
     params.set_j(true);
     var promise = try request.send(io);
+    try expect_foo_result(io, &promise);
+}
+
+/// Waits for a `foo` call's result, checks that it is "foo", and drops it.
+fn expect_foo_result(io: Io, promise: *rpc.Promise(TestInterface.Methods.foo)) !void {
     defer promise.deinit(io);
     const response = try promise.wait(io);
     if (!std.mem.eql(u8, "foo", try (try response.results()).get_x())) return error.Failed;
@@ -214,6 +220,10 @@ fn call_sequence(io: Io, cap: t.TestCallOrder.Client, expected: u32) !CallSequen
 }
 
 const CallSequence = rpc.Promise(t.TestCallOrder.Methods.get_call_sequence);
+
+/// While set, `expect_foo` waits for it before it calls: a test makes the
+/// task that calls run late, as it may on a loaded machine.
+var expect_foo_gate: ?*Io.Event = null;
 
 fn sequence_of(io: Io, promise: *CallSequence) !u32 {
     defer promise.deinit(io);
@@ -450,21 +460,39 @@ const TestMoreStuffImpl = struct {
         }
     };
 
+    /// Calls `foo` on `cap` from the method, as `callFoo` and `callHeld` in
+    /// `test-util.c++` do, and finishes in a task. Sent from a task, the
+    /// call could go after the vat handled the peer's next messages, such
+    /// as a `Resolve` of `cap` to this call's own answer: it would then
+    /// wait for that answer, which waits for it, forever.
     fn spawn_foo(self: *Self, deferred: anytype, cap: rpc.Client) rpc.Error!void {
+        defer cap.release(self.io);
+        var promise = sent: {
+            var request = try TestInterface.Client.foo(.{ .raw = cap }, self.io);
+            errdefer request.deinit(self.io);
+            const params = try request.params();
+            params.set_i(123);
+            params.set_j(true);
+            break :sent try request.send(self.io);
+        };
         const finish = FooFinish(@TypeOf(deferred)).run;
-        self.tasks.concurrent(self.io, finish, .{ self, deferred, cap }) catch {
-            cap.release(self.io);
+        self.tasks.concurrent(self.io, finish, .{ self, deferred, promise }) catch {
+            promise.deinit(self.io);
             return error.Overloaded;
         };
     }
 
-    /// Calls `foo` on a capability, then returns "bar" from a deferred call.
+    /// Waits for `foo`'s result, then returns "bar" from a deferred call.
     fn FooFinish(comptime D: type) type {
         return struct {
-            fn run(self: *Self, deferred: D, cap: rpc.Client) Io.Cancelable!void {
+            fn run(
+                self: *Self,
+                deferred: D,
+                promise: rpc.Promise(TestInterface.Methods.foo),
+            ) Io.Cancelable!void {
                 var d = deferred;
-                defer cap.release(self.io);
-                expect_foo(self.io, .{ .raw = cap }) catch
+                var p = promise;
+                expect_foo_result(self.io, &p) catch
                     return d.fail(self.io, .init(.failed, "foo"));
                 const results = d.results(self.io) catch
                     return d.fail(self.io, .init(.failed, "results"));
@@ -12293,4 +12321,63 @@ fn test_resolve_to_two_sessions(driver: Driver) !void {
 
 test "a promise exported to two sessions resolves for both" {
     for (drivers) |driver| try test_resolve_to_two_sessions(driver);
+}
+
+/// `call_held` on a promise of the peer, which the peer then resolves to
+/// that call's own answer. `foo` must go out from the method, as from
+/// `callHeld` in `test-util.c++`, before the vat reads the `Resolve`: sent
+/// later, by the task that finishes the call, it went to the resolution and
+/// waited for the answer, which waited for it, and the task never ended,
+/// even once the peer was gone.
+fn test_call_held_resolved_to_its_own_answer(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    // Tasks that call through `expect_foo` run only after the `Resolve`.
+    var gate: Io.Event = .unset;
+    expect_foo_gate = &gate;
+    defer expect_foo_gate = null;
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.hold.id,
+        .caps = &.{.{ .sender_promise = 11 }},
+    });
+    var held = try r.raw.next_return(1);
+    held.deinit();
+    try r.raw.send_finish(io, 1, false);
+    try r.call(io, .{
+        .question = 2,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.call_held.id,
+    });
+    // `foo` reaches promise 11 before the `Return` of a probe sent after
+    // `call_held`.
+    try r.raw.send_bootstrap(io, 3);
+    while (true) {
+        var m = (try r.raw.next()) orelse return error.ConnectionClosed;
+        defer m.deinit();
+        const root = try m.get_root(rpc.wire.Message);
+        if (root.which() == .call) {
+            const target = try (try root.get_call()).get_target();
+            try testing.expectEqual(.imported_cap, target.which());
+            try testing.expectEqual(11, target.get_imported_cap());
+            break;
+        }
+        if (root.which() == .@"return" and (try root.get_return()).get_answer_id() == 3) {
+            return error.FooSentAfterTheMethod;
+        }
+    }
+    try r.raw.send_resolve(io, 11, .{ .receiver_answer = 2 });
+    _ = try r.raw.sync(io, 1);
+    gate.set(io);
+    // `foo` fails with the connection, and so does `call_held`.
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "call_held on a promise resolved to its own answer" {
+    for (drivers) |driver| try test_call_held_resolved_to_its_own_answer(driver);
 }
