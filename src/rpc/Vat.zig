@@ -256,9 +256,14 @@ pub const RecordFailure = struct {
     kind: wire.Exception.Type,
     reason: u16 = reason_none,
 
-    fn write(f: RecordFailure, e: wire.Exception.Builder, reasons: []const Failure) layout.Error!void {
+    fn write(
+        f: RecordFailure,
+        e: wire.Exception.Builder,
+        reasons: []const Failure,
+    ) layout.Error!void {
         e.set_type(f.kind);
-        try e.set_reason(if (f.reason == reason_none) @tagName(f.kind) else reasons[f.reason].reason());
+        const text = if (f.reason == reason_none) @tagName(f.kind) else reasons[f.reason].reason();
+        try e.set_reason(text);
     }
 };
 
@@ -302,7 +307,11 @@ pub const Record = union(enum) {
         };
     }
 
-    fn build(record: *const Record, reasons: []const Failure, m: wire.Message.Builder) layout.Error!void {
+    fn build(
+        record: *const Record,
+        reasons: []const Failure,
+        m: wire.Message.Builder,
+    ) layout.Error!void {
         switch (record.*) {
             .bootstrap => |q| (try m.init_bootstrap()).set_question_id(q),
             .finish => |f| {
@@ -2522,7 +2531,11 @@ pub fn handle_frame(vat: *Vat, session: u16, out: u32, buffer: *RecordBuffer) []
 
 /// Builds a record's frame, its exception's reason from `reasons`: one
 /// segment, behind its segment table.
-pub fn encode_record(record: *const Record, reasons: []const Failure, buffer: *RecordBuffer) []const u8 {
+pub fn encode_record(
+    record: *const Record,
+    reasons: []const Failure,
+    buffer: *RecordBuffer,
+) []const u8 {
     // The arena keeps its segment list inline, and the one segment fits.
     var builder: layout.BuilderArena = .init_buffer(.failing, buffer.frame[word_bytes..]);
     builder.bounded = true;
@@ -4753,7 +4766,11 @@ fn question_start(vat: *Vat, session: u16, index: u32) void {
 fn question_unlink(vat: *Vat, index: u32) void {
     const q = &vat.promises[index].route.question;
     const s = &vat.sessions[q.session];
-    if (q.prev == none) s.questions_head = q.next else vat.promises[q.prev].route.question.next = q.next;
+    if (q.prev == none) {
+        s.questions_head = q.next;
+    } else {
+        vat.promises[q.prev].route.question.next = q.next;
+    }
     if (q.next != none) vat.promises[q.next].route.question.prev = q.prev;
     q.prev = none;
     q.next = none;
@@ -5001,9 +5018,10 @@ fn answer_ids(vat: *const Vat) AnswerContext {
 }
 
 fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
+    const failure: Failure = .init(.overloaded, "too many calls in flight");
     vat.queue_record(session, .{ .@"return" = .{
         .id = id,
-        .result = .{ .failure = vat.record_failure(session, .init(.overloaded, "too many calls in flight")) },
+        .result = .{ .failure = vat.record_failure(session, failure) },
         .no_finish_needed = true,
         .release_param_caps = true,
     } });

@@ -5867,7 +5867,8 @@ test "answers past the table are overloaded" {
         o.sessions_max = 8;
         break :blk o;
     };
-    comptime assert(rpc.Vat.answers_per_session_max(wide) < wide.calls_max * (wide.sessions_max + 1));
+    const pool = wide.calls_max * (wide.sessions_max + 1);
+    comptime assert(rpc.Vat.answers_per_session_max(wide) < pool);
     for (drivers) |driver| {
         try test_answers_past_the_table_are_overloaded(driver, Pair.options);
         try test_answers_past_the_table_are_overloaded(driver, small);
