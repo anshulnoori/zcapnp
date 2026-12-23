@@ -1,9 +1,10 @@
 //! zcapnp: vendored from Zig 0.17.1 (commit
 //! be248cc1fdc3cc654f9ec8ba68514bcb93b204fe), lib/std/crypto/tls/Client.zig.
-//! It differs in the `std` import and in one check, marked "zcapnp:", which
-//! keeps a server's handshake record shorter than its header from indexing
-//! past the cleartext, a panic in safe builds. Remove this file, and use
-//! `std.crypto.tls.Client` again, once Zig fixes that upstream.
+//! It differs in the `std` import, in two checks and in tests, each marked
+//! "zcapnp:": a server's handshake record shorter than its header, and a
+//! KeyUpdate on a TLS 1.2 connection, each panicked in safe builds. Remove
+//! this file, and use `std.crypto.tls.Client` again, once Zig fixes both
+//! upstream.
 
 const builtin = @import("builtin");
 const native_endian = builtin.cpu.arch.endian();
@@ -1271,6 +1272,8 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                         // This client implementation ignores new session tickets.
                     },
                     .key_update => {
+                        // zcapnp: TLS 1.2 has no KeyUpdate, nor its keys.
+                        if (c.tls_version != .tls_1_3) return failRead(c, error.TlsUnexpectedMessage);
                         if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
                         switch (c.application_cipher) {
                             inline else => |*p| {
@@ -1785,4 +1788,44 @@ test "zero-length key_update body" {
             .client_iv = undefined,
         } } },
     ));
+}
+
+// zcapnp: TLS 1.2 has no KeyUpdate, nor the TLS 1.3 keys it would update.
+test "TLS 1.2 server sends a KeyUpdate after the handshake" {
+    const wire = tls12Record(&.{ 0x18, 0x00, 0x00, 0x01, 0x00 });
+    try std.testing.expectEqual(error.TlsUnexpectedMessage, testReadError(&wire, .tls_1_2, tls12Cipher()));
+}
+
+// zcapnp: a TLS 1.2 handshake record shorter than its header.
+test "TLS 1.2 handshake record shorter than its header" {
+    const wire = tls12Record(&.{ 0x04, 0x00 });
+    try std.testing.expectEqual(error.TlsDecodeError, testReadError(&wire, .tls_1_2, tls12Cipher()));
+}
+
+fn tls12Record(comptime plaintext: []const u8) [5 + 8 + plaintext.len + 16]u8 {
+    const P = tls.ApplicationCipherT(crypto.aead.aes_gcm.Aes128Gcm, crypto.hash.sha2.Sha256, 8);
+    const record_len: u16 = 8 + plaintext.len + 16;
+    const header = [_]u8{ 0x16, 0x03, 0x03 } ++ mem.toBytes(big(record_len));
+    const ad = mem.toBytes(big(@as(u64, 0))) ++ header[0..3].* ++ mem.toBytes(big(@as(u16, plaintext.len)));
+    const record_iv: [8]u8 = @splat(0);
+    const nonce: [12]u8 = @as([4]u8, @splat(0)) ++ record_iv;
+    var ct: [plaintext.len]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    P.AEAD.encrypt(&ct, &tag, plaintext, &ad, nonce, @splat(0));
+    return header ++ record_iv ++ ct ++ tag;
+}
+
+fn tls12Cipher() tls.ApplicationCipher {
+    const P = tls.ApplicationCipherT(crypto.aead.aes_gcm.Aes128Gcm, crypto.hash.sha2.Sha256, 8);
+    return .{ .AES_128_GCM_SHA256 = .{ .tls_1_2 = mem.zeroes(P.Tls_1_2) } };
+}
+
+test "probe: TLS 1.2 handshake record shorter than its header (the zcapnp fix)" {
+    const wire = tls12Record(&.{ 0x04, 0x00 });
+    try std.testing.expectEqual(error.TlsDecodeError, testReadError(&wire, .tls_1_2, tls12Cipher()));
+}
+
+test "probe: TLS 1.2 server sends a KeyUpdate after the handshake" {
+    const wire = tls12Record(&.{ 0x18, 0x00, 0x00, 0x01, 0x00 });
+    try std.testing.expectEqual(error.TlsUnexpectedMessage, testReadError(&wire, .tls_1_2, tls12Cipher()));
 }
