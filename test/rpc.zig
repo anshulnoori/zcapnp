@@ -3519,6 +3519,13 @@ fn test_fuzz(driver: Driver) !void {
 
 const fuzz_runs = 200;
 
+// A peer's `Finish` for a forwarded question that took its results from a
+// tail call: sending the calls waiting for a question failed that tail
+// call, which completed the question before `handle_finish` did.
+test "fuzz: a Finish whose question a waiting call completes" {
+    for (drivers) |driver| try fuzz(driver, 2114865358325099852, 1);
+}
+
 fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
     const io = testing.io;
     const steps_per_run = 64;

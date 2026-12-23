@@ -4741,7 +4741,9 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
         // but the question. So is a tail call, once nothing holds it.
         if (p.route == .question and p.refs.load(.acquire) == 1) {
             vat.send_finish(index);
-            vat.complete(index, none, .init(.failed, "canceled"));
+            // A returned question then lets the calls waiting for one go,
+            // and the tail call it took its results from may fail there.
+            if (p.state == .pending) vat.complete(index, none, .init(.failed, "canceled"));
         } else if (p.tail != none) {
             vat.complete(index, none, .init(.failed, "canceled"));
         }
