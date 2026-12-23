@@ -1211,7 +1211,8 @@ fn options_fit(o: Options) bool {
 }
 
 /// Records a session may have unwritten, beyond its slots, from a peer
-/// that reads: a return per answer (`answers_per_session_max`), a finish
+/// that reads: a return per call in flight (`calls_max`, as `answers_full`
+/// counts each until its `Return` is written), a finish
 /// per call out, a release per import and a resolve per export, a
 /// disembargo per embargo of either share, a reflection of each disembargo
 /// of a peer with as many embargoes as this vat, a release per capability
@@ -1221,8 +1222,7 @@ fn options_fit(o: Options) bool {
 fn records_per_session(o: Options) u32 {
     const c: u64 = o.calls_max;
     const refused = 2 * c * o.caps_per_message_max;
-    return index_count(4 * c + 2 * @as(u64, o.caps_max) + nodes_per_session(o) + 4 +
-        answers_per_session_max(o) + refused);
+    return index_count(5 * c + 2 * @as(u64, o.caps_max) + nodes_per_session(o) + 4 + refused);
 }
 
 /// Most handles a driver takes from an outbox before it is done with them.
@@ -1926,6 +1926,7 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
     if (root.which() == .@"return") {
         slot.out_return = true;
         s.returns_unwritten += 1;
+        assert(s.returns_unwritten <= vat.options.calls_max);
     }
 }
 
@@ -1966,6 +1967,9 @@ fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
     };
     s.outbox.putOneUncancelable(vat.io, out) catch return false;
     if (entry == .record and entry.record == .@"return") s.returns_unwritten += 1;
+    // A call parks while this many are in flight or unwritten: see
+    // `answers_full` and `records_per_session`.
+    assert(s.returns_unwritten <= vat.options.calls_max);
     vat.frames_sent += 1;
     return true;
 }
