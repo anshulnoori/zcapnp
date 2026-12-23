@@ -336,7 +336,8 @@ pub fn shutdown(driver: *UringDriver, io: Io) void {
 }
 
 /// The loop: runs the vat until `shutdown` and every connection closed.
-/// The ring belongs to the calling thread. Call it once.
+/// The ring belongs to the calling thread. Call it once. Canceling the
+/// task that runs it does not end it: post `shutdown`.
 pub fn run(driver: *UringDriver) !void {
     const ring = &driver.ring;
     // The thread that enables the ring is the one that submits to it.
@@ -406,6 +407,12 @@ pub fn run(driver: *UringDriver) !void {
             driver.sleeping.store(false, .monotonic);
             try driver.enter(ring, .submit);
         } else {
+            // The loop parks here, and only here. A cancel of its task does
+            // not reach it, as the protection above blocks it: it waits on,
+            // and nothing leaks or tears, as the loop holds no lock and has
+            // no operation half queued. Only a post ends the wait, through the
+            // eventfd read armed above, and `shutdown` is a post.
+            assert(driver.wake_armed);
             try driver.enter(ring, .wait);
             driver.sleeping.store(false, .monotonic);
         }
