@@ -404,7 +404,10 @@ const TestMoreStuffImpl = struct {
         const cap = try (try call.params()).get_cap();
         switch (self.echo_mode) {
             .plain => try (try call.results()).set_cap(cap),
-            .tail => return call.tail_call(try call.tail_request(cap.raw, MS.echo)),
+            .tail => {
+                var request = try call.tail_request(cap.raw, MS.echo);
+                return call.tail_call(&request);
+            },
             .pipeline => {
                 // Without a free slot, the call goes on without a pipeline.
                 if (call.pipeline()) |pipeline| {
@@ -1764,11 +1767,11 @@ const TestTailCallerImpl = struct {
         const params = try call.params();
         const callee = if (self.callee.is_null()) (try params.get_callee()).raw else self.callee;
         var request = try call.tail_request(callee, TailCallee.Methods.foo);
-        errdefer request.deinit(self.io);
+        defer request.deinit(self.io); // Does nothing after `tail_call`.
         const tail_params = try request.params();
         tail_params.set_i(params.get_i());
         try tail_params.set_t("from TestTailCaller");
-        call.tail_call(request);
+        call.tail_call(&request);
     }
 };
 
@@ -1979,9 +1982,10 @@ fn test_tail_call_cancel_race(driver: Driver) !void {
     try testing.expectEqual(0, callee_impl.count);
     // Unblock the server and at the same time cancel the client.
     const target: TailCallee.Client = .{ .raw = caller_impl.callee };
-    const request = try target.foo(io);
+    var request = try target.foo(io);
+    defer request.deinit(io); // Does nothing after `tail_call`.
     promise.deinit(io);
-    caller_impl.deferred.?.tail_call(io, request);
+    caller_impl.deferred.?.tail_call(io, &request);
     caller_impl.callee.release(io);
     try settle(io, &pair, 1);
     try testing.expectEqual(1, callee_impl.count);
@@ -8573,7 +8577,8 @@ test "a deferred handle tail-called after finish does nothing" {
         if (impl.held[i].raw.ctx.promise.index == impl.held[0].raw.ctx.promise.index) break;
     } else return error.NoReuse;
     impl.hold = false;
-    first.tail_call(io, try client.foo(io));
+    var tail = try client.foo(io);
+    first.tail_call(io, &tail);
     impl.count = 1;
     for (impl.held[1 .. i + 1]) |*d| {
         try (try d.results(io)).set_x("later");
@@ -8611,7 +8616,8 @@ const BuiltCallImpl = struct {
 
     pub fn echo(_: *BuiltCallImpl, call: rpc.Call(MoreStuff.Methods.echo)) rpc.Error!void {
         const cap = try (try call.params()).get_cap();
-        return call.tail_call(try call.tail_request(cap.raw, MoreStuff.Methods.echo));
+        var request = try call.tail_request(cap.raw, MoreStuff.Methods.echo);
+        return call.tail_call(&request);
     }
 
     pub fn hold(self: *BuiltCallImpl, call: rpc.Call(MoreStuff.Methods.hold)) rpc.Error!void {
@@ -10503,12 +10509,12 @@ const CrossVatTail = struct {
     pub const partial = true;
 
     pub fn foo(self: *CrossVatTail, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
-        const request = call.tail_request(self.target.raw, TestInterface.Methods.foo) catch |err| {
+        var request = call.tail_request(self.target.raw, TestInterface.Methods.foo) catch |err| {
             self.failure = err;
             self.deferred = call.defer_return();
             return;
         };
-        call.tail_call(request);
+        call.tail_call(&request);
     }
 };
 
@@ -10534,8 +10540,8 @@ fn test_cross_vat_tail_call(driver: Driver) !void {
     _ = try x.sync(io);
     try testing.expectEqual(error.InvalidCapability, impl.failure.?);
     // The deferred call tail-calls from a task.
-    const request = try target.foo(io);
-    impl.deferred.?.tail_call(io, request);
+    var request = try target.foo(io);
+    impl.deferred.?.tail_call(io, &request);
     try testing.expectError(error.Failed, promise.wait(io));
     _ = try x.sync(io);
     try testing.expectEqual(0, (try y.sync(io)).slots);

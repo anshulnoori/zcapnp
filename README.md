@@ -126,11 +126,12 @@ call's result calls `defer_return()` and finishes from a task. A wait inside
 a method panics. A method may send calls, but only the actor frees message
 slots and promises, so a send there fails with `error.Overloaded` once none
 is free instead of waiting.
-`send` and `send_stream` take a `*Request` and spend it: a `deinit` after
-them does nothing, and a second send is a bug that safe builds catch.
+`send`, `send_stream` and `tail_call` take a `*Request` and spend it: a
+`deinit` after them does nothing, and a second send is a bug that safe
+builds catch.
 Cancellation is cooperative: `Call.is_canceled()` says the caller is gone.
 A method can end with a tail call, whose results its caller gets:
-`call.tail_request(target, M)` builds it and `call.tail_call(request)` hands
+`call.tail_request(target, M)` builds it and `call.tail_call(&request)` hands
 it over, or `Deferred.tail_call` from a task. A tail call back to the peer
 that called goes out with `sendResultsTo.yourself`, so the results never
 make the round trip.

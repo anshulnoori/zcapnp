@@ -235,10 +235,9 @@ fn dispatch_method(
 }
 
 /// A call being built. `params` writes the parameters; `send` starts the
-/// call, and `deinit` discards it unsent. `send` and `send_stream` take the
-/// request, so a `deinit` after them does nothing, and a second send is a
-/// bug that safe builds catch. A tail call takes it too: do not `deinit`
-/// one passed to `tail_call`.
+/// call, and `deinit` discards it unsent. `send`, `send_stream` and
+/// `tail_call` take the request, so a `deinit` after them does nothing, and
+/// a second send is a bug that safe builds catch.
 pub fn Request(comptime M: type) type {
     return struct {
         raw: Vat.RawRequest,
@@ -417,8 +416,8 @@ pub fn Call(comptime M: type) type {
         /// gets its results, and its calls pipelined on this one go to it.
         /// Write no results, before or after; the method may not defer too.
         pub fn tail_call(self: Self, request: anytype) void {
-            comptime check_tail(M, @TypeOf(request).Method);
-            self.ctx.tail_call(request.raw);
+            comptime check_tail(M, @TypeOf(request.*).Method);
+            self.ctx.tail_call(request.take());
         }
 
         /// The pipeline: results with only their capabilities, for calls
@@ -508,8 +507,8 @@ pub fn Deferred(comptime M: type) type {
         /// `Call.tail_call` does: no results may have been written, through
         /// the handle or before `defer_return`.
         pub fn tail_call(self: *Self, io: Io, request: anytype) void {
-            comptime check_tail(M, @TypeOf(request).Method);
-            self.raw.tail_call(io, request.raw);
+            comptime check_tail(M, @TypeOf(request.*).Method);
+            self.raw.tail_call(io, request.take());
         }
 
         pub fn fail(self: *Self, io: Io, failure: Failure) void {

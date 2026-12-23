@@ -278,7 +278,7 @@ const TestTailCallerImpl = struct {
         const tail_params = try request.params();
         tail_params.set_i(params.get_i());
         try tail_params.set_t("from TestTailCaller");
-        call.tail_call(request);
+        call.tail_call(&request);
     }
 };
 
