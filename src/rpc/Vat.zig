@@ -1354,6 +1354,10 @@ peer_nodes: u32 = 0,
 /// Why the peer being handled broke the protocol.
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
+/// Bytes of the tables `init` allocated, message buffers aside: what a
+/// host pays per vat beyond `slots_max * message_bytes_max`. The arena
+/// reserves more address space ahead, which takes no memory until used.
+table_bytes: usize = 0,
 
 /// Slots for whole messages: for each session, two per call out (the call,
 /// and the results), the frames a parked session holds (see
@@ -1548,7 +1552,9 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     comptime assert(@sizeOf(Record) <= 48);
     io.random(std.mem.asBytes(&vat.ids.seed));
     errdefer vat.arena.deinit();
-    const a = vat.arena.allocator();
+    var counter: TableCounter = .{ .child = vat.arena.allocator() };
+    defer vat.table_bytes = counter.bytes;
+    const a = counter.allocator();
     try vat.init_slots(a);
     errdefer buffer_free(vat.bytes_buffer);
     const clients_max = clients_count(options);
@@ -1579,6 +1585,27 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     for (vat.sessions) |*s| try vat.init_session(a, s);
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
 }
+
+/// Counts what `init` takes from the arena: see `table_bytes`.
+const TableCounter = struct {
+    child: Allocator,
+    bytes: usize = 0,
+
+    fn allocator(c: *TableCounter) Allocator {
+        return .{ .ptr = c, .vtable = &.{
+            .alloc = alloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = Allocator.noFree,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *TableCounter = @ptrCast(@alignCast(ctx));
+        c.bytes += len;
+        return c.child.rawAlloc(len, alignment, ra);
+    }
+};
 
 pub fn deinit(vat: *Vat) void {
     // A handle never ended may still read its params, in the slots: they
