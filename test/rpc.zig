@@ -16029,10 +16029,23 @@ const TlsPeer = struct {
 
     /// Writes `bytes` as one record of `kind`, encrypted with `keys`.
     fn write_sealed(peer: *TlsPeer, keys: *Keys, kind: tls.ContentType, bytes: []const u8) !void {
-        assert(bytes.len <= tls.max_ciphertext_inner_record_len);
-        const inner = peer.inner[0 .. bytes.len + 1];
+        return peer.write_padded(keys, kind, bytes, 0);
+    }
+
+    /// `write_sealed`, with `padding` zero bytes after the inner content
+    /// type, which TLS 1.3 allows.
+    fn write_padded(
+        peer: *TlsPeer,
+        keys: *Keys,
+        kind: tls.ContentType,
+        bytes: []const u8,
+        padding: usize,
+    ) !void {
+        assert(bytes.len + padding <= tls.max_ciphertext_inner_record_len);
+        const inner = peer.inner[0 .. bytes.len + 1 + padding];
         @memcpy(inner[0..bytes.len], bytes);
         inner[bytes.len] = @backingInt(kind);
+        @memset(inner[bytes.len + 1 ..], 0);
         var header: [tls.record_header_len]u8 = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, 0 };
         std.mem.writeInt(u16, header[3..5], @intCast(inner.len + Aead.tag_length), .big);
         const sealed = peer.sealed[0..inner.len];
@@ -16100,24 +16113,6 @@ const TlsPeer = struct {
     fn close_notify(peer: *TlsPeer) !void {
         try peer.write_sealed(&peer.out, .alert, &tls.close_notify_alert);
         try peer.writer.interface.flush();
-    }
-
-    /// Writes one handshake record: `bytes[0..len]`, then TLS 1.3's zero
-    /// padding, the rest of `bytes`, after the inner content type.
-    fn write_sealed_padded(peer: *TlsPeer, len: usize, bytes: []const u8) !void {
-        const inner = peer.inner[0 .. bytes.len + 1];
-        @memcpy(inner[0..len], bytes[0..len]);
-        inner[len] = @backingInt(tls.ContentType.handshake);
-        @memcpy(inner[len + 1 ..], bytes[len..]);
-        var header: [tls.record_header_len]u8 = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, 0 };
-        std.mem.writeInt(u16, header[3..5], @intCast(inner.len + Aead.tag_length), .big);
-        const sealed = peer.sealed[0..inner.len];
-        var tag: [Aead.tag_length]u8 = undefined;
-        Aead.encrypt(sealed, &tag, inner, &header, peer.out.next(), peer.out.key);
-        const w = &peer.writer.interface;
-        try w.writeAll(&header);
-        try w.writeAll(sealed);
-        try w.writeAll(&tag);
     }
 };
 
@@ -16370,11 +16365,8 @@ const ShortRecordServer = struct {
 
     fn run(server: *ShortRecordServer, io: Io) void {
         server.peer.handshake(io) catch return;
-        var inner: [8 + 32]u8 = @splat(0);
-        @memcpy(inner[0..server.body.len], server.body);
         const peer = &server.peer;
-        peer.write_sealed_padded(server.body.len, inner[0 .. server.body.len + server.padding]) catch
-            return;
+        peer.write_padded(&peer.out, .handshake, server.body, server.padding) catch return;
         peer.writer.interface.flush() catch {};
     }
 };
