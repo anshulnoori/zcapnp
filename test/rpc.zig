@@ -9955,57 +9955,26 @@ test "a request started outside a server method waits for a slot" {
     try started.await(io);
 }
 
-/// Counts the bytes an allocator has out, at most.
-const PeakCounter = struct {
-    child: std.mem.Allocator,
-    bytes: usize = 0,
-    peak: usize = 0,
-
-    fn allocator(self: *PeakCounter) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{
-            .alloc = alloc,
-            .resize = resize,
-            .remap = std.mem.Allocator.noRemap,
-            .free = free,
-        } };
+// Each session's tables are sized from its own bounds: at the platform's
+// settings, a session takes under 0.5 MiB of tables, about the same with
+// 64 sessions as with 1,024.
+test "a session's tables do not grow with the vat's sessions" {
+    var per_session: [2]usize = undefined;
+    for ([_]u16{ 64, 1024 }, &per_session) |sessions, *cost| {
+        var vat: rpc.Vat = undefined;
+        try vat.init(std.heap.page_allocator, testing.io, .{
+            .sessions_max = sessions,
+            .calls_max = 32,
+            .message_bytes_max = 1024 * 1024,
+            .slots_max = @as(u32, sessions) + 32,
+        });
+        defer vat.deinit();
+        cost.* = vat.table_bytes / sessions;
+        try testing.expect(cost.* < 512 * 1024);
     }
-
-    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *PeakCounter = @ptrCast(@alignCast(ctx));
-        const p = self.child.rawAlloc(len, a, ra) orelse return null;
-        self.bytes += len;
-        self.peak = @max(self.peak, self.bytes);
-        return p;
-    }
-
-    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
-        const self: *PeakCounter = @ptrCast(@alignCast(ctx));
-        if (!self.child.rawResize(m, a, n, ra)) return false;
-        self.bytes = self.bytes - m.len + n;
-        self.peak = @max(self.peak, self.bytes);
-        return true;
-    }
-
-    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
-        const self: *PeakCounter = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(m, a, ra);
-        self.bytes -= m.len;
-    }
-};
-
-// A session's queues are sized from its own bounds, not from every slot of
-// the vat: the vat grows linearly with sessions_max.
-test "a session's queues do not grow with the vat's slots" {
-    const sessions = 64;
-    var counter: PeakCounter = .{ .child = std.heap.page_allocator };
-    var vat: rpc.Vat = undefined;
-    try vat.init(counter.allocator(), testing.io, .{
-        .sessions_max = sessions,
-        .message_bytes_max = 16 * 1024,
-    });
-    defer vat.deinit();
-    const per_session = counter.peak / sessions;
-    try testing.expect(per_session < 2 * 1024 * 1024);
+    // Within 10% of each other.
+    try testing.expect(per_session[0] * 10 < per_session[1] * 11);
+    try testing.expect(per_session[1] * 10 < per_session[0] * 11);
 }
 
 /// A stream call running on a local server holds the server until it
