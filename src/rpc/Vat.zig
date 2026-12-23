@@ -4464,7 +4464,9 @@ fn question_settled(vat: *Vat, index: u32) void {
     assert(s.questions > 0);
     s.questions -= 1;
     // Not now: this runs where a promise is freed or completed, and sending
-    // can fail calls, which completes other promises.
+    // can fail calls, which completes other promises. With none waiting, a
+    // call that comes finds the question free.
+    if (s.waiting.is_empty()) return;
     s.waiting_due = true;
     vat.waiting_due_pending = true;
 }
