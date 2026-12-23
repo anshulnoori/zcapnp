@@ -740,7 +740,9 @@ const Probe = struct {
         wake: *Waiter,
         /// Reflects a peer's `Disembargo` once the capability resolves,
         /// behind the calls made to it before, as `rpc.c++` does.
-        reflect: struct { session: u16, id: u32 },
+        /// Its session's other reflections are linked through `prev` and
+        /// `next`, from `Session.reflecting`.
+        reflect: struct { session: u16, id: u32, prev: u32 = none, next: u32 = none },
     } = .free,
     next: u32 = none,
     prev: u32 = none,
@@ -770,11 +772,17 @@ const ClientEntry = struct {
     /// of them can.
     refs: std.atomic.Value(u32) = .init(refs_free),
     kind: Kind = .free,
-    /// Sessions whose `exports` hold the node.
+    /// Sessions whose `exports` hold the node, and the first of them, linked
+    /// through their `Export`s.
     exported: u16 = 0,
+    exporters: u16 = no_owner,
     /// The session whose message made it, which it counts against: see
-    /// `nodes_per_session`. `orphan_owner` once that session closed.
+    /// `nodes_per_session`. `orphan_owner` once that session closed. Its
+    /// other nodes are linked through `owned_prev` and `owned_next`, from
+    /// `Session.owned`.
     owner: u16 = no_owner,
+    owned_prev: u32 = none,
+    owned_next: u32 = none,
     /// Whether a call went out through this client while it was a promise,
     /// which makes its resolution wait for an embargo.
     received_call: bool = false,
@@ -789,6 +797,9 @@ const ClientEntry = struct {
         /// The promise kept so the disembargo can name its question.
         promise: u32,
         forwarded: bool = false,
+        /// The session's other embargoed nodes, from `Session.embargoed`.
+        prev: u32 = none,
+        next: u32 = none,
     } = null,
     /// Calls held until the embargo lifts, or until a local server's
     /// stream call ends.
@@ -935,10 +946,20 @@ const Export = struct {
     refs: u32 = 0,
     promise: bool = false,
     resolved: bool = false,
+    /// The other sessions exporting the node: see `ClientEntry.exporters`.
+    prev: u16 = no_owner,
+    next: u16 = no_owner,
 };
 
 const Session = struct {
     state: enum { free, open, closed } = .free,
+    /// The first of the nodes its messages made (`ClientEntry.owner`), of
+    /// those waiting for its peer to reflect a disembargo
+    /// (`ClientEntry.embargo`), and of the probes reflecting its peer's
+    /// (`Probe.then`), so its end visits only those.
+    owned: u32 = none,
+    embargoed: u32 = none,
+    reflecting: u32 = none,
     /// Questions the peer has not settled: see `Question.settled`.
     questions: u16 = 0,
     /// Calls waiting for a free question, in order, and the records that
@@ -1743,6 +1764,7 @@ fn reset_session(s: *Session) void {
     assert(s.questions_head == none);
     s.answers_pending = 0;
     s.window.store(std.math.maxInt(u32), .monotonic);
+    assert(s.owned == none and s.embargoed == none and s.reflecting == none);
     s.imports.clearRetainingCapacity();
     s.exports.clearRetainingCapacity();
     s.embargoes = 0;
@@ -3095,7 +3117,11 @@ fn client_new_for(vat: *Vat, session: u16, kind: ClientEntry.Kind) ?u32 {
     if (s.nodes == share) return null;
     if (vat.peer_nodes == @as(u32, vat.options.sessions_max) * share) return null;
     const index = vat.client_new(kind) orelse return null;
-    vat.clients[index].owner = session;
+    const e = &vat.clients[index];
+    e.owner = session;
+    e.owned_next = s.owned;
+    if (s.owned != none) vat.clients[s.owned].owned_prev = index;
+    s.owned = index;
     s.nodes += 1;
     vat.peer_nodes += 1;
     return index;
@@ -3105,9 +3131,9 @@ fn client_init(vat: *Vat, index: u32, kind: ClientEntry.Kind) void {
     const e = &vat.clients[index];
     assert(e.kind == .free);
     assert(e.refs.load(.monotonic) == refs_free);
-    // `owner` and `embargo`, which the actor scans in every entry, were
-    // reset as the entry was freed.
+    // `owner`, its links, and `embargo` were reset as the entry was freed.
     assert(e.owner == no_owner and e.embargo == null);
+    assert(e.owned_prev == none and e.owned_next == none and e.exporters == no_owner);
     e.kind = kind;
     e.received_call = false;
     e.resolve_posted = false;
@@ -3179,7 +3205,16 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
     // Every export holds a reference.
     assert(e.exported == 0);
     if (e.owner != no_owner) vat.peer_nodes -= 1;
-    if (e.owner < orphan_owner) vat.sessions[e.owner].nodes -= 1;
+    if (e.owner < orphan_owner) {
+        const s = &vat.sessions[e.owner];
+        s.nodes -= 1;
+        if (e.owned_prev == none) s.owned = e.owned_next else {
+            vat.clients[e.owned_prev].owned_next = e.owned_next;
+        }
+        if (e.owned_next != none) vat.clients[e.owned_next].owned_prev = e.owned_prev;
+    }
+    e.owned_prev = none;
+    e.owned_next = none;
     vat.stream_node_free(index);
     switch (e.kind) {
         .free => unreachable,
@@ -3201,6 +3236,7 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
         .promise => unreachable,
     }
     const next: ?u32 = if (e.kind == .forward) e.kind.forward else null;
+    assert(e.exported == 0 and e.exporters == no_owner);
     e.kind = .free;
     e.owner = no_owner;
     e.generation +%= 1;
@@ -4575,7 +4611,14 @@ fn finish_probe(vat: *Vat, index: u32, at: ?u32) void {
             waiter.event.set(vat.io);
         },
         .reflect => |r| {
-            vat.sessions[r.session].reflections -= 1;
+            const s = &vat.sessions[r.session];
+            if (r.prev == none) {
+                s.reflecting = r.next;
+            } else {
+                vat.probes[r.prev].then.reflect.next = r.next;
+            }
+            if (r.next != none) vat.probes[r.next].then.reflect.prev = r.prev;
+            s.reflections -= 1;
             vat.reflections -= 1;
             if (at) |node| if (!vat.reflect(r.session, node, r.id)) {
                 vat.abort_later(r.session, .init(.failed, reflect_violation));
@@ -5663,10 +5706,23 @@ fn export_unref(vat: *Vat, session: u16, id: u32, count: u32) void {
     assert(x.refs >= count);
     x.refs -= count;
     if (x.refs > 0) return;
+    vat.exporters_unlink(session, id);
     const removed = exports.swapRemove(id);
     assert(removed);
     vat.clients[id].exported -= 1;
     vat.client_unref_index(id);
+}
+
+fn export_of(vat: *Vat, session: u16, index: u32) *Export {
+    return vat.sessions[session].exports.getPtr(index).?;
+}
+
+/// `session` exports node `index` no more.
+fn exporters_unlink(vat: *Vat, session: u16, index: u32) void {
+    const x = vat.export_of(session, index);
+    const e = &vat.clients[index];
+    if (x.prev == no_owner) e.exporters = x.next else vat.export_of(x.prev, index).next = x.next;
+    if (x.next != no_owner) vat.export_of(x.next, index).prev = x.prev;
 }
 
 fn handle_bootstrap(
@@ -6098,8 +6154,11 @@ fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
     const x = s.exports.getPtr(index) orelse blk: {
         if (s.exports.count() == vat.options.caps_max) return error.Overloaded;
         _ = vat.client_dup_index(index);
-        s.exports.putAssumeCapacityNoClobber(index, .{ .promise = promise });
-        vat.clients[index].exported += 1;
+        const e = &vat.clients[index];
+        s.exports.putAssumeCapacityNoClobber(index, .{ .promise = promise, .next = e.exporters });
+        if (e.exporters != no_owner) vat.export_of(e.exporters, index).prev = session;
+        e.exporters = session;
+        e.exported += 1;
         break :blk s.exports.getPtr(index).?;
     };
     // Only a peer that never releases what it is sent gets here, after
@@ -6236,6 +6295,7 @@ fn start_embargo(vat: *Vat, session: u16, client: u32, promise: u32, target: Wir
     _ = vat.client_revive(client);
     assert(vat.clients[client].embargo == null);
     vat.clients[client].embargo = .{ .session = session, .promise = promise };
+    vat.embargoed_link(session, client);
     vat.send_disembargo(session, client, target);
     return true;
 }
@@ -6249,11 +6309,26 @@ fn send_disembargo(vat: *Vat, session: u16, client: u32, target: WireTarget) voi
     } });
 }
 
+/// Adds node `client`, embargoed on `session`, to the session's list.
+fn embargoed_link(vat: *Vat, session: u16, client: u32) void {
+    const s = &vat.sessions[session];
+    const emb = &vat.clients[client].embargo.?;
+    emb.next = s.embargoed;
+    if (s.embargoed != none) vat.clients[s.embargoed].embargo.?.prev = client;
+    s.embargoed = client;
+}
+
 fn lift_embargo(vat: *Vat, client: u32) void {
     const e = &vat.clients[client];
     const emb = e.embargo.?;
     e.embargo = null;
     const s = &vat.sessions[emb.session];
+    if (emb.prev == none) {
+        s.embargoed = emb.next;
+    } else {
+        vat.clients[emb.prev].embargo.?.next = emb.next;
+    }
+    if (emb.next != none) vat.clients[emb.next].embargo.?.prev = emb.prev;
     if (emb.forwarded) s.embargoes_forwarded -= 1 else s.embargoes -= 1;
     if (emb.promise != none) switch (vat.promises[emb.promise].route) {
         .question => |*q| if (q.embargo == client) {
@@ -6297,7 +6372,9 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
             vat.reflections += 1;
             const probe = &vat.probes[i];
             probe.target = c.dup();
-            probe.then = .{ .reflect = .{ .session = session, .id = id } };
+            probe.then = .{ .reflect = .{ .session = session, .id = id, .next = s.reflecting } };
+            if (s.reflecting != none) vat.probes[s.reflecting].then.reflect.prev = i;
+            s.reflecting = i;
             vat.list_push(list, @intCast(vat.slots.len + i));
         },
         .receiver_loopback => {
@@ -6355,6 +6432,7 @@ fn embargo_forwarded(vat: *Vat, session: u16, index: u32, p: u32, ops: Ops) void
     vat.promise_ref(p);
     _ = vat.client_dup_index(index);
     vat.clients[index].embargo = .{ .session = q.session, .promise = p, .forwarded = true };
+    vat.embargoed_link(q.session, index);
     vat.send_disembargo(q.session, index, .{ .promised = .{ .question = p, .ops = ops } });
     if (q.embargo != none) return;
     // The `Disembargo` goes after every call pipelined so far.
@@ -6435,11 +6513,14 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
 
 /// Client `index` resolved: exports of it as a promise tell their peers.
 fn export_resolved(vat: *Vat, index: u32) void {
-    if (vat.clients[index].exported == 0) return;
-    for (vat.sessions, 0..) |*s, si| {
-        if (s.state != .open) continue;
-        const x = s.exports.get(index) orelse continue;
-        if (x.promise and !x.resolved) vat.send_resolve(@intCast(si), index);
+    var session = vat.clients[index].exporters;
+    while (session != no_owner) {
+        const x = vat.export_of(session, index);
+        const next = x.next;
+        // A session ending keeps its exports until the end of `teardown`.
+        const open = vat.sessions[session].state == .open;
+        if (open and x.promise and !x.resolved) vat.send_resolve(session, index);
+        session = next;
     }
 }
 
@@ -6554,10 +6635,7 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
 fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     // Its disembargoes wait for nothing now.
-    for (vat.probes, 0..) |*probe, i| switch (probe.then) {
-        .reflect => |r| if (r.session == session) vat.drop_probe(@intCast(i)),
-        else => {},
-    };
+    while (s.reflecting != none) vat.drop_probe(s.reflecting);
     assert(s.reflections == 0);
     for (s.imports.values()) |c| vat.clients[c].kind = .{ .broken = failure };
     // Probes waiting for a promise now see it broken, and peers it was
@@ -6572,13 +6650,21 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     // Lifting an embargo or dropping an export can free other nodes, but
     // never adds one to this session. Nodes its messages made may outlive
     // it, still charged to peers as a whole.
-    for (vat.clients, 0..) |*e, i| {
-        if (e.embargo) |emb| if (emb.session == session) vat.lift_embargo(@intCast(i));
-        if (e.owner == session) e.owner = orphan_owner;
+    while (s.embargoed != none) vat.lift_embargo(s.embargoed);
+    while (s.owned != none) {
+        const e = &vat.clients[s.owned];
+        assert(e.owner == session);
+        e.owner = orphan_owner;
+        s.owned = e.owned_next;
+        e.owned_prev = none;
+        e.owned_next = none;
     }
     // A node freed here must find no export of it.
     for (s.exports.values()) |*x| x.refs = 0;
-    for (s.exports.keys()) |index| vat.clients[index].exported -= 1;
+    for (s.exports.keys()) |index| {
+        vat.exporters_unlink(session, index);
+        vat.clients[index].exported -= 1;
+    }
     for (s.exports.keys()) |index| vat.client_unref_index(index);
     s.exports.clearRetainingCapacity();
     assert(s.embargoes == 0);
