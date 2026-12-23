@@ -441,6 +441,11 @@ fn enter(driver: *UringDriver, ring: *IoUring, mode: enum { submit, wait }) !voi
             // free both (see liburing issue 281).
             error.SystemResources, error.CompletionQueueOvercommitted => {
                 try driver.reap(ring);
+                // What it reaped marked connections, and may be the wake:
+                // a wait now could sleep on them, with no wake armed. The
+                // loop steps them and arms the wake first. No test reaches
+                // this: the queue holds every completion that can be due.
+                if (mode == .wait) return;
                 continue;
             },
             else => return err,
