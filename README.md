@@ -176,7 +176,9 @@ the most the sessions can hold at once, `sessions_max * (7 * calls_max + 2)
 the least allowed is `sessions_max + 2 * calls_max` (`Vat.slots_min`). Each
 session keeps one slot to read with, so only its own frames hold its peer
 back. Past the rest, a call whose results find no slot is answered
-`overloaded`, and readers wait.
+`overloaded`, and readers wait. A peer that half-closes or hangs up while
+its reader waits for a slot is aborted, since other peers may hold the slots
+for good: it gets no reply to what it sent and the vat did not read.
 On Linux the pool is mapped with `MAP_NORESERVE`, so only the pages messages
 touch become resident, but it reserves `slots_max * message_bytes_max` bytes
 of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,

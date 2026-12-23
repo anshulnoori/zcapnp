@@ -2074,6 +2074,7 @@ fn input_ended(vat: *Vat, session: u16) void {
 /// The peer hung up while its reader waited for a free slot. Messages of
 /// every peer may hold the slots, so the wait may never end: the session
 /// ends now, and its reader stops waiting, dropping what it did not read.
+/// A peer that only half-closed loses the replies to those frames too.
 fn hung_up_starved(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     s.slot_wait_ended.store(true, .seq_cst);
