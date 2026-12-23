@@ -27,6 +27,17 @@ zig test --dep capnp -Mroot=test/conformance.zig -Mcapnp=src/capnp.zig
 # A failing RPC test can hang instead of failing: bound it.
 timeout 900 zig test --dep capnp --dep test_schema -Mroot=test/rpc.zig \
   --dep capnp -Mtest_schema=test/gen/test.capnp.zig -Mcapnp=src/capnp.zig
+# Each of these must fail to build, with the error its first line names.
+for f in test/compile_fail/*.zig; do
+  expect=$(sed -n '1s|^//! expect: ||p' "$f")
+  if zig build-obj -fno-emit-bin --dep capnp --dep test_schema -Mroot="$f" \
+    --dep capnp -Mtest_schema=test/gen/test.capnp.zig -Mcapnp=src/capnp.zig 2>"$tmp/cf"; then
+    echo "$f built" >&2
+    exit 1
+  fi
+  grep -qF "$expect" "$tmp/cf"
+done
+
 # A std.Io connection's reader and writer share std's TLS client, which a
 # peer's KeyUpdate rewrites: ThreadSanitizer sees any race between them.
 # Where zig cannot find the host's libc, as in Nix's sandbox, TSAN_FLAGS
