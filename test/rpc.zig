@@ -15906,6 +15906,24 @@ const TlsPeer = struct {
         try peer.write_sealed(&peer.out, .alert, &tls.close_notify_alert);
         try peer.writer.interface.flush();
     }
+
+    /// Writes one handshake record: `bytes[0..len]`, then TLS 1.3's zero
+    /// padding, the rest of `bytes`, after the inner content type.
+    fn write_sealed_padded(peer: *TlsPeer, len: usize, bytes: []const u8) !void {
+        const inner = peer.inner[0 .. bytes.len + 1];
+        @memcpy(inner[0..len], bytes[0..len]);
+        inner[len] = @backingInt(tls.ContentType.handshake);
+        @memcpy(inner[len + 1 ..], bytes[len..]);
+        var header: [tls.record_header_len]u8 = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, 0 };
+        std.mem.writeInt(u16, header[3..5], @intCast(inner.len + Aead.tag_length), .big);
+        const sealed = peer.sealed[0..inner.len];
+        var tag: [Aead.tag_length]u8 = undefined;
+        Aead.encrypt(sealed, &tag, inner, &header, peer.out.next(), peer.out.key);
+        const w = &peer.writer.interface;
+        try w.writeAll(&header);
+        try w.writeAll(sealed);
+        try w.writeAll(&tag);
+    }
 };
 
 /// Ends a client's TLS, and carries what is inside to and from `plain`:
@@ -16140,6 +16158,73 @@ const KeyUpdater = struct {
         _ = r.interface.discardRemaining() catch {};
     }
 };
+
+/// A TLS server that sends one sealed handshake record of `body`, then
+/// `padding` zero bytes, once the handshake is done.
+const ShortRecordServer = struct {
+    peer: TlsPeer,
+    body: []const u8,
+    padding: usize,
+
+    fn run(server: *ShortRecordServer, io: Io) void {
+        server.peer.handshake(io) catch return;
+        var inner: [8 + 32]u8 = @splat(0);
+        @memcpy(inner[0..server.body.len], server.body);
+        const peer = &server.peer;
+        peer.write_sealed_padded(server.body.len, inner[0 .. server.body.len + server.padding]) catch
+            return;
+        peer.writer.interface.flush() catch {};
+    }
+};
+
+// std 0.17.1's TLS client read a handshake record's 4-byte header without
+// checking the record held one: a server crashed the client's process.
+// The session now ends instead.
+test "a TLS server's handshake record shorter than its header ends the session" {
+    const tls_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .tls, .uring_tls } else &.{.tls};
+    const records = [_]struct { []const u8, usize }{
+        .{ &.{}, 0 },
+        .{ &.{ 4, 0 }, 0 },
+        // TLS 1.3's padding hides the body's length from the record header.
+        .{ &.{}, 32 },
+        // An empty new_session_ticket, then one byte.
+        .{ &.{ 4, 0, 0, 0, 4 }, 0 },
+    };
+    for (tls_drivers) |driver| for (records) |record| {
+        try test_tls_short_record(driver, record[0], record[1]);
+    };
+}
+
+fn test_tls_short_record(driver: Driver, body: []const u8, padding: usize) !void {
+    const io = testing.io;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    var node: Node = undefined;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const a, const b = try loopback(io);
+    var server_task: Io.Group = .init;
+    defer {
+        server_task.cancel(io);
+        b.close(io);
+    }
+    const server = try testing.allocator.create(ShortRecordServer);
+    defer testing.allocator.destroy(server);
+    server.* = .{ .peer = undefined, .body = body, .padding = padding };
+    server.peer.init(io, b);
+    try server_task.concurrent(io, ShortRecordServer.run, .{ server, io });
+    _ = try node.attach_over(io, &connections, a, TlsPeer.transport);
+    for (0..settle_rounds_max) |_| {
+        if ((try node.vat.sync(io)).sessions == 0) return;
+        try settle_pause(io);
+    }
+    return error.NotSettled;
+}
 
 // std's TLS client is not for a reader and a writer in tasks of their own:
 // reading a KeyUpdate rewrites the keys and sequence number writing uses.

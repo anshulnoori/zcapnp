@@ -5,7 +5,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
-const TlsClient = std.crypto.tls.Client;
+/// std's client, with a fix std lacks: see tls_client.zig.
+const TlsClient = @import("tls_client.zig");
 
 const websocket = @import("websocket.zig");
 const read_buffer_bytes = @import("IoDriver.zig").read_buffer_bytes;
@@ -26,10 +27,8 @@ const net_out_bytes = 64 * 1024;
 /// before it returns, on either driver: what `Transport` points to must
 /// stay valid only until then.
 pub const Transport = struct {
-    /// TLS 1.2 or 1.3, as its client (`std.crypto.tls.Client`). The std
-    /// library has no TLS server. Std 0.17.1's client panics on a record
-    /// too short for the handshake message it holds, so only connect to
-    /// a server you trust not to send one.
+    /// TLS 1.2 or 1.3, as its client (`std.crypto.tls.Client`, with a
+    /// fix: see tls_client.zig). The std library has no TLS server.
     tls: ?Tls = null,
     /// Each message travels as one binary WebSocket message.
     websocket: ?WebSocket = null,
