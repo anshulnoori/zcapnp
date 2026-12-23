@@ -72,6 +72,15 @@ pub const Options = struct {
     caps_max: u16 = 256,
     /// Capabilities in one message.
     caps_per_message_max: u16 = 64,
+    /// Message slots of the whole vat, each of `message_bytes_max`, which
+    /// sessions share: at least `sessions_max + calls_max`. Each session
+    /// keeps one slot of them to read with, so its reader never waits on
+    /// another peer while its own frames hold none. Past the rest, a call
+    /// whose results find no slot is answered `overloaded`, and readers
+    /// and tasks wait. Null is the most the sessions can hold at once,
+    /// which never runs short: see `slots_count`. The buffer reserves
+    /// `slots_max * message_bytes_max` bytes of address space.
+    slots_max: ?u32 = null,
     /// The capability a peer's `Bootstrap` gets.
     bootstrap: ?Server = null,
 };
@@ -389,6 +398,32 @@ pub const SlotStack = struct {
             if (stack.closed) return error.Closed;
             try stack.freed.wait(io, &stack.mutex);
         }
+    }
+
+    /// Waits for a free slot, or for `reserve` to be set, which this then
+    /// clears and returns `index` for.
+    pub fn take_or(stack: *SlotStack, io: Io, reserve: *std.atomic.Value(bool), index: u32) Io.Cancelable!u32 {
+        if (stack.pop()) |i| return i;
+        if (reserve.swap(false, .acquire)) return index;
+        try stack.mutex.lock(io);
+        defer stack.mutex.unlock(io);
+        // Counted before the second look, as in `take`: `wake` follows
+        // the store of `reserve`, and signals once it sees the count.
+        _ = stack.waiters.fetchAdd(1, .seq_cst);
+        defer _ = stack.waiters.fetchSub(1, .monotonic);
+        while (true) {
+            if (stack.pop()) |i| return i;
+            if (reserve.swap(false, .seq_cst)) return index;
+            try stack.freed.wait(io, &stack.mutex);
+        }
+    }
+
+    /// Wakes every take waiting, for one that waits on a reserve.
+    pub fn wake(stack: *SlotStack, io: Io) void {
+        if (stack.waiters.load(.seq_cst) == 0) return;
+        stack.mutex.lockUncancelable(io);
+        defer stack.mutex.unlock(io);
+        stack.freed.broadcast(io);
     }
 
     /// A free slot if one is free now.
@@ -846,6 +881,10 @@ const Session = struct {
     parked: List = .{},
     /// Holds the std.Io reader back: see `ReadGate`.
     gate: ReadGate = .{},
+    /// Whether the session's own read slot is free: see `read_slot_try`.
+    /// It stays the session's while held, past a close, so a later session
+    /// here gets it back once it is freed.
+    reserve_free: std.atomic.Value(bool) = .init(true),
     /// The peer hung up, as a held-back driver saw: see `Vat.hung_up`.
     peer_hung_up: bool = false,
     /// The driver reads no more: see `Vat.input_ended`.
@@ -1147,6 +1186,7 @@ arena: std.heap.ArenaAllocator,
 /// the results) and one per other answer kept for its `Finish` (the
 /// results), the shared ones; and one per call for local calls.
 pub fn slots_count(o: Options) u32 {
+    if (o.slots_max) |count| return count;
     const n: u64 = o.sessions_max;
     const c: u64 = o.calls_max;
     return index_count(n * (5 * c + read_ahead_max(o) + 2) + answers_shared_max(o) + c);
@@ -1298,7 +1338,9 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         options.sessions_max > 0 and options.sessions_max < orphan_owner and
         options.calls_max > 0 and options.caps_max > 0 and
         // A bootstrap's results carry one.
-        options.caps_per_message_max > 0;
+        options.caps_per_message_max > 0 and
+        // A read slot for each session, and local calls' share.
+        slots_count(options) >= @as(u64, options.sessions_max) + options.calls_max;
     if (!valid) @panic("rpc.Options out of range: see Vat.Options");
     if (!options_fit(options)) return error.OutOfMemory;
     vat.* = .{
@@ -1392,8 +1434,9 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
         };
     }
     vat.slots_free = .{ .below = try a.alloc(u32, count) };
-    // Taken from the top, so slot 0 first.
-    var i = count;
+    // Taken from the top, so slot 0 first. The last `sessions_max` are the
+    // sessions' read slots: see `read_slot_try`.
+    var i = count - o.sessions_max;
     while (i > 0) {
         i -= 1;
         vat.slots_free.put(vat.io, i);
@@ -1833,6 +1876,47 @@ pub fn try_take_big(vat: *Vat) ?u32 {
     return vat.slots_free.try_take(vat.io);
 }
 
+/// A slot for a driver to read a frame of `session` into, if one is free
+/// now: from the vat's free slots, or the session's own. Actor only.
+pub fn read_slot_try(vat: *Vat, session: u16) ?u32 {
+    return vat.try_take_big() orelse vat.reserve_take(session);
+}
+
+/// Waits for a slot to read a frame of `session` into: from the vat's free
+/// slots, or the session's own once it is free. Any task.
+pub fn read_slot_take(vat: *Vat, io: Io, session: u16) Io.Cancelable!u32 {
+    const s = &vat.sessions[session];
+    return vat.slots_free.take_or(io, &s.reserve_free, vat.reserve_slot(session));
+}
+
+/// A driver gives back a free slot it took to read into and did not use.
+pub fn slot_give(vat: *Vat, io: Io, index: u32) void {
+    if (vat.slot_reserved(index)) return vat.reserve_put(io, index);
+    vat.slots_free.put(io, index);
+}
+
+fn reserve_slot(vat: *const Vat, session: u16) u32 {
+    return @intCast(vat.slots.len - vat.options.sessions_max + session);
+}
+
+fn slot_reserved(vat: *const Vat, index: u32) bool {
+    return index >= vat.slots.len - vat.options.sessions_max;
+}
+
+fn reserve_take(vat: *Vat, session: u16) ?u32 {
+    const s = &vat.sessions[session];
+    if (!s.reserve_free.swap(false, .acquire)) return null;
+    return vat.reserve_slot(session);
+}
+
+/// A session's read slot is free again: a reader waiting on it goes on.
+fn reserve_put(vat: *Vat, io: Io, index: u32) void {
+    const session: u16 = @intCast(index - (vat.slots.len - vat.options.sessions_max));
+    const before = vat.sessions[session].reserve_free.swap(true, .seq_cst);
+    assert(!before);
+    vat.slots_free.wake(io);
+}
+
 /// Hands the slots the actor holds free to every task. Actor only, after
 /// each batch of commands.
 pub fn slots_spill(vat: *Vat) void {
@@ -1926,6 +2010,7 @@ fn slot_free(vat: *Vat, index: u32) void {
     assert(slot.refs == 0 and !slot.writing);
     assert(slot.caps.count == 0);
     slot.state = .free;
+    if (vat.slot_reserved(index)) return vat.reserve_put(vat.io, index);
     if (vat.slots_cached == slots_cache_max) vat.slots_spill();
     vat.slots_cache[vat.slots_cached] = index;
     vat.slots_cached += 1;

@@ -512,7 +512,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
 fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
     const vat = driver.vat;
     if (c.read_slot == none) {
-        c.read_slot = take_slot(vat) orelse return; // Retried next turn.
+        c.read_slot = vat.read_slot_try(session) orelse return; // Retried next turn.
         c.read_bytes = 0;
     }
     const bytes = vat.slot_bytes(c.read_slot);
@@ -525,10 +525,6 @@ fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16
         _ = try ring.read(user_data(.read, session), c.fd, .{ .buffer = free }, 0);
     }
     c.reading = true;
-}
-
-fn take_slot(vat: *Vat) ?u32 {
-    return vat.try_take_big();
 }
 
 /// Gathers the frames waiting in the outbox into one write. After a write
@@ -774,7 +770,7 @@ fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
             c.held_back = true;
             return;
         }
-        const next = take_slot(vat) orelse return; // Retried next turn.
+        const next = vat.read_slot_try(session) orelse return; // Retried next turn.
         const held = vat.slots[c.tail_slot].bytes[c.tail_start..][0..c.tail_bytes];
         const size = (vat.frame_bytes(held) catch null) orelse held.len;
         if (size < held.len) {
@@ -812,7 +808,7 @@ fn refuse(driver: *UringDriver, c: *Connection, command: Vat.Command) void {
 
 fn release_read_slot(driver: *UringDriver, c: *Connection) void {
     if (c.read_slot == none) return;
-    driver.vat.slots_free.put(driver.vat.io, c.read_slot);
+    driver.vat.slot_give(driver.vat.io, c.read_slot);
     c.read_slot = none;
     c.read_bytes = 0;
 }
@@ -929,7 +925,8 @@ fn decrypt(link: *Link) !void {
 /// to retry on a later turn.
 fn message_slot(driver: *UringDriver, c: *Connection) ?[]u8 {
     if (c.read_slot == none) {
-        c.read_slot = take_slot(driver.vat) orelse {
+        const session: u16 = @intCast(c - driver.connections.ptr);
+        c.read_slot = driver.vat.read_slot_try(session) orelse {
             c.starved = true;
             return null;
         };

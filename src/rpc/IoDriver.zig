@@ -215,7 +215,7 @@ fn read_loop(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!void {
         // and while far ahead of the actor.
         const go = try vat.read_wait(io, session, false);
         if (!go and !try read_held(vat, io, session, link)) return;
-        const slot = vat.slots_free.take(io) catch |err| {
+        const slot = vat.read_slot_take(io, session) catch |err| {
             vat.read_unpost(session);
             switch (err) {
                 error.Canceled => return error.Canceled,
@@ -224,7 +224,7 @@ fn read_loop(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!void {
         };
         read_frame(vat, io, link, slot) catch |err| {
             vat.read_unpost(session);
-            vat.slots_free.put(io, slot);
+            vat.slot_give(io, slot);
             if (link.canceled(err)) return error.Canceled;
             if (err == error.Refused) vat.post_uncancelable(io, .{ .refused = session });
             if (err == error.Text) vat.post_uncancelable(io, .{ .refused_text = session });
@@ -232,7 +232,7 @@ fn read_loop(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!void {
         };
         vat.post(io, .{ .frame = .{ .session = session, .slot = slot } }) catch |err| {
             vat.read_unpost(session);
-            vat.slots_free.put(io, slot);
+            vat.slot_give(io, slot);
             if (err == error.Canceled) return error.Canceled;
             return;
         };

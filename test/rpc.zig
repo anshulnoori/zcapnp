@@ -6832,6 +6832,19 @@ test "a peer cannot lift another peer's embargo" {
     for (drivers) |driver| try test_foreign_receiver_loopback(driver);
 }
 
+/// Free slots: on the free stack, in the actor's cache, and the sessions'
+/// own read slots. `Usage.slots` cannot see a slot a driver took from the
+/// free stack and never put back. The vat must be idle.
+fn free_slots(io: Io, vat: *rpc.Vat) !usize {
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    var free = taken.items.len + vat.slots_cached;
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    for (vat.sessions) |*s| free += @intFromBool(s.reserve_free.load(.acquire));
+    return free;
+}
+
 /// D02 and the fuzzer's leak check: every slot is free once a connection
 /// that sent a refused frame is gone. `Usage.slots` cannot see a slot a
 /// driver took from the free stack and never put back.
@@ -6848,12 +6861,7 @@ fn test_refused_frame_frees_its_slot(driver: Driver) !void {
     while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
     const u = try vat.sync(io);
     try testing.expectEqual(0, u.slots);
-    var taken: std.ArrayList(u32) = .empty;
-    defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
-    const free = taken.items.len + vat.slots_cached;
-    for (taken.items) |s| vat.slots_free.put(io, s);
-    try testing.expectEqual(vat.slots.len, free);
+    try testing.expectEqual(vat.slots.len, try free_slots(io, vat));
 }
 
 test "a refused frame's slot goes back" {
@@ -6964,12 +6972,7 @@ fn test_failed_write_frees_slots(driver: Driver) !void {
     client.raw.release(io);
     const u = try vat.sync(io);
     try testing.expectEqual(0, u.slots);
-    var taken: std.ArrayList(u32) = .empty;
-    defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
-    const free = taken.items.len + vat.slots_cached;
-    for (taken.items) |s| vat.slots_free.put(io, s);
-    try testing.expectEqual(vat.slots.len, free);
+    try testing.expectEqual(vat.slots.len, try free_slots(io, vat));
 }
 
 test "failed writes give their slots back" {
