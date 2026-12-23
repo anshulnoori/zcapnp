@@ -167,7 +167,10 @@ Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
 does: a server method is known by a thread-local. On Linux, `rpc.UringDriver` runs the actor and every
 connection on one io_uring: reads land in registered message buffers and are
 parsed in place, and writes go out in batches. When the buffers exceed the
-memory-lock limit or 1 GiB, it falls back to plain reads and writes.
+memory-lock limit or 1 GiB, it falls back to plain reads and writes. The
+std.Io driver's threads cost about 0.5 MiB of resident memory per session in
+stacks, 6.7 GB at 10,000 sessions against 1.6 GB in all on io_uring, so a
+server with that many sessions should run on io_uring.
 
 Message buffers come from one pool of `slots_max` slots of
 `message_bytes_max` bytes each, which all sessions share. Left null, it is
@@ -179,6 +182,12 @@ back. Past the rest, a call whose results find no slot is answered
 `overloaded`, and readers wait. A peer that half-closes or hangs up while
 its reader waits for a slot is aborted, since other peers may hold the slots
 for good: it gets no reply to what it sent and the vat did not read.
+`slots_min` is a floor that keeps sessions from stalling each other, not a
+size to run at: at the floor, `2 * calls_max` peers that each keep one answer
+waiting for its `Finish` hold every shared slot, and every other caller gets
+`overloaded`. Give a server headroom: with `2 * sessions_max + 2 * calls_max`
+slots at 10,000 sessions, a peer that never read or never sent `Finish` cost
+io_uring nothing measurable and std.Io 11 to 19% of its call rate.
 On Linux the pool is mapped with `MAP_NORESERVE`, so only the pages messages
 touch become resident, but it reserves `slots_max * message_bytes_max` bytes
 of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,
