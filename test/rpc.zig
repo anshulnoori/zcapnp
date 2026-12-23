@@ -6015,6 +6015,73 @@ test "answers of one peer leave others their own" {
     for (drivers) |driver| try test_answers_of_one_peer_leave_others_their_own(driver);
 }
 
+/// Whether the `Return` for `answer` carries results, or else an
+/// `overloaded` exception.
+fn next_return_has_results(raw: *Raw, answer: u32) !bool {
+    var reply = try raw.next_return(answer);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    if (ret.which() == .results) return true;
+    try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+    const e = try ret.get_exception();
+    try testing.expectEqual(rpc.wire.Exception.Type.overloaded, e.get_type());
+    return false;
+}
+
+/// With the shared slots held by one peer's results, another peer's calls
+/// are answered `overloaded`, its reader still reads its `Finish`es with
+/// the slot it keeps, and neither session aborts.
+fn test_starved_peer_reads_and_is_refused(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.slots_max = options.sessions_max + options.calls_max;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    // Results stay until their `Finish`, each in a slot.
+    var question: u32 = 1;
+    while (question <= options.calls_max) : (question += 1) {
+        try r.call(io, .{
+            .question = question,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        if (!try next_return_has_results(&r.raw, question)) break;
+    }
+    try testing.expect(question <= options.calls_max);
+    // The first peer's frames took the shared slot left: hold it, so only
+    // its results' do.
+    const vat = &r.raw.node.vat;
+    _ = try vat.sync(io);
+    while (@atomicLoad(u32, &vat.slots_cached, .monotonic) > 0) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    defer for (taken.items) |s| vat.slots_free.put(io, s);
+    const b = try r.second(io);
+    defer r.second_end(io, b);
+    for (0..3) |i| {
+        const id: u32 = @intCast(i);
+        try b.send_bootstrap(io, id);
+        try testing.expect(!try next_return_has_results(b, id));
+        try b.send_finish(io, id, true);
+    }
+    try testing.expectEqual(2, (try vat.sync(io)).sessions);
+    // A `Finish` frees a slot of the first peer's results.
+    try r.raw.send_finish(io, 1, true);
+    try b.send_bootstrap(io, 3);
+    try testing.expect(try next_return_has_results(b, 3));
+    try testing.expectEqual(2, (try vat.sync(io)).sessions);
+}
+
+test "a starved peer still reads, and its calls are refused, not its session" {
+    for (drivers) |driver| try test_starved_peer_reads_and_is_refused(driver);
+}
+
 /// A reader whose session's own slot holds a frame takes a shared slot only
 /// once its peer sends: one idle on the connection holds none.
 fn test_idle_reader_holds_no_shared_slot(driver: Driver) !void {
