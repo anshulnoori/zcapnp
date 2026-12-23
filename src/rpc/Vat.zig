@@ -5029,7 +5029,16 @@ fn answer_client(
         ) }) orelse return error.Overloaded;
         return vat.client_handle(c);
     };
-    const ops = try vat.read_ops(pa);
+    // `rpc.c++` follows a transform of any length into the results; this
+    // vat keeps `pipeline_ops_max` ops, and a longer one gets a capability
+    // as broken as one past the results would be.
+    const ops = try vat.read_ops(pa) orelse {
+        const c = vat.client_new_for(session, .{ .broken = .init(
+            .failed,
+            "pipeline path too long",
+        ) }) orelse return error.Overloaded;
+        return vat.client_handle(c);
+    };
     const p = vat.tail_end(answer);
     vat.promise_ref(p);
     const c = vat.client_new_for(session, .{ .pipeline = .{ .promise = p, .ops = ops } }) orelse {
@@ -5041,21 +5050,27 @@ fn answer_client(
     return vat.client_handle(c);
 }
 
-fn read_ops(vat: *Vat, pa: wire.PromisedAnswer.Reader) (Error || Violation)!Ops {
+/// A transform's ops, or null past `pipeline_ops_max` of them. An unknown op
+/// breaks the protocol, as in `rpc.c++`, wherever it is.
+fn read_ops(vat: *Vat, pa: wire.PromisedAnswer.Reader) (Error || Violation)!?Ops {
     var ops: Ops = .{};
+    var too_long = false;
     const transform = try pa.get_transform();
     for (0..transform.len()) |i| {
         const op = transform.get(@intCast(i));
         switch (op.which()) {
             .noop => {},
             .get_pointer_field => {
-                if (ops.count == pipeline_ops_max) return vat.violate("pipeline path too long");
-                ops.push(op.get_get_pointer_field());
+                if (ops.count == pipeline_ops_max) {
+                    too_long = true;
+                } else {
+                    ops.push(op.get_get_pointer_field());
+                }
             },
             _ => return vat.violate("unknown pipeline op"),
         }
     }
-    return ops;
+    return if (too_long) null else ops;
 }
 
 /// A client for a capability the peer hosts, sharing one import per id.

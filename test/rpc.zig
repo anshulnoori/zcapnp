@@ -6672,7 +6672,10 @@ fn test_pipeline_path_too_long(driver: Driver) !void {
     var raw: Raw = undefined;
     try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
     defer raw.deinit(io);
-    _ = try raw.bootstrap_export(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const boot = try raw.bootstrap_export(io);
     var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const call = try (try msg.init_root(rpc.wire.Message)).init_call();
@@ -6684,10 +6687,24 @@ fn test_pipeline_path_too_long(driver: Driver) !void {
     for (0..ops.len()) |i| ops.get(@intCast(i)).set_get_pointer_field(0);
     _ = try call.init_params();
     try raw.send_message(io, &msg);
-    try raw.expect_violation(io, 9);
+    // As `rpc.c++`, which follows any path: the call fails, the session
+    // stays.
+    var ret = try raw.next_return(1);
+    defer ret.deinit();
+    const root = try ret.get_root(rpc.wire.Message);
+    try testing.expectEqual(.exception, (try root.get_return()).which());
+    try raw.send_finish(io, 1, false);
+    try raw.send_call(io, &minter, .{
+        .question = 2,
+        .target = boot,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    var next = try raw.next_return(2);
+    next.deinit();
 }
 
-test "a promised answer past pipeline_ops_max aborts" {
+test "a promised answer past pipeline_ops_max fails the call, as C++" {
     for (drivers) |driver| try test_pipeline_path_too_long(driver);
 }
 
