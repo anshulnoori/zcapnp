@@ -6132,6 +6132,49 @@ test "a starved peer still reads, and its calls are refused, not its session" {
     for (drivers) |driver| try test_starved_peer_reads_and_is_refused(driver);
 }
 
+/// With no shared slot free, frames that come in one read after a refused
+/// `Bootstrap` are read from the session's own slot once the `Bootstrap` is
+/// done with it: the io_uring driver would otherwise wait for a slot to
+/// move them to, which only their `Finish` could free.
+fn test_frames_after_one_read_with_no_slot(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    const vat = &r.raw.node.vat;
+    _ = try vat.sync(io);
+    while (@atomicLoad(u32, &vat.slots_cached, .monotonic) > 0) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    defer for (taken.items) |s| vat.slots_free.put(io, s);
+    const b = try r.second(io);
+    defer r.second_end(io, b);
+    var buffer: [4096]u8 = undefined;
+    var w = b.stream.writer(io, &buffer);
+    for ([_]u32{ 0, 1 }) |id| {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(id);
+        try capnp.write_message(&w.interface, &msg);
+        if (id == 1) break;
+        var finish: capnp.MessageBuilder = try .init(testing.allocator);
+        defer finish.deinit();
+        const f = try (try finish.init_root(rpc.wire.Message)).init_finish();
+        f.set_question_id(id);
+        try capnp.write_message(&w.interface, &finish);
+    }
+    try w.interface.flush();
+    try testing.expect(!try next_return_has_results(b, 0));
+    try testing.expect(!try next_return_has_results(b, 1));
+}
+
+test "frames read together after a refused call go with no slot free" {
+    for (drivers) |driver| try test_frames_after_one_read_with_no_slot(driver);
+}
+
 /// A reader whose session's own slot holds a frame takes a shared slot only
 /// once its peer sends: one idle on the connection holds none.
 fn test_idle_reader_holds_no_shared_slot(driver: Driver) !void {

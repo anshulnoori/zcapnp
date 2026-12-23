@@ -900,7 +900,18 @@ fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
             return;
         }
         const next = vat.read_slot_try(session) orelse {
-            c.starved = true; // Retried next turn.
+            if (vat.slot_reclaim(c.tail_slot)) {
+                // The rest moves to the start of its own slot instead.
+                const bytes = vat.slot_bytes(c.tail_slot);
+                std.mem.copyForwards(u8, bytes, bytes[c.tail_start..][0..c.tail_bytes]);
+                driver.moved_bytes += c.tail_bytes;
+                c.read_slot = c.tail_slot;
+                c.read_bytes = c.tail_bytes;
+                c.tail_slot = none;
+                c.tail_bytes = 0;
+                return driver.deliver_frames(c, session);
+            }
+            c.starved = true; // Retried next turn, or once the frame lets go.
             return;
         };
         const held = vat.slots[c.tail_slot].bytes[c.tail_start..][0..c.tail_bytes];

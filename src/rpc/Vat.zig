@@ -1409,8 +1409,9 @@ slot_parks: u32 = 0,
 /// the io_uring driver turns it on and takes from it.
 touched: SessionSet = undefined,
 touch_enabled: bool = false,
-/// Slots freed on the actor, over the vat's life: a driver retries the
-/// connections that found none once it changes. Wraps.
+/// Slots freed on the actor, or let go by the frame a driver holds one
+/// for, over the vat's life: a driver retries the connections that found
+/// none once it changes. Wraps.
 slots_freed: u32 = 0,
 /// The vat got `shutdown`: calls to local servers and promises fail.
 /// Atomic where `stream_keep` reads it, from an attaching task.
@@ -2457,7 +2458,10 @@ fn slot_unref(vat: *Vat, index: u32) void {
     slot.refs -= 1;
     if (slot.refs == 0) {
         vat.release_caps(index);
-        if (!slot.writing) vat.slot_free(index);
+        if (!slot.writing) return vat.slot_free(index);
+        // A driver holding it for the frames after this one may take it
+        // back: see `slot_reclaim`.
+        vat.slots_freed +%= 1;
     }
 }
 
@@ -2542,6 +2546,22 @@ pub fn slot_hold(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.state == .free and !slot.writing);
     slot.writing = true;
+}
+
+/// Takes back a slot `slot_hold` held, once the frame read into it is done
+/// with it, for the driver to read on in: true then, and the slot is the
+/// driver's again, as from `read_slot_try`. With no other slot free, the
+/// frames after one would otherwise wait for a slot that only reading them
+/// could free, such as the `Finish` of an answer that holds the last one.
+/// Actor only.
+pub fn slot_reclaim(vat: *Vat, index: u32) bool {
+    const slot = &vat.slots[index];
+    assert(slot.writing);
+    if (slot.refs > 0) return false;
+    assert(slot.caps.count == 0);
+    slot.writing = false;
+    slot.state = .free;
+    return true;
 }
 
 /// The buffer of a slot, for a driver reading a frame into it.
