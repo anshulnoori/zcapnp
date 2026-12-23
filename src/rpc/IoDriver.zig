@@ -29,13 +29,23 @@ pub const read_buffer_bytes = 16 * 1024;
 /// canceled. Run it in its own task, on the vat's `io`.
 pub fn run(vat: *Vat) Io.Cancelable!void {
     const io = vat.io;
+    // Methods and release hooks run on the actor and must not wait: a
+    // cancelation of the actor they met would be spent there. Only the
+    // inbox wait takes it.
+    const outer = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(outer);
     var batch: [64]Vat.Command = undefined;
     // An event loop: it ends only through cancelation or `shutdown`.
     while (true) {
         // While methods' posts wait in `later`, the inbox gets a turn
         // without waiting.
         const min: usize = @intFromBool(vat.later_count == 0);
-        const n = vat.inbox.get(io, &batch, min) catch |err| switch (err) {
+        const got = got: {
+            _ = io.swapCancelProtection(outer);
+            defer _ = io.swapCancelProtection(.blocked);
+            break :got vat.inbox.get(io, &batch, min);
+        };
+        const n = got catch |err| switch (err) {
             // After the close, nothing posts to `later`: one pass drains it.
             error.Closed => {
                 vat.apply_later();

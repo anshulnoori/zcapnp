@@ -7664,6 +7664,48 @@ fn test_pool_wait_at_shutdown(driver: Driver, pool: Pool) !void {
     for (requests.items) |*r| r.deinit(io);
 }
 
+/// Sleeps in `foo`, a cancelation point of the task it runs on, and
+/// swallows a cancelation it meets there.
+const SleepFoo = struct {
+    io: Io,
+    started: std.atomic.Value(bool) = .init(false),
+
+    pub const partial = true;
+
+    pub fn foo(self: *SleepFoo, _: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        self.started.store(true, .release);
+        self.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    }
+};
+
+fn cancel_actor(io: Io, actor: *Io.Future(Io.Cancelable!void), done: *std.atomic.Value(bool)) void {
+    actor.cancel(io) catch {};
+    done.store(true, .release);
+}
+
+// Canceling the std.Io actor stops it even when a method was running: the
+// method does not spend the actor's cancelation.
+test "canceling the std.Io actor during a method stops it" {
+    const io = testing.io;
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, Pair.options);
+    defer vat.deinit();
+    var actor = try io.concurrent(rpc.IoDriver.run, .{&vat});
+    var impl: SleepFoo = .{ .io = io };
+    const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    var promise = try send_now(try client.foo(io), io);
+    while (!impl.started.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    var done: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, cancel_actor, .{ io, &actor, &done });
+    const stopped = try done_soon(io, &done);
+    // Otherwise only a shutdown ends the actor.
+    if (!stopped) rpc.IoDriver.shutdown(&vat, io);
+    thread.join();
+    promise.deinit(io);
+    client.raw.release(io);
+    try testing.expect(stopped);
+}
+
 test "a task waiting for a free promise or slot fails Closed at shutdown" {
     for (drivers) |driver| {
         try test_pool_wait_at_shutdown(driver, .promises);

@@ -300,6 +300,10 @@ pub fn run(driver: *UringDriver) !void {
     var ring = try init_ring();
     defer ring.deinit();
     const vat = driver.vat;
+    // The loop waits on the ring, never through `Io`: a method or release
+    // hook must not spend a cancelation of this thread either.
+    const outer = vat.io.swapCancelProtection(.blocked);
+    defer _ = vat.io.swapCancelProtection(outer);
     driver.registered = blk: {
         // The kernel faults in every page before it checks the limit, so a
         // registration bound to fail would leave all of them resident.

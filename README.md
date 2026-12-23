@@ -123,9 +123,10 @@ A `Vat` holds every table, message buffer, and client, allocated once at
 no locks; any task can hold clients, send requests, and wait on promises.
 Server methods run on the actor and must not wait: one that needs another
 call's result calls `defer_return()` and finishes from a task. A wait inside
-a method panics. A method may send calls, but only the actor frees message
-slots and promises, so a send there fails with `error.Overloaded` once none
-is free instead of waiting.
+a method panics, and methods run with cancelation blocked, so canceling the
+actor takes effect once the method returns. A method may send calls, but
+only the actor frees message slots and promises, so a send there fails with
+`error.Overloaded` once none is free instead of waiting.
 `send`, `send_stream` and `tail_call` take a `*Request` and spend it: a
 `deinit` after them does nothing, and a second send is a bug that safe
 builds catch.
