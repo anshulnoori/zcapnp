@@ -161,7 +161,9 @@ pub const Server = struct {
     /// as a C++ server overrides each overload.
     /// A `pub fn release(self: *Impl) void`, or `*const Impl`, runs once the
     /// last client is released; a schema method named `release` or
-    /// `partial` is a method, not the hook or the flag.
+    /// `partial` is a method, not the hook or the flag. Methods and the hook
+    /// must be `pub`: `Server.of` cannot see the rest, so a hook that is
+    /// not never runs.
     pub fn of(comptime Interface: type, impl: anytype) Server {
         const Impl = @typeInfo(@TypeOf(impl)).pointer.child;
         const S = struct {
@@ -248,7 +250,7 @@ fn check_impl(comptime Interface: type, comptime Impl: type) void {
         if (!@hasDecl(Impl, M.name)) {
             if (partial) continue;
             @compileError(@typeName(Impl) ++ " lacks method `" ++ M.name ++ "` of " ++
-                @typeName(I) ++ "; add it, or declare `pub const partial = true;`");
+                @typeName(I) ++ " (is it `pub`?); add it, or declare `pub const partial = true;`");
         }
         if (serves(Impl, M)) continue;
         if (serves_other(Interface, Impl, M)) {
@@ -257,8 +259,9 @@ fn check_impl(comptime Interface: type, comptime Impl: type) void {
                 M.name ++ "`, not " ++ @typeName(I) ++
                 "'s; serve it too, or declare `pub const partial = true;`");
         }
-        const Expected = fn (*Impl, Call(M)) Error!void;
-        @compileError(@typeName(Impl) ++ "." ++ M.name ++ " must be " ++ @typeName(Expected));
+        // `Error`'s whole set, spelled out, would be hundreds of characters.
+        @compileError(@typeName(Impl) ++ "." ++ M.name ++ " must be fn (*" ++ @typeName(Impl) ++
+            ", rpc.Call(" ++ @typeName(M) ++ ")) rpc.Error!void");
     };
 }
 

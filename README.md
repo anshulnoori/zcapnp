@@ -98,7 +98,8 @@ method per call that starts a request, and `Calculator.Methods`, which a
 server implements. `rpc.Server.of(Calculator, &impl)` builds the dispatch at
 compile time from `impl`'s methods, named as each interface's client names
 them; a missing method is a compile error unless `impl` declares
-`pub const partial = true`.
+`pub const partial = true`. Methods, and a `release` hook, must be `pub`:
+`Server.of` does not see the others.
 Capability fields read and write as clients, and every results struct has a
 `Pipeline` for calls on capabilities it will hold.
 
@@ -228,7 +229,8 @@ has no TLS server, so terminate TLS in front of a Zig server. Both together
 give WebSocket over TLS. On either driver, `attach_over` runs the
 handshakes in the task that calls it and returns once they end, so what the
 transport points to need stay valid only until then, and a failed handshake
-returns `error.Disconnected` and leaves the stream to the caller. A server
+returns `error.Disconnected` (or `error.Canceled`, if the task was canceled)
+and leaves the stream to the caller. A server
 therefore attaches each accepted connection from a task of its own, or one
 slow client's handshake holds back the accepts after it. The io_uring loop
 then decrypts and unframes what it reads into message buffers.
