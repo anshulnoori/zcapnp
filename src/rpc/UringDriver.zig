@@ -315,6 +315,7 @@ pub fn run(driver: *UringDriver) !void {
         ring.register_buffers(&.{iovec}) catch break :blk false;
         break :blk true;
     };
+    vat.counted.buffers_registered = driver.registered;
     var cqes: [ring_entries]linux.io_uring_cqe = undefined;
     // An event loop: it ends when the inbox closed and the last connection
     // with it.

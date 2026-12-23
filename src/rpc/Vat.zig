@@ -83,6 +83,85 @@ pub const Options = struct {
     slots_max: ?u32 = null,
     /// The capability a peer's `Bootstrap` gets.
     bootstrap: ?Server = null,
+    /// Told on the actor when a session opens, aborts, and closes. Like a
+    /// server method, it must not block or wait for the vat.
+    on_session: ?SessionHook = null,
+};
+
+/// Which side of a session sent its `Abort`.
+pub const Side = enum { local, remote };
+
+/// What `Options.on_session` is told. A session that aborts closes later,
+/// once its driver is done.
+pub const SessionEvent = struct {
+    session: u16,
+    event: enum { open, abort, close },
+    side: Side = .local,
+    /// The `Abort`'s exception.
+    reason: ?*const Failure = null,
+};
+
+pub const SessionHook = struct {
+    context: *anyopaque,
+    call: *const fn (context: *anyopaque, event: SessionEvent) void,
+};
+
+/// What `Vat.metrics` reports. Counters run over the vat's life; the rest
+/// is as of the snapshot.
+pub const Metrics = struct {
+    sessions_accepted: u64 = 0,
+    /// Sessions `attach_or_refuse` refused, every one being taken.
+    sessions_refused: u64 = 0,
+    /// Sessions that ended with an `Abort`, by the side that sent it and
+    /// its kind: see `aborted`.
+    aborts: [2][4]u64 = @splat(@splat(0)),
+    /// Calls of peers answered `overloaded`.
+    calls_overloaded: u64 = 0,
+    /// The io_uring driver registered the slots' buffer with the kernel.
+    /// Always false on the std.Io driver.
+    buffers_registered: bool = false,
+    slots_in_use: u32 = 0,
+    sessions_open: u32 = 0,
+    /// This vat's calls to peers that have not returned.
+    questions_in_flight: u32 = 0,
+    /// Peers' calls that have not returned, and those returned that wait
+    /// for their `Finish`.
+    answers_in_flight: u32 = 0,
+    answers_held: u32 = 0,
+    /// Frames queued for peers and not yet written, over all sessions, and
+    /// for the session with the most bytes queued.
+    queued_bytes: u64 = 0,
+    queued_messages: u64 = 0,
+    busiest_queued_bytes: u64 = 0,
+    busiest_queued_messages: u64 = 0,
+
+    /// Sessions aborted by `side` with an exception of `kind`: one the
+    /// protocol does not name counts as `failed`.
+    pub fn aborted(m: *const Metrics, side: Side, kind: wire.Exception.Type) u64 {
+        return m.aborts[@backingInt(side)][kind_index(kind)];
+    }
+
+    fn count_abort(m: *Metrics, side: Side, kind: wire.Exception.Type) void {
+        m.aborts[@backingInt(side)][kind_index(kind)] += 1;
+    }
+
+    fn kind_index(kind: wire.Exception.Type) usize {
+        return switch (kind) {
+            .failed, .overloaded, .disconnected, .unimplemented => @backingInt(kind),
+            _ => 0,
+        };
+    }
+};
+
+/// What `Vat.session_usage` reports: frames read from the peer and queued
+/// for it over the session's life, and those queued and not yet written.
+pub const SessionUsage = struct {
+    bytes_in: u64 = 0,
+    messages_in: u64 = 0,
+    bytes_out: u64 = 0,
+    messages_out: u64 = 0,
+    queued_bytes: u64 = 0,
+    queued_messages: u64 = 0,
 };
 
 /// Hashes ids with a secret seed: with a known one, a peer could pick ids
@@ -952,6 +1031,8 @@ const Session = struct {
     /// It stays the session's while held, past a close, so a later session
     /// here gets it back once it is freed.
     reserve_free: std.atomic.Value(bool) = .init(true),
+    /// See `Vat.session_usage`. Actor only.
+    usage: SessionUsage = .{},
     /// The peer hung up while its reader waited for a slot: the reader
     /// waits no more. See `hung_up_starved`.
     slot_wait_ended: std.atomic.Value(bool) = .init(false),
@@ -1114,6 +1195,10 @@ pub const Command = union(enum) {
     shutdown,
     /// Fill in the usage and wake its task: see `sync`.
     sync: *Sync,
+    /// Fill in the metrics and wake its task: see `metrics`.
+    metrics: *Snapshot(Metrics),
+    /// Fill in a session's usage and wake its task: see `session_usage`.
+    session_usage: *Snapshot(SessionUsage),
     /// A promise made by `promise_client` resolves to `to`. Carries a
     /// reference to each.
     resolve: struct { node: Client, to: Client },
@@ -1149,6 +1234,14 @@ const Sync = struct {
     usage: Usage = .{},
     event: Io.Event = .unset,
 };
+
+fn Snapshot(comptime T: type) type {
+    return struct {
+        session: u16 = 0,
+        value: T = .{},
+        event: Io.Event = .unset,
+    };
+}
 
 allocator: Allocator,
 io: Io,
@@ -1230,6 +1323,10 @@ reflections: u32 = 0,
 /// Frames queued for every peer, and frames handled from them.
 frames_sent: u64 = 0,
 frames_received: u64 = 0,
+/// The counters `metrics` reports. Actor only.
+counted: Metrics = .{},
+/// Sessions `session_try_take` refused. Any task.
+sessions_refused: std.atomic.Value(u64) = .init(0),
 /// Deferred calls not finished yet: see `Usage.deferred`.
 deferred: u32 = 0,
 /// Answers sessions keep beyond `calls_max` each: see `answers_shared_max`.
@@ -1598,6 +1695,7 @@ fn reset_session(s: *Session) void {
     s.stream = null;
     s.peer_hung_up = false;
     s.slot_wait_ended.store(false, .monotonic);
+    s.usage = .{};
     s.input_ended = false;
     assert(s.parked.is_empty());
     assert(!s.parked_for_slot);
@@ -1765,6 +1863,8 @@ pub fn apply(vat: *Vat, command: Command) void {
         .closed => |session| vat.free_session(session),
         .shutdown => vat.shutdown(),
         .sync => |barrier| vat.count_usage(barrier),
+        .metrics => |barrier| vat.count_metrics(barrier),
+        .session_usage => |barrier| vat.count_session_usage(barrier),
         .resolve => |r| vat.resolve_local(r.node, r.to),
         .probe => |probe| vat.deliver(@intCast(vat.slots.len + probe)),
         .probe_cancel => |h| vat.cancel_probe(h),
@@ -1902,6 +2002,72 @@ pub fn sync(vat: *Vat, io: Io) Error!Usage {
         return err;
     };
     return s.usage;
+}
+
+/// The vat's counters and gauges, read through a barrier like `sync`'s.
+pub fn metrics(vat: *Vat, io: Io) Error!Metrics {
+    var s: Snapshot(Metrics) = .{};
+    return vat.snapshot(io, Metrics, &s, .{ .metrics = &s });
+}
+
+/// What `session` has read and queued, read through a barrier like
+/// `sync`'s.
+pub fn session_usage(vat: *Vat, io: Io, session: u16) Error!SessionUsage {
+    assert(session < vat.sessions.len);
+    var s: Snapshot(SessionUsage) = .{ .session = session };
+    return vat.snapshot(io, SessionUsage, &s, .{ .session_usage = &s });
+}
+
+fn snapshot(vat: *Vat, io: Io, comptime T: type, s: *Snapshot(T), command: Command) Error!T {
+    if (vat.in_method()) {
+        @panic("a server method waits for a snapshot: only the actor running it could end it");
+    }
+    try vat.post(io, command);
+    // As in `sync`.
+    s.event.wait(io) catch |err| {
+        s.event.waitUncancelable(io);
+        return err;
+    };
+    return s.value;
+}
+
+fn count_metrics(vat: *Vat, barrier: *Snapshot(Metrics)) void {
+    const m = &barrier.value;
+    m.* = vat.counted;
+    m.sessions_refused = vat.sessions_refused.load(.monotonic);
+    for (vat.sessions) |*s| {
+        if (s.state == .open) m.sessions_open += 1;
+        m.answers_in_flight += s.answers_pending;
+        m.answers_held += s.answers_count - s.answers_pending;
+        var at = s.questions_head;
+        while (at != none) : (at = vat.promises[at].route.question.next) {
+            m.questions_in_flight += @intFromBool(!vat.promises[at].route.question.returned);
+        }
+        vat.records_reclaim(s);
+        m.queued_bytes += s.usage.queued_bytes;
+        m.queued_messages += s.usage.queued_messages;
+        if (s.usage.queued_bytes > m.busiest_queued_bytes) {
+            m.busiest_queued_bytes = s.usage.queued_bytes;
+            m.busiest_queued_messages = s.usage.queued_messages;
+        }
+    }
+    for (vat.slots) |*slot| {
+        if (@atomicLoad(@TypeOf(slot.state), &slot.state, .monotonic) != .free) m.slots_in_use += 1;
+    }
+    barrier.event.set(vat.io);
+}
+
+fn count_session_usage(vat: *Vat, barrier: *Snapshot(SessionUsage)) void {
+    const s = &vat.sessions[barrier.session];
+    vat.records_reclaim(s);
+    barrier.value = s.usage;
+    barrier.event.set(vat.io);
+}
+
+/// Tells `Options.on_session`, if set.
+fn session_event(vat: *Vat, event: SessionEvent) void {
+    const hook = vat.options.on_session orelse return;
+    hook.call(hook.context, event);
 }
 
 fn wake_later(vat: *Vat, index: u32) void {
@@ -2109,6 +2275,7 @@ fn slot_written(vat: *Vat, index: u32) void {
     assert(slot.writing);
     slot.writing = false;
     if (slot.out_session != no_owner) {
+        unqueue(&vat.sessions[slot.out_session], slot_frame_bytes(slot.bytes));
         vat.sessions[slot.out_session].slots_unwritten -= 1;
         if (slot.out_return) vat.returns_written(slot.out_session, 1);
         slot.out_session = no_owner;
@@ -2126,6 +2293,18 @@ fn slot_free(vat: *Vat, index: u32) void {
     if (vat.slots_cached == slots_cache_max) vat.slots_spill();
     vat.slots_cache[vat.slots_cached] = index;
     vat.slots_cached += 1;
+}
+
+/// Bytes of the frame `slot_seal` sealed in `bytes`: one segment.
+fn slot_frame_bytes(bytes: []const u8) u32 {
+    return header_room + std.mem.readInt(u32, bytes[4..8], .little) * word_bytes;
+}
+
+/// A frame queued for `s`'s peer was written, or will never be.
+fn unqueue(s: *Session, bytes: u32) void {
+    assert(s.usage.queued_messages > 0 and s.usage.queued_bytes >= bytes);
+    s.usage.queued_messages -= 1;
+    s.usage.queued_bytes -= bytes;
 }
 
 /// Writes the segment table of a built message before its one segment.
@@ -2230,7 +2409,21 @@ fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
         },
     };
     s.outbox.putOneUncancelable(vat.io, out) catch return false;
-    if (entry == .record and entry.record == .@"return") s.returns_unwritten += 1;
+    const bytes = switch (entry) {
+        .slot => |index| slot_frame_bytes(vat.slots[index].bytes),
+        .record => |*record| record.frame_bytes(s.reasons),
+    };
+    s.usage.messages_out += 1;
+    s.usage.bytes_out += bytes;
+    s.usage.queued_messages += 1;
+    s.usage.queued_bytes += bytes;
+    if (entry == .record and entry.record == .@"return") {
+        s.returns_unwritten += 1;
+        const result = entry.record.@"return".result;
+        if (result == .failure and result.failure.kind == .overloaded) {
+            vat.counted.calls_overloaded += 1;
+        }
+    }
     // A call parks while this many are in flight or unwritten: see
     // `answers_full` and `records_per_session`.
     assert(s.returns_unwritten <= vat.options.calls_max);
@@ -2319,6 +2512,7 @@ fn records_reclaim(vat: *Vat, s: *Session) void {
     const done = s.records_done.load(.acquire);
     while (s.records_reclaimed != done) {
         const at = s.records_order[s.records_reclaimed % s.records_order.len];
+        unqueue(s, s.records[at].frame_bytes(s.reasons));
         vat.reason_free(s, s.records[at].failure());
         record_give_back(s, at);
         s.records_reclaimed +%= 1;
@@ -4941,6 +5135,8 @@ pub fn receive(vat: *Vat, session: u16, index: u32) void {
     slot.promise = .{};
     slot.reader_ready = true;
     vat.frames_received += 1;
+    s.usage.messages_in += 1;
+    s.usage.bytes_in += (vat.frame_bytes(slot.bytes) catch unreachable).?;
     defer vat.slot_unref(index);
     if (s.state != .open) return;
     // Behind a parked call, frames wait their turn.
@@ -4981,6 +5177,13 @@ fn handle(vat: *Vat, session: u16, index: u32) (Error || Violation)!void {
         .bootstrap => try vat.handle_bootstrap(session, index, try m.get_bootstrap()),
         .abort => {
             const f = failure_of(try m.get_abort());
+            vat.counted.count_abort(.remote, f.kind);
+            vat.session_event(.{
+                .session = session,
+                .event = .abort,
+                .side = .remote,
+                .reason = &f,
+            });
             vat.teardown(session, .init(.disconnected, f.reason()));
         },
         .unimplemented => try vat.handle_unimplemented(session, try m.get_unimplemented()),
@@ -6110,13 +6313,17 @@ pub fn session_try_take(vat: *Vat, io: Io) Error!u16 {
     const n = vat.session_free.getUncancelable(io, &buffer, 0) catch |err| {
         return map_queue_error(err);
     };
-    return if (n == 1) buffer[0] else error.Overloaded;
+    if (n == 1) return buffer[0];
+    _ = vat.sessions_refused.fetchAdd(1, .monotonic);
+    return error.Overloaded;
 }
 
 fn open_session(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     assert(s.state == .free);
     s.state = .open;
+    vat.counted.sessions_accepted += 1;
+    vat.session_event(.{ .session = session, .event = .open });
     // Attached as the vat shut down: its bootstrap and calls fail now, as
     // nothing would end the session later. `shutdown` closed its outbox,
     // so its driver ends the connection, and may have closed the stream.
@@ -6127,6 +6334,8 @@ fn open_session(vat: *Vat, session: u16) void {
 fn abort_session(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
+    vat.counted.count_abort(.local, failure.kind);
+    vat.session_event(.{ .session = session, .event = .abort, .reason = &failure });
     // Admitted always: `records` and `outbox_count` keep room for it.
     _ = vat.outbox_put(s, .{ .record = .{ .abort = vat.record_failure(session, failure) } });
     vat.teardown(session, .init(.disconnected, failure.reason()));
@@ -6218,6 +6427,7 @@ fn free_session(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state == .open) vat.teardown(session, .init(.disconnected, "connection closed"));
     assert(s.state == .closed);
+    vat.session_event(.{ .session = session, .event = .close });
     reset_session(s);
     // Closed at shutdown.
     vat.session_free.putOneUncancelable(vat.io, session) catch {};

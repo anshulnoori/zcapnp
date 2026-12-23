@@ -2652,6 +2652,110 @@ fn expect_abort(raw: *Raw) !void {
     try testing.expectEqual(null, try raw.next());
 }
 
+/// What `Options.on_session` was told, read after a barrier.
+const SessionEvents = struct {
+    events: [8]rpc.Vat.SessionEvent = undefined,
+    kinds: [8]?rpc.wire.Exception.Type = undefined,
+    count: u32 = 0,
+
+    fn record(context: *anyopaque, event: rpc.Vat.SessionEvent) void {
+        const self: *SessionEvents = @ptrCast(@alignCast(context));
+        self.events[self.count] = event;
+        // The reason lives only during the call.
+        self.kinds[self.count] = if (event.reason) |f| f.kind else null;
+        self.events[self.count].reason = null;
+        self.count += 1;
+    }
+
+    fn expect(self: *const SessionEvents, i: u32, event: anytype, side: rpc.Vat.Side) !void {
+        try testing.expectEqual(event, self.events[i].event);
+        try testing.expectEqual(side, self.events[i].side);
+    }
+};
+
+/// Metrics and the session hook see a peer's session open, carry frames
+/// both ways, empty its queue once it read everything, and end, by the
+/// side that sent the `Abort`.
+fn test_metrics(driver: Driver, remote: bool) !void {
+    const io = testing.io;
+    var events: SessionEvents = .{};
+    var options = Pair.options;
+    options.on_session = .{ .context = &events, .call = SessionEvents.record };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    try raw.send_bootstrap(io, 0);
+    var reply = try raw.next_return(0);
+    reply.deinit();
+    while ((try vat.metrics(io)).queued_messages > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    const m = try vat.metrics(io);
+    try testing.expectEqual(1, m.sessions_accepted);
+    try testing.expectEqual(1, m.sessions_open);
+    try testing.expectEqual(0, m.queued_bytes);
+    try testing.expectEqual(0, m.questions_in_flight);
+    try testing.expectEqual(0, m.answers_in_flight);
+    try testing.expect(m.slots_in_use <= 1);
+    // The kernel may refuse a registration: locked memory counts for the
+    // whole user.
+    const registered = switch (driver) {
+        .io, .websocket, .tls, .wss => false,
+        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux)
+            raw.node.uring.registered
+        else
+            unreachable,
+    };
+    try testing.expectEqual(registered, m.buffers_registered);
+    const u = try vat.session_usage(io, raw.session);
+    try testing.expectEqual(1, u.messages_in);
+    try testing.expectEqual(raw.bytes_sent, u.bytes_in);
+    try testing.expectEqual(1, u.messages_out);
+    try testing.expect(u.bytes_out > 0);
+    try testing.expectEqual(0, u.queued_messages);
+    try testing.expectEqual(0, u.queued_bytes);
+    if (remote) {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const abort = try (try msg.init_root(rpc.wire.Message)).init_abort();
+        abort.set_type(.overloaded);
+        try abort.set_reason("going");
+        try raw.send_message(io, &msg);
+    } else {
+        // A `Return` to a question that was never asked.
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+        ret.set_answer_id(1234);
+        ret.set_canceled();
+        try raw.send_message(io, &msg);
+    }
+    try drain(&raw);
+    while ((try vat.metrics(io)).sessions_open > 0 or events.count < 3) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const after = try vat.metrics(io);
+    const side: rpc.Vat.Side = if (remote) .remote else .local;
+    const kind: rpc.wire.Exception.Type = if (remote) .overloaded else .failed;
+    try testing.expectEqual(1, after.aborted(side, kind));
+    var aborts: u64 = 0;
+    for (after.aborts) |by_kind| for (by_kind) |n| {
+        aborts += n;
+    };
+    try testing.expectEqual(1, aborts);
+    try testing.expectEqual(3, events.count);
+    try events.expect(0, .open, .local);
+    try events.expect(1, .abort, side);
+    try testing.expectEqual(kind, events.kinds[1].?);
+    try events.expect(2, .close, .local);
+}
+
+test "metrics and the session hook follow a session" {
+    for (drivers) |driver| {
+        try test_metrics(driver, false);
+        try test_metrics(driver, true);
+    }
+}
+
 fn test_abort(driver: Driver) !void {
     const io = testing.io;
     var raw: Raw = undefined;
@@ -4741,6 +4845,7 @@ fn test_answers_past_the_table_are_overloaded(driver: Driver, options: rpc.Optio
             try testing.expectEqual(rpc.wire.Exception.Type.overloaded, e.get_type());
         }
     }
+    try testing.expectEqual(1, (try r.raw.node.vat.metrics(io)).calls_overloaded);
     // A `Finish` makes room again.
     try r.raw.send_finish(io, 1, true);
     try r.call(io, .{
@@ -11770,6 +11875,7 @@ fn test_attach_or_refuse(driver: Driver) !void {
     hang_up.cancel(io);
     h.close(io);
     try testing.expectError(error.Overloaded, refused_over);
+    try testing.expectEqual(2, (try node.vat.metrics(io)).sessions_refused);
     // Once the idle peer goes, its session is free again.
     a.close(io);
     for (0..5000) |_| {
