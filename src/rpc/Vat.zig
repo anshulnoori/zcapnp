@@ -539,7 +539,8 @@ pub const SlotStack = struct {
     }
 
     /// Waits for `reserve` to be set, which this then clears and returns
-    /// `index` for, or for a free slot. Returns null once `ended` is set.
+    /// `index` for, or for a free slot. Returns null once `ended` is set or
+    /// the vat shut down.
     pub fn take_or(
         stack: *SlotStack,
         io: Io,
@@ -559,6 +560,7 @@ pub const SlotStack = struct {
             if (reserve.swap(false, .seq_cst)) return index;
             if (stack.pop()) |i| return i;
             if (ended.load(.seq_cst)) return null;
+            if (stack.closed) return null;
             try stack.freed.wait(io, &stack.mutex);
         }
     }

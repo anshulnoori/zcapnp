@@ -9199,6 +9199,55 @@ test "a peer that hangs up while its reader waits for a slot is freed" {
     for (drivers) |driver| try test_hang_up_while_starved(driver);
 }
 
+/// A std.Io reader waiting for a slot stops at the vat's shutdown, which
+/// frees no slot to it: its peer's hang-up, which would end the wait, finds
+/// the inbox closed.
+fn test_shutdown_while_starved(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 4;
+    var impl: DeferFoo = .{};
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const target = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    const vat = &raw.node.vat;
+    // Every slot taken, the session's own too, and none for shutdown to free.
+    while ((try vat.sync(io)).slots > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    while (@atomicLoad(u32, &vat.slots_cached, .monotonic) > 0) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    const own = vat.reserve_take(raw.session);
+    try testing.expect(own != null);
+    try send_foo(&raw, io, &minter, 1, target);
+    while (vat.slots_free.waiters.load(.seq_cst) == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    rpc.IoDriver.shutdown(vat, io);
+    var waited: u32 = 0;
+    while (vat.slots_free.waiters.load(.seq_cst) > 0 and waited < 2000) : (waited += 1) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const stopped = vat.slots_free.waiters.load(.seq_cst) == 0;
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    if (own) |s| vat.slot_give(io, s);
+    _ = impl.finish_all(io) catch {};
+    try testing.expect(stopped);
+}
+
+test "a std.Io reader waiting for a slot stops at shutdown" {
+    for (drivers) |driver| switch (driver) {
+        .io, .websocket, .tls, .wss => try test_shutdown_while_starved(driver),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => {},
+    };
+}
+
 /// A stream call that failed keeps only its failure for the capability's
 /// later stream calls: its question finishes at once, as in `rpc.c++`,
 /// and does not hold a turn of `calls_max` until the capability goes.
