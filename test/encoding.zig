@@ -619,3 +619,12 @@ test "builder getters fail on a capability pointer" {
     try testing.expectError(error.UnexpectedPointerType, root.get_pointer(2).get_text("dflt"));
     for (0..3) |i| try testing.expectEqual(3, std.mem.readInt(u64, seg[8 + 8 * i ..][0..8], .little));
 }
+
+test "a builder's buffer that is not whole words uses its whole words" {
+    var buffer: [12]u8 align(8) = undefined;
+    var mb = try capnp.MessageBuilder.init_buffer(gpa, &buffer);
+    defer mb.deinit();
+    const root = try (try mb.root_pointer()).init_struct(1, 0);
+    root.write_data(u64, 0, 42, 0);
+    try testing.expectEqual(42, root.read_data(u64, 0, 0));
+}

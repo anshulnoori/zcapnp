@@ -736,11 +736,12 @@ pub const BuilderArena = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Uses `buffer` as the first segment, so small messages allocate
-    /// nothing. `buffer` must be at least one word.
+    /// Uses the whole words of `buffer` as the first segment, so small
+    /// messages allocate nothing. `buffer` must be at least one word.
     pub fn init_buffer(allocator: Allocator, buffer: []align(word_bytes) u8) BuilderArena {
         assert(buffer.len >= word_bytes);
-        return .{ .allocator = allocator, .first_buffer = buffer };
+        const words = buffer.len / word_bytes;
+        return .{ .allocator = allocator, .first_buffer = buffer[0 .. words * word_bytes] };
     }
 
     pub fn deinit(self: *BuilderArena) void {
