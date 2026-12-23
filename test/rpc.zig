@@ -14158,6 +14158,18 @@ test "a server refuses a request that does not upgrade to WebSocket" {
         // No `Sec-WebSocket-Key`.
         "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
             "Sec-WebSocket-Version: 13\r\n\r\n",
+        // RFC 6455 4.2.1: no `Connection: Upgrade`, or a key that is not 16
+        // bytes in base64.
+        "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: key\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZSE=\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ!!\r\nSec-WebSocket-Version: 13\r\n\r\n",
     };
     for (requests) |request| {
         var in: Io.Reader = .fixed(request);
@@ -14165,6 +14177,15 @@ test "a server refuses a request that does not upgrade to WebSocket" {
         defer out.deinit();
         try testing.expectError(error.HandshakeFailed, ws.accept(&in, &out.writer));
     }
+    // `Connection` is a list of tokens, in any case. KJ's own client sends
+    // no `Host` unless its caller sets one, so none is needed.
+    var in: Io.Reader = .fixed("GET / HTTP/1.1\r\nConnection: keep-alive, UPGRADE\r\n" ++
+        "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n\r\n");
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try ws.accept(&in, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
 }
 
 test "a frame with reserved bits, a reserved opcode or a length of 2^63 is refused" {
