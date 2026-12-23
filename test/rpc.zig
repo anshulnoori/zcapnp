@@ -3531,6 +3531,13 @@ test "fuzz: a Finish whose question a waiting call completes" {
     for (drivers) |driver| try fuzz(driver, 2114865358325099852, 1);
 }
 
+// The same through a free: completing a forwarded question the peer
+// finished drops its last reference, its `Finish` sends the calls waiting
+// for a question, and the tail call it took its results from fails there.
+test "fuzz: a waiting tail call that fails while its question is freed" {
+    for (drivers) |driver| try fuzz(driver, 13820561307658911383, 1);
+}
+
 // The peer resolves the capability `call_held` calls to that call's own
 // answer, then leaves: the method's task waits in a local cycle, and an
 // earlier call's task starts it while the server's tasks are canceled.

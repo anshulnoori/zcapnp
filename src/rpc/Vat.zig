@@ -4176,8 +4176,10 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
     for (0..vat.promises.len) |_| {
         // Linked, `up` holds `at`. Completing `at` can drop every other
         // reference to `up`, and a new promise could take its index: it is
-        // held until its turn is over.
-        const up = vat.promises[at].tail_of;
+        // held until its turn is over. One already done takes nothing, and
+        // may be on its way out: its tail can fail while it is freed.
+        const tail_of = vat.promises[at].tail_of;
+        const up = if (tail_of != none and vat.promises[tail_of].state == .pending) tail_of else none;
         if (up != none) vat.promise_ref(up);
         vat.complete_one(at, at_result, at_failure);
         const goes_on = up != none and vat.promises[up].state == .pending;
