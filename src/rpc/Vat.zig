@@ -400,9 +400,15 @@ pub const SlotStack = struct {
         }
     }
 
-    /// Waits for a free slot, or for `reserve` to be set, which this then
-    /// clears and returns `index` for.
-    pub fn take_or(stack: *SlotStack, io: Io, reserve: *std.atomic.Value(bool), index: u32) Io.Cancelable!u32 {
+    /// Waits for `reserve` to be set, which this then clears and returns
+    /// `index` for, or for a free slot. Returns null once `ended` is set.
+    pub fn take_or(
+        stack: *SlotStack,
+        io: Io,
+        reserve: *std.atomic.Value(bool),
+        index: u32,
+        ended: *const std.atomic.Value(bool),
+    ) Io.Cancelable!?u32 {
         if (reserve.swap(false, .acquire)) return index;
         if (stack.pop()) |i| return i;
         try stack.mutex.lock(io);
@@ -414,11 +420,13 @@ pub const SlotStack = struct {
         while (true) {
             if (reserve.swap(false, .seq_cst)) return index;
             if (stack.pop()) |i| return i;
+            if (ended.load(.seq_cst)) return null;
             try stack.freed.wait(io, &stack.mutex);
         }
     }
 
-    /// Wakes every take waiting, for one that waits on a reserve.
+    /// Wakes every take waiting, for one that waits on a reserve or for
+    /// its session to end.
     pub fn wake(stack: *SlotStack, io: Io) void {
         if (stack.waiters.load(.seq_cst) == 0) return;
         stack.mutex.lockUncancelable(io);
@@ -885,6 +893,9 @@ const Session = struct {
     /// It stays the session's while held, past a close, so a later session
     /// here gets it back once it is freed.
     reserve_free: std.atomic.Value(bool) = .init(true),
+    /// The peer hung up while its reader waited for a slot: the reader
+    /// waits no more. See `hung_up_starved`.
+    slot_wait_ended: std.atomic.Value(bool) = .init(false),
     /// The peer hung up, as a held-back driver saw: see `Vat.hung_up`.
     peer_hung_up: bool = false,
     /// The driver reads no more: see `Vat.input_ended`.
@@ -1026,6 +1037,9 @@ pub const Command = union(enum) {
     /// A driver held back from reading saw the peer hang up, and may still
     /// have frames to read: see `hung_up`.
     hung_up: u16,
+    /// A driver waiting for a slot to read into saw the peer hang up: see
+    /// `hung_up_starved`.
+    hung_up_starved: u16,
     /// The driver reads no more from the peer: its stream ended or failed.
     /// See `input_ended`.
     read_ended: u16,
@@ -1524,6 +1538,7 @@ fn reset_session(s: *Session) void {
     s.abort = null;
     s.stream = null;
     s.peer_hung_up = false;
+    s.slot_wait_ended.store(false, .monotonic);
     s.input_ended = false;
     assert(s.parked.is_empty());
     assert(!s.parked_for_slot);
@@ -1677,6 +1692,7 @@ pub fn apply(vat: *Vat, command: Command) void {
         .open => |session| vat.open_session(session),
         .disconnected => |session| vat.end_session(session, .init(.disconnected, "disconnected")),
         .hung_up => |session| vat.hung_up(session),
+        .hung_up_starved => |session| vat.hung_up_starved(session),
         .read_ended => |session| vat.input_ended(session),
         // As in `rpc.c++`, which fails a message over its size limit.
         .refused => |session| vat.end_session(session, .init(
@@ -1720,6 +1736,18 @@ fn input_ended(vat: *Vat, session: u16) void {
     if (s.parked.is_empty() or vat.stall_possible(session)) {
         vat.end_session(session, .init(.disconnected, "disconnected"));
     }
+}
+
+/// The peer hung up while its reader waited for a free slot. Messages of
+/// every peer may hold the slots, so the wait may never end: the session
+/// ends now, and its reader stops waiting, dropping what it did not read.
+fn hung_up_starved(vat: *Vat, session: u16) void {
+    const s = &vat.sessions[session];
+    s.slot_wait_ended.store(true, .seq_cst);
+    vat.slots_free.wake(vat.io);
+    if (s.state != .open) return;
+    s.peer_hung_up = true;
+    vat.abort_session(session, .init(.disconnected, "disconnected"));
 }
 
 /// Whether the peer's parked calls may wait on the peer itself: they wait
@@ -1899,11 +1927,19 @@ pub fn read_slot_try(vat: *Vat, session: u16) ?u32 {
     return vat.reserve_take(session) orelse vat.try_take_big();
 }
 
+/// A slot to read a frame of `session` into, if one is free now, as
+/// `read_slot_take` takes. Any task.
+pub fn read_slot_free(vat: *Vat, io: Io, session: u16) ?u32 {
+    return vat.reserve_take(session) orelse vat.slots_free.try_take(io);
+}
+
 /// Waits for a slot to read a frame of `session` into: the session's own
-/// first, as in `read_slot_try`, else the vat's free slots. Any task.
-pub fn read_slot_take(vat: *Vat, io: Io, session: u16) Io.Cancelable!u32 {
+/// first, as in `read_slot_try`, else the vat's free slots. Null once the
+/// peer hung up meanwhile: see `hung_up_starved`. Any task.
+pub fn read_slot_take(vat: *Vat, io: Io, session: u16) Io.Cancelable!?u32 {
     const s = &vat.sessions[session];
-    return vat.slots_free.take_or(io, &s.reserve_free, vat.reserve_slot(session));
+    const reserve = vat.reserve_slot(session);
+    return vat.slots_free.take_or(io, &s.reserve_free, reserve, &s.slot_wait_ended);
 }
 
 /// A driver gives back a free slot it took to read into and did not use.

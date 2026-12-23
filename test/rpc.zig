@@ -8890,6 +8890,55 @@ test "a half-close after a held read still gets every reply" {
     for (drivers) |driver| try test_half_close_after_held(driver);
 }
 
+/// A peer that hangs up while its reader waits for a slot, which other
+/// peers could hold forever, ends its session, and the vat frees it.
+fn test_hang_up_while_starved(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 4;
+    var impl: DeferFoo = .{};
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const target = try raw.bootstrap_export(io);
+    const vat = &raw.node.vat;
+    // Held calls keep their frames' slots.
+    try send_foo(&raw, io, &minter, 1, target);
+    try send_foo(&raw, io, &minter, 2, target);
+    while ((try vat.sync(io)).deferred < 2) try io.sleep(.fromMilliseconds(1), .awake);
+    while (@atomicLoad(u32, &vat.slots_cached, .monotonic) > 0) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    // The reader reads these into the slot it holds and the session's
+    // own, then waits for another.
+    try send_foo(&raw, io, &minter, 3, target);
+    try send_foo(&raw, io, &minter, 4, target);
+    while ((try vat.sync(io)).deferred < 3) try io.sleep(.fromMilliseconds(1), .awake);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try raw.stream.shutdown(io, .send);
+    var abort = try raw.next_kind(.abort);
+    abort.deinit();
+    impl.hold = false;
+    _ = try impl.finish_all(io);
+    while ((try vat.sync(io)).sessions > 0) {
+        _ = try impl.finish_all(io);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    for (taken.items) |s| vat.slots_free.put(io, s);
+    try testing.expectEqual(vat.slots.len, try free_slots(io, vat));
+}
+
+test "a peer that hangs up while its reader waits for a slot is freed" {
+    for (drivers) |driver| try test_hang_up_while_starved(driver);
+}
+
 /// A stream call that failed keeps only its failure for the capability's
 /// later stream calls: its question finishes at once, as in `rpc.c++`,
 /// and does not hold a turn of `calls_max` until the capability goes.

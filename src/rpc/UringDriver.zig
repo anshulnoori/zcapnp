@@ -90,9 +90,9 @@ const Connection = struct {
     budget: u32 = 0,
     /// Frames were left for the next turn, which must not sleep.
     held_back: bool = false,
-    /// A layer's message found no free slot: what it holds waits for one,
+    /// A read or a layer's message found no free slot: it waits for one,
     /// which a later turn tries again, instead of a read the peer may
-    /// never answer.
+    /// never answer, and a poll watches for the peer to hang up meanwhile.
     starved: bool = false,
     /// The peer closed, a read failed, or the vat refused a frame.
     read_ended: bool = false,
@@ -474,7 +474,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     // its buffer has room, as the peer may end TLS and keep the socket.
     // A WebSocket close is not looked for: as on std.Io, the peer's end
     // shows once it hangs up, which RFC 6455 has it do after the close.
-    if (c.state == .open and !driver.vat.read_allowed(session) and !c.polling and
+    if (c.state == .open and (!driver.vat.read_allowed(session) or c.starved) and !c.polling and
         !c.read_ended and !c.hung_up)
     {
         const tls = if (c.layer) |layer| layer.link.in == &layer.link.tls.reader else false;
@@ -512,7 +512,10 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
 fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
     const vat = driver.vat;
     if (c.read_slot == none) {
-        c.read_slot = vat.read_slot_try(session) orelse return; // Retried next turn.
+        c.read_slot = vat.read_slot_try(session) orelse {
+            c.starved = true; // Retried next turn.
+            return;
+        };
         c.read_bytes = 0;
     }
     const bytes = vat.slot_bytes(c.read_slot);
@@ -716,7 +719,14 @@ fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void 
 fn polled(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     assert(c.polling);
     c.polling = false;
-    if (res < 0 or c.state != .open or driver.vat.read_allowed(session)) return;
+    if (res < 0 or c.state != .open) return;
+    if (driver.vat.read_allowed(session)) {
+        // Still without a slot, the connection may wait for one forever:
+        // see `Vat.hung_up_starved`.
+        if (!c.starved) return;
+        c.hung_up = true;
+        return driver.vat.apply(.{ .hung_up_starved = session });
+    }
     // The loop reads to the end once the vat lets it go on: see
     // `Vat.hung_up`.
     c.hung_up = true;
@@ -770,7 +780,10 @@ fn move_tail(driver: *UringDriver, c: *Connection, session: u16) void {
             c.held_back = true;
             return;
         }
-        const next = vat.read_slot_try(session) orelse return; // Retried next turn.
+        const next = vat.read_slot_try(session) orelse {
+            c.starved = true; // Retried next turn.
+            return;
+        };
         const held = vat.slots[c.tail_slot].bytes[c.tail_start..][0..c.tail_bytes];
         const size = (vat.frame_bytes(held) catch null) orelse held.len;
         if (size < held.len) {
