@@ -240,6 +240,14 @@ held connection for it, and the std.Io driver reads ahead to see it while
 what the peer sent after the held call fits its 16 KiB read buffer. A
 larger `calls_max` makes a stall unlikely.
 
+A peer that half-closes, ending its side of the stream, is gone, as in
+C++, whose `rpc.c++` takes the end of the stream as "Peer disconnected."
+and tears the connection down at once. The vat handles every message the
+peer sent first, including calls held back by the limit above, and writes
+their replies if they are ready, then sends `Abort` (disconnected) and
+cancels the rest. A call still running then, such as one a method
+deferred, gets no `Return`: keep the stream open until the replies arrive.
+
 A vat serves `sessions_max` connections at once (4 by default), and C++
 has no such limit. A driver's `attach` waits for a free session, so a
 server whose accept loop calls it stops accepting while that many peers
