@@ -2164,6 +2164,25 @@ fn test_results_sent_elsewhere_needs_a_tail_call(driver: Driver) !void {
     try raw.expect_violation(io, 9);
 }
 
+/// A `Return` with `canceled` for a question still wanted breaks the
+/// protocol: as in `rpc.c++`, only a question already finished may be
+/// canceled.
+fn test_false_canceled_return(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    const client = try raw.node.vat.bootstrap(io, raw.session);
+    defer client.release(io);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(try raw.next_bootstrap());
+    ret.set_canceled();
+    try raw.send_message(io, &msg);
+    try raw.expect_violation(io, 9);
+}
+
 fn test_method_throws_exception(driver: Driver) !void {
     const io = testing.io;
     var count: Counter = .init(0);
@@ -5639,6 +5658,10 @@ test "tail call redirects to the caller" {
 
 test "resultsSentElsewhere needs a tail call" {
     for (drivers) |driver| try test_results_sent_elsewhere_needs_a_tail_call(driver);
+}
+
+test "a false canceled Return breaks the protocol" {
+    for (drivers) |driver| try test_false_canceled_return(driver);
 }
 
 test "settle waits for deferred calls" {

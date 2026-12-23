@@ -4637,6 +4637,10 @@ fn handle_return(
         .results_sent_elsewhere => if (!redirected) {
             return vat.violate("resultsSentElsewhere for a call that was not a tail call");
         },
+        // As in `rpc.c++`, only a question already finished may be canceled.
+        .canceled => if (wanted) {
+            return vat.violate("return falsely claims the call was canceled");
+        },
         else => {},
     }
     try vat.question_params_done(session, q, ret.get_release_param_caps());
@@ -4654,10 +4658,7 @@ fn handle_return(
             vat.question_returned(q, no_finish_needed);
             if (wanted) vat.complete(q, none, failure);
         },
-        .canceled => {
-            vat.question_returned(q, no_finish_needed);
-            if (wanted) vat.complete(q, none, .init(.failed, "canceled"));
-        },
+        .canceled => vat.question_returned(q, no_finish_needed),
         .results_sent_elsewhere => {
             // As in `rpc.c++`, the question stays open: calls pipelined on
             // it go on to the peer, which has the results.
