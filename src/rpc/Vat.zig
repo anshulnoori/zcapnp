@@ -4597,7 +4597,13 @@ fn handle_call(
     slot.promise = vat.promise_handle(p);
     slot.refs += 1;
     vat.read_cap_table(session, params, index) catch |err| {
-        return vat.reject_call(session, index, err);
+        // As in `rpc.c++`, a malformed cap table breaks the protocol: only
+        // a full table of this vat fails just the call.
+        const e = switch (err) {
+            error.Overloaded, error.OutOfMemory, error.Violation => err,
+            else => vat.violate(@errorName(err)),
+        };
+        return vat.reject_call(session, index, e);
     };
     slot.target = vat.read_target(session, target) catch |err| {
         return vat.reject_call(session, index, err);

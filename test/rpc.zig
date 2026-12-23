@@ -5935,6 +5935,28 @@ test "a call with a malformed params pointer frees its answer" {
     for (drivers) |driver| try test_call_with_bad_params(driver);
 }
 
+/// A `Call` (question 1, on `promisedAnswer(0)`) whose params cap table
+/// list pointer runs past the end of its segment.
+const call_with_bad_cap_table = "00000000120000000000000001000100020000000000000000000000030003000100000000000000cf334178f90bc7dd0000000000000000080000000100010014000000000002000000000000000000000000000100000000000000010001000000000000000000000000000000000000000000000000000140000017000000040000000100010001000000070000000000000000000000";
+
+/// As in `rpc.c++`, a malformed cap table in a call breaks the protocol,
+/// as it does in a return.
+fn test_call_with_bad_cap_table(driver: Driver) !void {
+    const io = testing.io;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, Pair.options);
+    defer r.deinit(io);
+    var frame: [call_with_bad_cap_table.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&frame, call_with_bad_cap_table);
+    try r.raw.send(io, &frame);
+    try expect_abort(&r.raw);
+    try expect_freed_on_disconnect(io, &r);
+}
+
+test "a call with a malformed cap table aborts" {
+    for (drivers) |driver| try test_call_with_bad_cap_table(driver);
+}
+
 /// The vat fills its questions to the raw peer, pipelines a call on the
 /// first one's results, which waits for a free question, and drops the
 /// first promise: the waiting call holds the question's last reference.
