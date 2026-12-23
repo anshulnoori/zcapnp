@@ -30,8 +30,9 @@ timeout 900 zig test --dep capnp --dep test_schema -Mroot=test/rpc.zig \
 # Each of these must fail to build, with the error its first line names.
 for f in test/compile_fail/*.zig; do
   expect=$(sed -n '1s|^//! expect: ||p' "$f")
-  if zig build-obj -fno-emit-bin --dep capnp --dep test_schema -Mroot="$f" \
-    --dep capnp -Mtest_schema=test/gen/test.capnp.zig -Mcapnp=src/capnp.zig 2>"$tmp/cf"; then
+  if zig build-obj -fno-emit-bin --dep capnp --dep test_schema --dep gaps -Mroot="$f" \
+    --dep capnp -Mtest_schema=test/gen/test.capnp.zig --dep capnp -Mgaps=test/gen/gaps.capnp.zig \
+    -Mcapnp=src/capnp.zig 2>"$tmp/cf"; then
     echo "$f built" >&2
     exit 1
   fi

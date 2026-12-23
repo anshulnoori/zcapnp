@@ -156,7 +156,7 @@ pub const Server = struct {
     /// generated client names them. A struct that declares `pub const partial = true;`
     /// may leave methods out; calls to them fail as unimplemented. Of two
     /// inherited methods with one name, a function that takes one's `Call`
-    /// serves it and the other fails as unimplemented, while a generic one
+    /// serves only it, which leaves the other out, while a generic one
     /// (`call: anytype`) serves both, told apart by `@TypeOf(call).Method`,
     /// as a C++ server overrides each overload.
     /// A `pub fn release(self: *Impl) void`, or `*const Impl`, runs once the
@@ -233,7 +233,8 @@ fn serves(comptime Impl: type, comptime M: type) bool {
 }
 
 /// Whether `Impl` serves another method of `M`'s name that `Interface`
-/// inherits. `M` is then unimplemented, as a C++ overload not overridden.
+/// inherits. `M` is then unimplemented, as a C++ overload not overridden,
+/// which only a partial impl may leave.
 fn serves_other(comptime Interface: type, comptime Impl: type, comptime M: type) bool {
     for (interfaces_of(Interface)) |I| for (I.methods) |N| {
         if (N != M and std.mem.eql(u8, N.name, M.name) and serves(Impl, N)) return true;
@@ -249,7 +250,13 @@ fn check_impl(comptime Interface: type, comptime Impl: type) void {
             @compileError(@typeName(Impl) ++ " lacks method `" ++ M.name ++ "` of " ++
                 @typeName(I) ++ "; add it, or declare `pub const partial = true;`");
         }
-        if (serves(Impl, M) or serves_other(Interface, Impl, M)) continue;
+        if (serves(Impl, M)) continue;
+        if (serves_other(Interface, Impl, M)) {
+            if (partial) continue;
+            @compileError(@typeName(Impl) ++ "." ++ M.name ++ " serves another `" ++
+                M.name ++ "`, not " ++ @typeName(I) ++
+                "'s; serve it too, or declare `pub const partial = true;`");
+        }
         const Expected = fn (*Impl, Call(M)) Error!void;
         @compileError(@typeName(Impl) ++ "." ++ M.name ++ " must be " ++ @typeName(Expected));
     };
