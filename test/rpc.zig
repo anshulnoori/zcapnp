@@ -395,6 +395,9 @@ const TestMoreStuffImpl = struct {
     /// to the peer; or by setting a pipeline with its capability and
     /// returning it later from a task.
     echo_mode: enum { plain, tail, pipeline } = .plain,
+    /// Set once the peer is gone: methods start no more tasks, which would
+    /// outlive the cancel of `tasks`.
+    stopping: std.atomic.Value(bool) = .init(false),
 
     pub const partial = true;
     const Self = @This();
@@ -469,6 +472,7 @@ const TestMoreStuffImpl = struct {
                 return call.tail_call(&request);
             },
             .pipeline => {
+                if (self.stopping.load(.acquire)) return error.Disconnected;
                 // Without a free slot, the call goes on without a pipeline.
                 if (call.pipeline()) |pipeline| {
                     try pipeline.set_cap(cap);
@@ -530,6 +534,7 @@ const TestMoreStuffImpl = struct {
     /// wait for that answer, which waits for it, forever.
     fn spawn_foo(self: *Self, deferred: anytype, cap: rpc.Client) rpc.Error!void {
         defer cap.release(self.io);
+        if (self.stopping.load(.acquire)) return error.Disconnected;
         var promise = sent: {
             var request = try TestInterface.Client.foo(.{ .raw = cap }, self.io);
             errdefer request.deinit(self.io);
@@ -3526,6 +3531,13 @@ test "fuzz: a Finish whose question a waiting call completes" {
     for (drivers) |driver| try fuzz(driver, 2114865358325099852, 1);
 }
 
+// The peer resolves the capability `call_held` calls to that call's own
+// answer, then leaves: the method's task waits in a local cycle, and an
+// earlier call's task starts it while the server's tasks are canceled.
+test "fuzz: a call_held on its own answer after its peer left" {
+    for (drivers) |driver| try fuzz(driver, 9473328278554642647, 1);
+}
+
 fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
     const io = testing.io;
     const steps_per_run = 64;
@@ -4107,8 +4119,18 @@ fn expect_freed_on_disconnect(io: Io, r: *RawMoreStuff) !void {
     // The driver notices the end on its own time: only this waits, and
     // what is held afterwards does not depend on how long it took.
     while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
-    // Methods still running fail now that their peer is gone.
-    try r.impl.tasks.await(io);
+    // A method the sync runs after starts no task the cancel below misses.
+    r.impl.stopping.store(true, .release);
+    // Nothing waits on the gone peer any more: its questions failed.
+    _ = try vat.sync(io);
+    for (vat.promises) |*p| {
+        const state = @atomicLoad(@TypeOf(p.state), &p.state, .acquire);
+        if (state == .pending) try testing.expect(p.route != .question);
+    }
+    // The peer may have left a method's task waiting in a cycle of local
+    // calls, as `call_held` on its own answer, which C++ leaves running
+    // too: canceling ends it, as C++ drops a canceled call's promises.
+    r.impl.tasks.cancel(io);
     // Only its bootstrap may stay, once the server lets go of what `hold`
     // gave it: last, since a `hold` that waited on a deferred call runs
     // once that call finishes.
