@@ -5861,9 +5861,17 @@ test "answers of one peer leave others their own" {
 test "answers past the table are overloaded" {
     var small = Pair.options;
     small.answers_shared_max = 3;
+    // A pool larger than a session's share.
+    const wide = comptime blk: {
+        var o = Pair.options;
+        o.sessions_max = 8;
+        break :blk o;
+    };
+    comptime assert(rpc.Vat.answers_per_session_max(wide) < wide.calls_max * (wide.sessions_max + 1));
     for (drivers) |driver| {
         try test_answers_past_the_table_are_overloaded(driver, Pair.options);
         try test_answers_past_the_table_are_overloaded(driver, small);
+        try test_answers_past_the_table_are_overloaded(driver, wide);
     }
 }
 

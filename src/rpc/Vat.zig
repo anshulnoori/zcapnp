@@ -1220,9 +1220,14 @@ pub fn answers_shared_max(o: Options) u32 {
     return o.answers_shared_max orelse index_count(@as(u64, o.sessions_max) * o.calls_max);
 }
 
-/// Answers one session may keep: its own, and the whole shared pool.
+/// Answers one session may keep: its own, and the shared pool up to its
+/// share of slots. Each answer holds a slot, for its results or its params,
+/// and a running call may hold both; with its `read_ahead_max` frames and
+/// two more, a session holds at most 7C + 2 slots, so no peer takes the
+/// slots other sessions read and answer with.
 pub fn answers_per_session_max(o: Options) u32 {
-    return index_count(@as(u64, o.calls_max) + answers_shared_max(o));
+    const share = 5 * @as(u64, o.calls_max);
+    return index_count(@min(share, @as(u64, o.calls_max) + answers_shared_max(o)));
 }
 
 /// Nodes a session's messages may make: imports, and pipelines and broken
@@ -4910,6 +4915,7 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
     if (vat.answers.containsContext(key, vat.answer_ids())) {
         return vat.violate("question id already in use");
     }
+    if (s.answers_count >= answers_per_session_max(vat.options)) return null;
     // Past its own, a session takes one of the shared pool.
     const shared = s.answers_count >= vat.options.calls_max;
     if (shared and vat.answers_shared >= answers_shared_max(vat.options)) return null;
