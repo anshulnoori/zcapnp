@@ -725,6 +725,9 @@ pub const Slot = struct {
     /// Whether `reader` is set. Once it is, only copies of it are read, so
     /// tasks reading results never race the actor.
     reader_ready: bool = false,
+    /// For a call or a return being built: the word of its params' or
+    /// results' pointer, in the builder's one segment.
+    content_word: u32 = 0,
     /// The session whose outbox holds the slot until `.written`, or none.
     out_session: u16 = no_owner,
     /// It is a `Return` in `out_session`'s outbox: see `returns_unwritten`.
@@ -4057,8 +4060,8 @@ pub const RawRequest = struct {
 
     /// The parameters' pointer in the message being built.
     pub fn content(self: RawRequest) Error!layout.PointerBuilder {
-        const root = try self.vat.slots[self.slot].builder.get_root(wire.Message);
-        return (try (try root.get_call()).get_params()).get_content();
+        const slot = &self.vat.slots[self.slot];
+        return .{ .msg = &slot.builder, .seg = 0, .word = slot.content_word };
     }
 
     pub fn send(self: RawRequest, io: Io) Error!RawPromise {
@@ -4155,7 +4158,7 @@ fn request_init(
     const call = try root.init_call();
     call.set_interface_id(interface_id);
     call.set_method_id(method_id);
-    _ = try call.init_params();
+    vat.slots[request.slot].content_word = (try call.init_params()).get_content().word;
     vat.slots[request.slot].target = target.dup();
 }
 
@@ -4234,6 +4237,9 @@ pub const CallContext = struct {
     vat: *Vat,
     promise: Handle,
     params_reader: layout.MessageReader,
+    /// The call, read from `params_reader` by `dispatch`: valid only while
+    /// the method runs, as it points into this context.
+    call: wire.Call.Reader = undefined,
     results_slot: u32 = none,
     interface_id: u64,
     method_id: u16,
@@ -4257,8 +4263,7 @@ pub const CallContext = struct {
     }
 
     pub fn params_content(self: *CallContext) Error!layout.PointerReader {
-        const call = try (try self.params_reader.get_root(wire.Message)).get_call();
-        return (try call.get_params()).get_content();
+        return (try self.call.get_params()).get_content();
     }
 
     /// The results' pointer, in a slot taken on first use: from the actor
@@ -4355,7 +4360,10 @@ pub const RawDeferred = struct {
 
     pub fn params_content(self: *RawDeferred) Error!layout.PointerReader {
         assert(self.ctx.promise.index != none); // Used after its end.
-        return self.ctx.params_content();
+        // Its copy of the context reads the call anew: `ctx.call` points
+        // into the method's.
+        const call = try (try self.ctx.params_reader.get_root(wire.Message)).get_call();
+        return (try call.get_params()).get_content();
     }
 
     /// From a method, on the actor, the slot is taken without waiting:
@@ -4458,10 +4466,12 @@ fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
         vat.slot_build(index);
         slot.* = index;
         const ret = try (try vat.slots[index].builder.init_root(wire.Message)).init_return();
-        _ = try ret.init_results();
+        const content = (try ret.init_results()).get_content();
+        vat.slots[index].content_word = content.word;
+        return content;
     }
-    const root = try vat.slots[slot.*].builder.get_root(wire.Message);
-    return (try (try root.get_return()).get_results()).get_content();
+    const s = &vat.slots[slot.*];
+    return .{ .msg = &s.builder, .seg = 0, .word = s.content_word };
 }
 
 /// Tests only: runs in `end_deferred` right after it posted an end.
@@ -4801,6 +4811,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     const call = (ctx.params_reader.get_root(wire.Message) catch |err| {
         return vat.fail_call(index, .from_error(err));
     }).get_call() catch |err| return vat.fail_call(index, .from_error(err));
+    ctx.call = call;
     ctx.interface_id = call.get_interface_id();
     ctx.method_id = call.get_method_id();
     p.route = .local;
@@ -5127,8 +5138,9 @@ fn copy_call(vat: *Vat, from: u32, to: u32) Error!void {
     const dst = try (try vat.slots[to].builder.init_root(wire.Message)).init_call();
     dst.set_interface_id(src.get_interface_id());
     dst.set_method_id(src.get_method_id());
-    const params = try dst.init_params();
-    try params.get_content().copy_from((try src.get_params()).get_content());
+    const params = (try dst.init_params()).get_content();
+    vat.slots[to].content_word = params.word;
+    try params.copy_from((try src.get_params()).get_content());
 }
 
 /// The call or bootstrap behind promise `index` finished, and so did each
@@ -5314,8 +5326,9 @@ fn copy_results(vat: *Vat, from: u32, to: u32) Error!void {
     var reader = vat.slots[from].reader;
     const src = try (try reader.get_root(wire.Message)).get_return();
     const dst = try (try vat.slots[to].builder.init_root(wire.Message)).init_return();
-    const results = try dst.init_results();
-    try results.get_content().copy_from((try src.get_results()).get_content());
+    const results = (try dst.init_results()).get_content();
+    vat.slots[to].content_word = results.word;
+    try results.copy_from((try src.get_results()).get_content());
 }
 
 fn failure_of(e: wire.Exception.Reader) Failure {
