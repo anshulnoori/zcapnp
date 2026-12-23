@@ -4808,14 +4808,14 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     // target too, so the server lives until the call returns, even once
     // the caller dropped the capability, as in C++.
     p.params = index;
+    // Methods never nest: what one starts waits for the end of the command.
     assert(freeing == 0);
-    const outer = method_vat;
-    const outer_ctx = method_ctx;
+    assert(method_vat == null and method_ctx == null);
     method_vat = vat;
     method_ctx = &ctx;
     const dispatched = server.vtable.dispatch(server.ptr, &ctx);
-    method_vat = outer;
-    method_ctx = outer_ctx;
+    method_vat = null;
+    method_ctx = null;
     dispatched catch |err| {
         if (ctx.tail_slot != none) vat.slot_unref(ctx.tail_slot);
         if (ctx.pipeline_slot != none) vat.slot_unref(ctx.pipeline_slot);
