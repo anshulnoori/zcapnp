@@ -7829,7 +7829,12 @@ const Pool = enum { promises, slots };
 /// A task waiting for a free promise or slot when the vat shuts down fails
 /// `Closed`, as one that asks after the shutdown does: nothing would free
 /// one to it.
-fn test_pool_wait_at_shutdown(driver: Driver, pool: Pool) !void {
+fn test_pool_wait_at_shutdown(driver: Driver) !void {
+    try pool_wait_at_shutdown(driver, .promises);
+    try pool_wait_at_shutdown(driver, .slots);
+}
+
+fn pool_wait_at_shutdown(driver: Driver, pool: Pool) !void {
     const io = testing.io;
     var impl: DeferFoo = .{ .hold = false };
     var pair: Pair = undefined;
@@ -7909,10 +7914,7 @@ test "canceling the std.Io actor during a method stops it" {
 }
 
 test "a task waiting for a free promise or slot fails Closed at shutdown" {
-    for (drivers) |driver| {
-        try test_pool_wait_at_shutdown(driver, .promises);
-        try test_pool_wait_at_shutdown(driver, .slots);
-    }
+    for (drivers) |driver| try test_pool_wait_at_shutdown(driver);
 }
 
 /// The vat has megabytes queued for a peer that stopped reading but did
@@ -13277,6 +13279,7 @@ const pair_tests = .{
     test_streaming_over_rpc,
     test_streaming_survives_dropped_client,
     test_shutdown_ends_writers,
+    test_pool_wait_at_shutdown,
 };
 
 test "calls run over WebSocket" {
