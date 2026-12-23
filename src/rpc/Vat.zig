@@ -1059,7 +1059,7 @@ probe_free: Io.Queue(u32),
 probes_local: std.atomic.Value(u32) = .init(0),
 segments_buffer: [][]const u8,
 caps_buffer: []Client,
-bytes_buffer: []align(word_bytes) u8,
+bytes_buffer: []align(std.heap.page_size_min) u8,
 clients: []ClientEntry,
 client_free: Io.Queue(u32),
 promises: []PromiseEntry,
@@ -1327,7 +1327,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     errdefer vat.arena.deinit();
     const a = vat.arena.allocator();
     try vat.init_slots(a);
-    errdefer vat.allocator.rawFree(vat.bytes_buffer, .@"8", @returnAddress());
+    errdefer buffer_free(vat.bytes_buffer);
     const clients_max = clients_count(options);
     const promises_max = promises_count(options);
     vat.clients = try a.alloc(ClientEntry, clients_max);
@@ -1361,7 +1361,7 @@ pub fn deinit(vat: *Vat) void {
     // A handle never ended may still read its params, in the slots: they
     // stay, a leak, as the contract of `defer_return` is broken.
     if (vat.handles.load(.acquire) > 0) return;
-    vat.allocator.rawFree(vat.bytes_buffer, .@"8", @returnAddress());
+    buffer_free(vat.bytes_buffer);
     vat.arena.deinit();
     vat.* = undefined;
 }
@@ -1376,14 +1376,8 @@ fn free_list(comptime T: type, a: Allocator, io: Io, first: u32, count: u32) !Io
 fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     const o = vat.options;
     const count = slots_count(o);
-    const bytes = @as(usize, count) * o.message_bytes_max;
-    // From `gpa` itself, raw: the arena would reserve half as much again
-    // past it, and a safe build would fill every byte with `undefined`,
-    // making the whole of it resident at init.
-    const raw = vat.allocator.rawAlloc(bytes, .@"8", @returnAddress()) orelse
-        return error.OutOfMemory;
-    vat.bytes_buffer = @alignCast(raw[0..bytes]);
-    errdefer vat.allocator.rawFree(vat.bytes_buffer, .@"8", @returnAddress());
+    vat.bytes_buffer = try buffer_alloc(@as(usize, count) * o.message_bytes_max);
+    errdefer buffer_free(vat.bytes_buffer);
     vat.slots = try a.alloc(Slot, count);
     vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * segments_per_frame_max);
     vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
@@ -1404,6 +1398,30 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
         i -= 1;
         vat.slots_free.put(vat.io, i);
     }
+}
+
+/// Reserves the slots' buffer, whose pages become resident only as
+/// messages use them. On Linux it is mapped with `MAP_NORESERVE`, so the
+/// default heuristic overcommit does not count it until it is touched;
+/// strict overcommit (`vm.overcommit_memory=2`) counts all of it. Raw, not
+/// from `gpa`: a safe build would fill every byte with `undefined`.
+fn buffer_alloc(len: usize) Allocator.Error![]align(std.heap.page_size_min) u8 {
+    if (builtin.os.tag == .linux) {
+        const prot: std.posix.PROT = .{ .READ = true, .WRITE = true };
+        const flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true };
+        return std.posix.mmap(null, len, prot, flags, -1, 0) catch error.OutOfMemory;
+    }
+    const page: std.mem.Alignment = .fromByteUnits(std.heap.page_size_min);
+    const raw = std.heap.page_allocator.rawAlloc(len, page, @returnAddress()) orelse
+        return error.OutOfMemory;
+    return @alignCast(raw[0..len]);
+}
+
+fn buffer_free(buffer: []align(std.heap.page_size_min) u8) void {
+    if (buffer.len == 0) return;
+    if (builtin.os.tag == .linux) return std.posix.munmap(buffer);
+    const page: std.mem.Alignment = .fromByteUnits(std.heap.page_size_min);
+    std.heap.page_allocator.rawFree(buffer, page, @returnAddress());
 }
 
 fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {

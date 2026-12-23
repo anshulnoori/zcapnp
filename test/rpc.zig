@@ -9743,7 +9743,7 @@ test "a session's queues do not grow with the vat's slots" {
         .message_bytes_max = 16 * 1024,
     });
     defer vat.deinit();
-    const per_session = (counter.peak - vat.bytes_buffer.len) / sessions;
+    const per_session = counter.peak / sessions;
     try testing.expect(per_session < 2 * 1024 * 1024);
 }
 
