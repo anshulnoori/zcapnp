@@ -153,7 +153,8 @@ pub fn accept(in: *Io.Reader, out: *Io.Writer) HandshakeError!void {
             const decoder = std.base64.standard.Decoder;
             var nonce: [16]u8 = undefined;
             const size = decoder.calcSizeForSlice(value) catch return error.HandshakeFailed;
-            if (value.len != 24 or size != nonce.len) return error.HandshakeFailed;
+            // Only 24 characters ending in `==` decode to 16 bytes.
+            if (size != nonce.len) return error.HandshakeFailed;
             decoder.decode(&nonce, value) catch return error.HandshakeFailed;
             accepted = accept_key(value);
         } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
