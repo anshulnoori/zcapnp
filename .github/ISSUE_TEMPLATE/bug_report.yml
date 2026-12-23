@@ -1,0 +1,27 @@
+name: Bug report
+description: Something zcapnp does wrong, or differently from the C++ reference.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: A schema, a message, or a short program. Smaller is better.
+      render: zig
+  - type: input
+    id: version
+    attributes:
+      label: zcapnp version or commit
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Zig version, OS, kernel, and RPC driver (std.Io or io_uring)
