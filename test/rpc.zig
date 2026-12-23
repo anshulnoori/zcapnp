@@ -12297,6 +12297,64 @@ const WriteDeferFail = struct {
     }
 };
 
+/// Defers `echo`, keeping the handle.
+const DeferEcho = struct {
+    held: ?rpc.Deferred(MoreStuff.Methods.echo) = null,
+
+    pub const partial = true;
+
+    pub fn echo(self: *DeferEcho, call: rpc.Call(MoreStuff.Methods.echo)) rpc.Error!void {
+        self.held = call.defer_return();
+    }
+};
+
+/// A shutdown fails a deferred call whose task read a client from its
+/// params: that client stays valid, as nothing frees the params under the
+/// task before `deinit`.
+fn test_shutdown_keeps_deferred_params(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const vat = &node.vat;
+    var impl: DeferEcho = .{};
+    const server: MoreStuff.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(MoreStuff, &impl)) };
+    defer server.raw.release(io);
+    var count: Counter = .init(0);
+    var passed_impl: TestInterfaceImpl = .{ .call_count = &count };
+    const passed = try vat.local_client(io, rpc.Server.of(TestInterface, &passed_impl));
+    var request = try server.echo(io);
+    defer request.deinit(io);
+    try (try request.params()).set_cap(.{ .raw = passed });
+    // The params hold the only reference.
+    passed.release(io);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    _ = try vat.sync(io);
+    var deferred = impl.held.?;
+    const cap = try (try deferred.params()).get_cap();
+    switch (driver) {
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => node.stop(io),
+    }
+    while (true) {
+        _ = vat.sync(io) catch break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const kept = cap.raw.dup();
+    kept.release(io);
+    deferred.finish(io);
+}
+
+test "a shutdown leaves a deferred call's params to its handle" {
+    for (drivers) |driver| try test_shutdown_keeps_deferred_params(driver);
+}
+
 test "a handle whose method failed frees its results once and reads no params" {
     const io = testing.io;
     for (drivers) |driver| {

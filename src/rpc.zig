@@ -459,6 +459,8 @@ pub fn Call(comptime M: type) type {
         /// fails, the failure ends the call unless the handle ended it
         /// first; a later end through the handle only frees the results
         /// written through it or before this, which it holds until then.
+        /// That failure frees the params too, so hand the handle to a task
+        /// only once the method will not fail; a shutdown leaves them.
         pub fn defer_return(self: Self) Deferred(M) {
             return .{ .raw = self.ctx.defer_return() };
         }

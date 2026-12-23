@@ -3568,6 +3568,9 @@ fn fail_deferred(vat: *Vat) void {
         assert(p.state == .pending and p.route == .local);
         assert(vat.deferred > 0);
         vat.deferred -= 1;
+        // A task may still hold clients read from the params through its
+        // handle: they stay until `deinit`.
+        p.params = none;
         vat.complete(@intCast(i), none, .init(.disconnected, "vat shut down"));
         vat.promise_unref(@intCast(i));
     }
