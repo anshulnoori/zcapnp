@@ -1120,8 +1120,11 @@ pub const PointerBuilder = struct {
 
     /// What the pointer points to. A null pointer first gets a copy of
     /// `default`, a trusted encoded pointer, when there is one.
+    /// A capability pointer is no object, as C++ checks.
     fn resolve_or_copy(self: PointerBuilder, default: ?[]const u8) Error!?BuilderTarget {
         if (self.resolve()) |t| return t;
+        // `resolve` finds no object for a null or a capability pointer.
+        if (self.get() != 0) return error.UnexpectedPointerType;
         const d = default orelse return null;
         try self.copy_from(.{ .seg = d });
         return self.resolve();
@@ -1279,7 +1282,10 @@ pub const PointerBuilder = struct {
     }
 
     fn get_bytes(self: PointerBuilder) Error!?[]u8 {
-        const t = self.resolve() orelse return null;
+        const t = self.resolve() orelse {
+            if (self.get() != 0) return error.UnexpectedPointerType;
+            return null;
+        };
         if (kind_of(t.tag) != .list) return error.UnexpectedPointerType;
         const lp: ListPointer = @bitCast(t.tag);
         if (lp.element_size != .byte) return error.IncompatibleListType;
@@ -1289,7 +1295,7 @@ pub const PointerBuilder = struct {
     /// Returns the text, first copying a non-empty `default` into the
     /// message when the pointer is null, as the C++ implementation does.
     pub fn get_text(self: PointerBuilder, default: []const u8) Error![]const u8 {
-        if (default.len > 0 and self.resolve() == null) try self.set_text(default);
+        if (default.len > 0 and self.get() == 0) try self.set_text(default);
         const b = (try self.get_bytes()) orelse return default;
         if (b.len == 0 or b[b.len - 1] != 0) return error.InvalidText;
         return b[0 .. b.len - 1];
@@ -1298,7 +1304,7 @@ pub const PointerBuilder = struct {
     /// Returns the data, first copying a non-empty `default` into the
     /// message when the pointer is null.
     pub fn get_data(self: PointerBuilder, default: []const u8) Error![]const u8 {
-        if (default.len > 0 and self.resolve() == null) try self.set_data(default);
+        if (default.len > 0 and self.get() == 0) try self.set_data(default);
         return (try self.get_bytes()) orelse default;
     }
 

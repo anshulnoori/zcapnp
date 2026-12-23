@@ -604,3 +604,18 @@ test "an upgrade through a far pointer zeroes its landing pad" {
         try testing.expect(std.mem.allEqual(u8, mb.segment(1), 0));
     }
 }
+
+// As in C++, a builder's getters fail on a capability pointer instead of
+// replacing it with a new object.
+test "builder getters fail on a capability pointer" {
+    var mb = try capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const root = try (try mb.root_pointer()).init_struct(0, 3);
+    // Capability pointers to index 0, as a payload's could hold.
+    const seg: []u8 = @constCast(mb.segment(0));
+    for (0..3) |i| std.mem.writeInt(u64, seg[8 + 8 * i ..][0..8], 3, .little);
+    try testing.expectError(error.UnexpectedPointerType, root.get_pointer(0).get_struct(1, 0, null));
+    try testing.expectError(error.UnexpectedPointerType, root.get_pointer(1).get_list(.byte, 0, 0, null));
+    try testing.expectError(error.UnexpectedPointerType, root.get_pointer(2).get_text("dflt"));
+    for (0..3) |i| try testing.expectEqual(3, std.mem.readInt(u64, seg[8 + 8 * i ..][0..8], .little));
+}
