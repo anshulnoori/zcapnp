@@ -641,8 +641,6 @@ const PromiseEntry = struct {
     /// took it ends the call: a stale handle, of an earlier call in this
     /// entry, never can.
     deferred_held: std.atomic.Value(u64) = .init(0),
-    /// Set by the actor for a deferred call a shutdown took.
-    deferred_taken: bool = false,
     /// Calls on this promise's pipeline waiting for a local result.
     queued: List = .{},
     /// While its call waits in a list, unsent: that list, and the call's
@@ -3561,11 +3559,11 @@ fn fail_deferred(vat: *Vat) void {
     vat.deferred_lock.lockUncancelable(vat.io);
     vat.closed.store(true, .release);
     vat.inbox.close(vat.io);
-    for (vat.promises) |*p| p.deferred_taken = p.deferred_held.swap(0, .acq_rel) != 0;
     vat.deferred_lock.unlock(vat.io);
+    // Past the lock every task finds `closed`, so a hold left belongs to the
+    // shutdown.
     for (vat.promises, 0..) |*p, i| {
-        if (!p.deferred_taken) continue;
-        p.deferred_taken = false;
+        if (p.deferred_held.swap(0, .acq_rel) == 0) continue;
         assert(p.state == .pending and p.route == .local);
         assert(vat.deferred > 0);
         vat.deferred -= 1;
