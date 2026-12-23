@@ -33,12 +33,12 @@ pub const header_bytes_max = 2 + 8 + 4;
 
 const accept_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// The most bytes of an HTTP head a handshake reads. `accept` peeks it
-/// whole: at most what TLS's reader leaves free of its buffer, past room
-/// for a record (see `transport.Link`).
-pub const head_bytes_max = 16 * 1024;
+/// The most bytes of an HTTP head a handshake reads, as KJ's
+/// (`MAX_BUFFER` in http.c++).
+pub const head_bytes_max = 128 * 1024;
 
-/// The most bytes of a line of the head `read_response` reads.
+/// The most bytes of a line a handshake keeps: a longer line, such as a
+/// browser's cookies, is skipped as a header it does not read.
 const line_bytes_max = 4 * 1024;
 
 pub const HandshakeError = error{HandshakeFailed} || Io.Reader.Error || Io.Writer.Error;
@@ -182,9 +182,21 @@ fn take_line(
 ) HandshakeError![]const u8 {
     var line: Io.Writer = .fixed(buffer);
     const limit: Io.Limit = .limited(@min(buffer.len, left.*));
+    var kept = true;
     const n = in.streamDelimiterLimit(&line, '\n', limit) catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
-        error.WriteFailed, error.StreamTooLong => return error.HandshakeFailed,
+        error.WriteFailed => unreachable,
+        error.StreamTooLong => skip: {
+            // Too long to keep but within the head: skipped, as a line no
+            // name matches.
+            if (left.* <= buffer.len) return error.HandshakeFailed;
+            kept = false;
+            const rest: Io.Limit = .limited(left.* - buffer.len);
+            break :skip buffer.len + (in.discardDelimiterLimit('\n', rest) catch |e| switch (e) {
+                error.ReadFailed => return error.ReadFailed,
+                error.StreamTooLong => return error.HandshakeFailed,
+            });
+        },
     };
     const end = in.takeByte() catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
@@ -192,6 +204,7 @@ fn take_line(
     };
     assert(end == '\n');
     left.* -= n + 1;
+    if (!kept) return ":";
     return std.mem.trimEnd(u8, buffer[0..n], "\r");
 }
 

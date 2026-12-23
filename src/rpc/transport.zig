@@ -86,8 +86,6 @@ pub const Link = struct {
     tls_out_buffer: [write_buffer_bytes]u8,
 
     comptime {
-        // The head `websocket.accept` peeks leaves TLS room for a record.
-        assert(websocket.head_bytes_max <= read_buffer_bytes);
         // Room for several records, which TLS writes only whole.
         assert(net_out_bytes >= 3 * TlsClient.min_buffer_len);
     }

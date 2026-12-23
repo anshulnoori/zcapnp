@@ -14441,7 +14441,7 @@ const RecordReader = struct {
     }
 };
 
-test "a WebSocket handshake over TLS's reader refuses a long head instead of overrunning it" {
+test "a WebSocket handshake over TLS's reader skips a long line but refuses a long head" {
     // As `Link`'s buffer for TLS: what is read ahead, and room for a record.
     var buffer: [rpc.IoDriver.read_buffer_bytes + std.crypto.tls.Client.min_buffer_len]u8 = undefined;
     const long: [40000]u8 = @splat('a');
@@ -14455,7 +14455,14 @@ test "a WebSocket handshake over TLS's reader refuses a long head instead of ove
     var in: RecordReader = .init(&buffer, request);
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try testing.expectError(error.HandshakeFailed, ws.accept(&in.interface, &out.writer));
+    // A long line within the head is skipped, as KJ's server takes it.
+    try ws.accept(&in.interface, &out.writer);
+
+    const longer: [ws.head_bytes_max]u8 = @splat('a');
+    const too_long = "GET / HTTP/1.1\r\nX-Long: " ++ longer ++ "\r\n\r\n";
+    var in_long: RecordReader = .init(&buffer, too_long);
+    out.clearRetainingCapacity();
+    try testing.expectError(error.HandshakeFailed, ws.accept(&in_long.interface, &out.writer));
 }
 
 test "a client refuses an answer whose head goes on past head_bytes_max" {
