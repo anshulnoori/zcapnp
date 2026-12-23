@@ -2749,7 +2749,15 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     if (p.pipeline != none) vat.slot_unref(p.pipeline);
-    p.* = .{ .generation = p.generation +% 1 };
+    // A stale handle may load the hold at any time: it is already 0, and
+    // stays out of the reset's plain stores.
+    assert(p.deferred_held.load(.acquire) == 0);
+    const fresh: PromiseEntry = .{ .generation = p.generation +% 1 };
+    inline for (@typeInfo(PromiseEntry).@"struct".field_names) |name| {
+        if (comptime !std.mem.eql(u8, name, "deferred_held")) {
+            @field(p, name) = @field(fresh, name);
+        }
+    }
     // Closed by `shutdown`, after which no task takes a promise.
     vat.promise_free.putOneUncancelable(vat.io, index) catch {};
     return tail_index;
