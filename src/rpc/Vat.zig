@@ -772,8 +772,10 @@ const Session = struct {
     peer_hung_up: bool = false,
     /// The driver reads no more: see `Vat.input_ended`.
     input_ended: bool = false,
-    /// The std.Io driver's stream, which `shutdown` hangs up: a reader or
-    /// writer blocked on the peer would not end otherwise.
+    /// The stream, which `shutdown` hangs up: a reader, a writer, or a
+    /// handshake blocked on the peer would not end otherwise. The std.Io
+    /// driver keeps it while the session is taken; io_uring, during the
+    /// transport's handshake.
     stream: ?Io.net.Stream = null,
     /// Orders `shutdown`'s hang-up before the driver closes `stream`.
     stream_lock: Io.Mutex = .init,
@@ -1032,6 +1034,7 @@ answers_shared: u32 = 0,
 /// An answer ended on a session with parked frames: see `unpark`.
 unparks_pending: bool = false,
 /// The vat got `shutdown`: calls to local servers and promises fail.
+/// Atomic where `stream_keep` reads it, from an attaching task.
 stopping: bool = false,
 /// The inbox closed: tasks fail at once instead of taking entries that
 /// nothing would free any more.
@@ -1542,6 +1545,18 @@ fn stream_hang_up(vat: *Vat, s: *Session) void {
     if (s.stream) |stream| stream.shutdown(vat.io, .both) catch {};
 }
 
+/// The driver runs on `stream` from now: `shutdown` hangs it up, at once
+/// when it already ran.
+pub fn stream_keep(vat: *Vat, session: u16, stream: Io.net.Stream) void {
+    const s = &vat.sessions[session];
+    s.stream_lock.lockUncancelable(vat.io);
+    defer s.stream_lock.unlock(vat.io);
+    assert(s.stream == null);
+    s.stream = stream;
+    // `shutdown` sets `stopping` before it takes this lock.
+    if (@atomicLoad(bool, &vat.stopping, .acquire)) stream.shutdown(vat.io, .both) catch {};
+}
+
 /// The driver is about to close the stream or hand it back.
 pub fn stream_forget(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
@@ -1553,16 +1568,16 @@ pub fn stream_forget(vat: *Vat, session: u16) void {
 /// Fails what depended on each connection, ends every writer, and closes
 /// the inbox: see `Command.shutdown`.
 fn shutdown(vat: *Vat) void {
-    vat.stopping = true;
+    @atomicStore(bool, &vat.stopping, true, .release);
     for (vat.sessions, 0..) |*s, i| {
         // What depended on the session fails now, as when the
         // io_uring driver stops: what its reader posts later, such as
         // `read_ended`, finds the inbox closed.
         const failure: Failure = .init(.disconnected, "vat shut down");
         // A writer blocked on a peer that does not read ends only with
-        // the stream, also after its session ended. A free session's
-        // stream, if any, goes back to `attach`'s caller.
-        if (s.state != .free) vat.stream_hang_up(s);
+        // the stream, also after its session ended, and so does an
+        // io_uring handshake on a session taken but not yet open.
+        vat.stream_hang_up(s);
         if (s.state == .open) vat.abort_session(@intCast(i), failure);
         s.outbox.close(vat.io);
     }

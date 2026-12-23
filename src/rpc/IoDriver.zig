@@ -107,9 +107,10 @@ fn attach_session(
     session: u16,
 ) rpc.Error!u16 {
     rpc.no_delay(stream);
-    vat.sessions[session].stream = stream;
+    vat.stream_keep(session, stream);
     // Fails at once once the vat is closed.
     vat.post(io, .{ .open = session }) catch |err| {
+        vat.stream_forget(session);
         vat.session_free.putOneUncancelable(io, session) catch {};
         return err;
     };

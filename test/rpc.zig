@@ -14546,3 +14546,40 @@ test "a TLS peer's KeyUpdate races no write of the std.Io driver" {
     } else return error.NotSettled;
     _ = session;
 }
+
+/// A shutdown ends a transport's handshake with a silent client, which on
+/// io_uring runs on a session not yet open, at once instead of when the
+/// client hangs up.
+fn test_shutdown_ends_handshake(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const c, const d = try loopback(io);
+    defer c.close(io);
+    defer d.close(io);
+    var hang_up = try io.concurrent(hang_up_later, .{ io, c });
+    defer hang_up.await(io);
+    const transport: rpc.Transport = .{ .websocket = .server };
+    var attaching = try io.concurrent(Node.attach_over, .{ &node, io, &connections, d, transport });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    switch (driver) {
+        .websocket => rpc.IoDriver.shutdown(&node.vat, io),
+        else => node.stop(io),
+    }
+    try testing.expectError(error.Disconnected, attaching.await(io));
+    const elapsed = Io.Clock.awake.now(io).nanoseconds - start;
+    try testing.expect(elapsed < 500 * std.time.ns_per_ms);
+}
+
+test "a vat shutdown ends a transport handshake in progress" {
+    try test_shutdown_ends_handshake(.websocket);
+    if (builtin.os.tag == .linux) try test_shutdown_ends_handshake(.uring_websocket);
+}

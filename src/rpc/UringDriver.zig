@@ -265,7 +265,12 @@ fn attach_with(
         const l = try driver.gpa.create(Layer);
         l.* = .{ .link = undefined, .out = .init(driver.gpa) };
         layer = l;
-        l.link.open(io, stream, transport) catch |err| {
+        // A shutdown meanwhile hangs up the stream to end the handshake,
+        // which the session, not yet open, does not tell it about.
+        vat.stream_keep(session, stream);
+        const opened = l.link.open(io, stream, transport);
+        vat.stream_forget(session);
+        opened catch |err| {
             return if (l.link.canceled(err)) error.Canceled else error.Disconnected;
         };
         l.link.redirect(&l.out.writer);
