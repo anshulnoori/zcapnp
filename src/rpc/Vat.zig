@@ -2889,12 +2889,17 @@ fn run_tails_and_unparks(vat: *Vat) void {
     // A slot may have freed, here or in a task that gave one back. Those
     // that find none park again.
     while (vat.slot_parked.pop()) |session| vat.unparks.add(session);
-    while (vat.unparks.count > 0 or vat.due.count > 0 or vat.servers_due != none) {
+    // Each turn after the first is due to an answer that ended, a question
+    // that settled or a stream call that ended in the turn before: each
+    // ends a promise or frees a slot.
+    for (0..vat.promises.len + vat.slots.len + 1) |_| {
+        if (vat.unparks.count == 0 and vat.due.count == 0 and vat.servers_due == none) return;
         while (vat.unparks.pop()) |session| vat.unpark(session);
         vat.servers_redeliver();
         vat.send_due();
         vat.run_tails();
     }
+    unreachable;
 }
 
 /// Each node in `servers_due` takes the calls that waited, and drops the
@@ -3017,8 +3022,9 @@ fn run_deferred(vat: *Vat) void {
     assert(vat.servers_due == none);
 }
 
+/// What a teardown leaves due waits for `run_deferred`'s next turn. Each
+/// session aborts once: a teardown closes it.
 fn run_aborts(vat: *Vat) void {
-    // Each session aborts once: a teardown closes it.
     while (vat.aborts.pop()) |session| {
         const s = &vat.sessions[session];
         const failure = s.abort orelse continue;
@@ -3029,8 +3035,6 @@ fn run_aborts(vat: *Vat) void {
             s.outbox.close(vat.io);
             vat.touch(s);
         }
-        // A teardown can free another session's question.
-        vat.send_due();
     }
 }
 
@@ -5140,7 +5144,8 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
         // held until its turn is over. One already done takes nothing, and
         // may be on its way out: its tail can fail while it is freed.
         const tail_of = vat.promises[at].tail_of;
-        const up = if (tail_of != none and vat.promises[tail_of].state == .pending) tail_of else none;
+        const up_pending = tail_of != none and vat.promises[tail_of].state == .pending;
+        const up = if (up_pending) tail_of else none;
         if (up != none) vat.promise_ref(up);
         vat.complete_one(at, at_result, at_failure);
         const goes_on = up != none and vat.promises[up].state == .pending;
