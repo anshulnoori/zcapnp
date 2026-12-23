@@ -1404,6 +1404,7 @@ fn test_promise_resolves_before_send(driver: Driver) !void {
     // client's own bootstrap.
     const promise = try server.promise_client();
     server.set_bootstrap(promise);
+    defer promise.release(io);
     const client_session, const server_session = try chain.connect(io, 0, 1);
 
     const cap: t.TestCallOrder.Client = .{ .raw = try client.bootstrap(io, client_session) };
@@ -1494,6 +1495,44 @@ fn test_dropping_capability_during_call(driver: Driver) !void {
     try testing.expectEqual(0, maker.live.load(.monotonic));
 }
 
+/// The vat keeps a reference of its own to its bootstrap, so the caller
+/// may release its copy: the peer still gets that capability, not one that
+/// reused its entry.
+fn test_set_bootstrap_borrows(driver: Driver) !void {
+    const io = testing.io;
+    var chain: Chain = .{};
+    defer chain.deinit(io);
+    const client = try chain.add(io, driver, null);
+    const server = try chain.add(io, driver, null);
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    const boot = try server.local_client(io, rpc.Server.of(TestInterface, &impl));
+    server.set_bootstrap(boot);
+    boot.release(io);
+    _ = try server.sync(io);
+    var other_count: Counter = .init(0);
+    var other_impl: TestInterfaceImpl = .{ .call_count = &other_count };
+    const other = try server.local_client(io, rpc.Server.of(TestInterface, &other_impl));
+    defer other.release(io);
+    const session, _ = try chain.connect(io, 0, 1);
+    const cap: TestInterface.Client = .{ .raw = try client.bootstrap(io, session) };
+    defer cap.raw.release(io);
+    var request = try cap.foo(io);
+    defer request.deinit(io);
+    const params = try request.params();
+    params.set_i(123);
+    params.set_j(true);
+    var promise = try request.send(io);
+    defer promise.deinit(io);
+    _ = try promise.wait(io);
+    try testing.expectEqual(1, count.load(.monotonic));
+    try testing.expectEqual(0, other_count.load(.monotonic));
+}
+
+test "set_bootstrap keeps a reference of its own" {
+    for (drivers) |driver| try test_set_bootstrap_borrows(driver);
+}
+
 /// "Two-hop embargo": `Embargo` through a proxy vat in the middle, whose
 /// bootstrap is the server's, so disembargoes run on both hops at once.
 fn test_two_hop_embargo(driver: Driver) !void {
@@ -1509,6 +1548,7 @@ fn test_two_hop_embargo(driver: Driver) !void {
     impl.vat = server;
     const front = try proxy.promise_client();
     proxy.set_bootstrap(front);
+    defer front.release(io);
     const proxy_back, _ = try chain.connect(io, 1, 2);
     proxy.promise_resolve(io, front, try proxy.bootstrap(io, proxy_back));
     const client_session, _ = try chain.connect(io, 0, 1);
@@ -5162,6 +5202,7 @@ fn test_streaming_over_a_chain(driver: Driver) !void {
     const server = try chain.add(io, driver, null);
     const remote = try server.promise_client();
     server.set_bootstrap(remote);
+    defer remote.release(io);
     const promise = try rpc.new_promise(Streaming.Client, client);
     defer promise.client.raw.release(io);
     const window = Pair.options.calls_max / 2;
@@ -5215,6 +5256,7 @@ fn test_streaming_then_unwrap(driver: Driver) !void {
     const server = try chain.add(io, driver, null);
     const promise = try server.promise_client();
     server.set_bootstrap(promise);
+    defer promise.release(io);
     const client_session, const server_session = try chain.connect(io, 0, 1);
     const cap: Streaming.Client = .{ .raw = try client.bootstrap(io, client_session) };
     defer cap.raw.release(io);

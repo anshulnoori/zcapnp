@@ -2559,12 +2559,14 @@ pub fn local_server(vat: *Vat, io: Io, c: Client) Error!?Server {
 
 /// Serves `c` as the capability a peer's `Bootstrap` gets, instead of
 /// `Options.bootstrap`: a capability from another connection, for a proxy,
-/// or a promise. Takes the reference, which the vat keeps. Call it before
-/// the vat serves any connection.
+/// or a promise. The vat takes a reference of its own, which it keeps, and
+/// the caller keeps its own, as `Resolver.resolve` does. Call it before the
+/// vat serves any connection.
 pub fn set_bootstrap(vat: *Vat, c: Client) void {
     vat.check_client(c);
     assert(vat.bootstrap_client == none);
     assert(vat.options.bootstrap == null);
+    vat.client_dup(c);
     vat.bootstrap_client = c.index;
 }
 
