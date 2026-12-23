@@ -2756,6 +2756,55 @@ test "metrics and the session hook follow a session" {
     }
 }
 
+/// Sends a stream call from `Options.on_session` once a session closes.
+const StreamingHook = struct {
+    io: Io,
+    target: ?rpc.Client = null,
+    sent: std.atomic.Value(bool) = .init(false),
+
+    fn call(context: *anyopaque, event: rpc.Vat.SessionEvent) void {
+        const self: *StreamingHook = @ptrCast(@alignCast(context));
+        if (event.event != .close) return;
+        const target: Streaming.Client = .{ .raw = self.target.? };
+        var request = target.do_stream_i(self.io) catch return;
+        const params = request.params() catch return request.deinit(self.io);
+        params.set_i(5);
+        request.send_stream(self.io) catch return;
+        self.sent.store(true, .release);
+    }
+};
+
+/// The session hook runs as a server method does: a stream call it sends
+/// to a server of the same vat returns once queued, where waiting for its
+/// window would wait for the actor running the hook.
+fn test_session_hook_calls(driver: Driver) !void {
+    const io = testing.io;
+    var hook: StreamingHook = .{ .io = io };
+    var options = Pair.options;
+    options.on_session = .{ .context = &hook, .call = StreamingHook.call };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var sink: TestStreamingImpl = .{};
+    const target = try vat.local_client(io, rpc.Server.of(Streaming, &sink));
+    defer target.release(io);
+    hook.target = target;
+    raw.stream.shutdown(io, .both) catch {};
+    for (0..2000) |_| {
+        if (hook.sent.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.HookStuck;
+    try wait_running(io, vat, &sink);
+    sink.fulfill(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(5, sink.i_sum);
+}
+
+test "the session hook may send calls, as a server method may" {
+    for (drivers) |driver| try test_session_hook_calls(driver);
+}
+
 fn test_abort(driver: Driver) !void {
     const io = testing.io;
     var raw: Raw = undefined;

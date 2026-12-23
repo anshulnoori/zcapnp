@@ -192,7 +192,8 @@ and the slots, sessions, questions, answers, and queued bytes in use, in all
 and for the busiest session. `vat.session_usage(io, session)` gives one
 session's bytes and messages in and out, and what waits to be written.
 `Options.on_session` is told on the actor when a session opens, aborts, and
-closes. Per call, this costs two byte counts.
+closes. It may call what a server method may, and must not wait for the vat.
+Per call, this costs two byte counts.
 
 `attach_over`, on either driver, runs a connection over the transports the
 C++ reference offers besides TCP. With `.websocket`, each message travels as

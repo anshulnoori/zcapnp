@@ -83,8 +83,11 @@ pub const Options = struct {
     slots_max: ?u32 = null,
     /// The capability a peer's `Bootstrap` gets.
     bootstrap: ?Server = null,
-    /// Told on the actor when a session opens, aborts, and closes. Like a
-    /// server method, it must not block or wait for the vat.
+    /// Told on the actor when a session opens, aborts, and closes. It runs
+    /// as a server method does, and may call what a method may: make and
+    /// drop capabilities, and send calls, which go once it returns. Waiting
+    /// for the vat, in `sync`, `metrics`, `session_usage`, or on a promise,
+    /// panics, as only the actor running the hook could end the wait.
     on_session: ?SessionHook = null,
 };
 
@@ -2229,10 +2232,14 @@ fn count_session_usage(vat: *Vat, barrier: *Snapshot(SessionUsage)) void {
     barrier.event.set(vat.io);
 }
 
-/// Tells `Options.on_session`, if set.
+/// Tells `Options.on_session`, if set. The hook runs on the actor, as a
+/// server method does.
 fn session_event(vat: *Vat, event: SessionEvent) void {
     const hook = vat.options.on_session orelse return;
+    const outer = method_vat;
+    method_vat = vat;
     hook.call(hook.context, event);
+    method_vat = outer;
 }
 
 fn wake_later(vat: *Vat, index: u32) void {
