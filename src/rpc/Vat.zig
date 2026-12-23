@@ -403,8 +403,8 @@ pub const SlotStack = struct {
     /// Waits for a free slot, or for `reserve` to be set, which this then
     /// clears and returns `index` for.
     pub fn take_or(stack: *SlotStack, io: Io, reserve: *std.atomic.Value(bool), index: u32) Io.Cancelable!u32 {
-        if (stack.pop()) |i| return i;
         if (reserve.swap(false, .acquire)) return index;
+        if (stack.pop()) |i| return i;
         try stack.mutex.lock(io);
         defer stack.mutex.unlock(io);
         // Counted before the second look, as in `take`: `wake` follows
@@ -412,8 +412,8 @@ pub const SlotStack = struct {
         _ = stack.waiters.fetchAdd(1, .seq_cst);
         defer _ = stack.waiters.fetchSub(1, .monotonic);
         while (true) {
-            if (stack.pop()) |i| return i;
             if (reserve.swap(false, .seq_cst)) return index;
+            if (stack.pop()) |i| return i;
             try stack.freed.wait(io, &stack.mutex);
         }
     }
@@ -1877,13 +1877,15 @@ pub fn try_take_big(vat: *Vat) ?u32 {
 }
 
 /// A slot for a driver to read a frame of `session` into, if one is free
-/// now: from the vat's free slots, or the session's own. Actor only.
+/// now: the session's own first, so a reader waiting on an idle peer holds
+/// none the vat's other sessions could send from, else the vat's free
+/// slots. Actor only.
 pub fn read_slot_try(vat: *Vat, session: u16) ?u32 {
-    return vat.try_take_big() orelse vat.reserve_take(session);
+    return vat.reserve_take(session) orelse vat.try_take_big();
 }
 
-/// Waits for a slot to read a frame of `session` into: from the vat's free
-/// slots, or the session's own once it is free. Any task.
+/// Waits for a slot to read a frame of `session` into: the session's own
+/// first, as in `read_slot_try`, else the vat's free slots. Any task.
 pub fn read_slot_take(vat: *Vat, io: Io, session: u16) Io.Cancelable!u32 {
     const s = &vat.sessions[session];
     return vat.slots_free.take_or(io, &s.reserve_free, vat.reserve_slot(session));
