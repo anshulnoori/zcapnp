@@ -2986,9 +2986,9 @@ fn test_take_from_other_question_names_an_untaken_redirect(driver: Driver) !void
     }
 }
 
-/// A tail call to a pipeline on the call it ends would wait for its own
-/// result: a peer passes `echo` a capability in that call's own answer.
-/// It fails, and nothing is left held, where it once queued on itself.
+/// A peer passes `echo` a capability in that call's own answer, to which
+/// it tail-calls. The capability is broken, as in `rpc.c++`, so the tail
+/// call fails and nothing is left held, where it once queued on itself.
 fn test_tail_call_to_its_own_pipeline(driver: Driver) !void {
     const io = testing.io;
     for ([_]bool{ false, true }) |field| {
@@ -3011,7 +3011,7 @@ fn test_tail_call_to_its_own_pipeline(driver: Driver) !void {
         const ret = try (try m.get_root(rpc.wire.Message)).get_return();
         try testing.expectEqual(.exception, ret.which());
         try testing.expectEqualStrings(
-            "call waits for its own result",
+            "pipeline on a call that returned no capabilities or was finished",
             try (try ret.get_exception()).get_reason(),
         );
         try expect_freed_on_disconnect(io, &r);
@@ -12471,6 +12471,76 @@ fn test_pipelined_chain_walks_little(driver: Driver) !void {
 
 test "a chain of pipelined local calls is not walked once per call" {
     for (drivers) |driver| try test_pipelined_chain_walks_little(driver);
+}
+
+/// Gives out the capability it was given.
+const CapGiver = struct {
+    cap: rpc.Client = .{},
+
+    pub const partial = true;
+
+    pub fn get_held(self: *CapGiver, call: rpc.Call(MoreStuff.Methods.get_held)) rpc.Error!void {
+        try (try call.results()).set_cap(.{ .raw = self.cap });
+    }
+};
+
+/// A call whose params name its own answer gets a broken capability, as in
+/// `rpc.c++`, which reads them before it records the answer. A pipeline
+/// there would put the call's own answer on the walk of each call of a
+/// chain, so every call would walk the whole chain.
+fn test_self_answer_chain_walks_little(driver: Driver) !void {
+    const io = testing.io;
+    const n = 64;
+    var impl: CapGiver = .{};
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(MoreStuff, &impl), .{
+        .sessions_max = 1,
+        .calls_max = n + 2,
+        .caps_max = 16,
+        .message_bytes_max = 16 * 1024,
+    });
+    defer raw.deinit(io);
+    const promise = try rpc.new_promise(TestInterface.Client, &raw.node.vat);
+    impl.cap = promise.client.raw;
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const boot = try raw.bootstrap_export(io);
+    try raw.send_call(io, &minter, .{
+        .question = 1,
+        .target = boot,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_held.id,
+    });
+    const id = blk: {
+        var reply = try raw.next_return(1);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        break :blk (try (try ret.get_results()).get_cap_table()).get(0).get_sender_promise();
+    };
+    _ = try raw.sync(io, 0);
+    rpc.Vat.test_walk_steps = 0;
+    // Each call waits on the one before, down to the unresolved promise.
+    for (2..n + 2) |q| {
+        try raw.send_call(io, &minter, .{
+            .question = @intCast(q),
+            .target = id,
+            .interface_id = TestInterface.type_id,
+            .method_id = TestInterface.Methods.foo.id,
+            .caps = &.{.{ .receiver_answer = @intCast(q) }},
+            .promised = if (q == 2) null else @intCast(q - 1),
+        });
+    }
+    _ = try raw.sync(io, 0);
+    const steps = rpc.Vat.test_walk_steps;
+    promise.resolver.reject(io, .init(.failed, "done"));
+    _ = try raw.sync(io, 0);
+    // A walk per call to the chain's root would take n(n-1)/2 = 2016.
+    try testing.expect(steps < 4 * n);
+}
+
+test "a chain of calls whose params name their own answers is not walked once per call" {
+    for (drivers) |driver| try test_self_answer_chain_walks_little(driver);
 }
 
 fn finish_later(io: Io, d: *rpc.Deferred(TestInterface.Methods.foo)) void {

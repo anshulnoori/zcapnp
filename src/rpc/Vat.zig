@@ -4867,16 +4867,19 @@ fn read_cap_table(
     const table = &vat.slots[index].caps;
     assert(table.count == 0);
     if (list.len() > table.clients.len) return vat.violate("too many capabilities in a message");
+    const own = vat.slots[index].promise.index;
     for (0..list.len()) |i| {
-        const c = try vat.read_descriptor(session, list.get(@intCast(i)));
+        const c = try vat.read_descriptor(session, list.get(@intCast(i)), own);
         _ = table.add(c) catch unreachable;
     }
 }
 
+/// `own` is the promise of the call whose params hold `d`, if any.
 fn read_descriptor(
     vat: *Vat,
     session: u16,
     d: wire.CapDescriptor.Reader,
+    own: u32,
 ) (Error || Violation)!Client {
     // Handlers run on open sessions, and nothing aborts one midway.
     assert(vat.sessions[session].state == .open);
@@ -4885,7 +4888,7 @@ fn read_descriptor(
         .sender_hosted => vat.import_client(session, d.get_sender_hosted(), false),
         .sender_promise => vat.import_client(session, d.get_sender_promise(), true),
         .receiver_hosted => vat.export_client(session, d.get_receiver_hosted()),
-        .receiver_answer => vat.answer_client(session, try d.get_receiver_answer()),
+        .receiver_answer => vat.answer_client(session, try d.get_receiver_answer(), own),
         // A vat without third-party handoff uses the vine, as `rpc.capnp` says.
         .third_party_hosted => vat.import_client(
             session,
@@ -4899,7 +4902,7 @@ fn read_descriptor(
 fn read_target(vat: *Vat, session: u16, t: wire.MessageTarget.Reader) (Error || Violation)!Client {
     return switch (t.which()) {
         .imported_cap => vat.export_client(session, t.get_imported_cap()),
-        .promised_answer => vat.answer_client(session, try t.get_promised_answer()),
+        .promised_answer => vat.answer_client(session, try t.get_promised_answer(), none),
         _ => vat.violate("unknown message target"),
     };
 }
@@ -4913,11 +4916,15 @@ fn answer_client(
     vat: *Vat,
     session: u16,
     pa: wire.PromisedAnswer.Reader,
+    own: u32,
 ) (Error || Violation)!Client {
     const s = &vat.sessions[session];
     // As in `rpc.c++`: the answer may have ended with a `Return` marked
-    // `noFinishNeeded`, which had no caps to pipeline on.
-    const answer = s.answers.getContext(pa.get_question_id(), vat.ids) orelse {
+    // `noFinishNeeded`, which had no caps to pipeline on. A call's params
+    // are read there before its answer is recorded, so one naming its own
+    // answer finds none.
+    const found = s.answers.getContext(pa.get_question_id(), vat.ids);
+    const answer = if (found != null and found.? != own) found.? else {
         const c = vat.client_new_for(session, .{ .broken = .init(
             .failed,
             "pipeline on a call that returned no capabilities or was finished",
@@ -5476,7 +5483,7 @@ fn handle_resolve(vat: *Vat, session: u16, r: wire.Resolve.Reader) (Error || Vio
     var resolution: Client = .{};
     var failure: ?Failure = null;
     switch (r.which()) {
-        .cap => resolution = try vat.read_descriptor(session, try r.get_cap()),
+        .cap => resolution = try vat.read_descriptor(session, try r.get_cap(), none),
         .exception => failure = failure_of(try r.get_exception()),
         _ => return vat.violate("unknown resolution"),
     }
