@@ -240,6 +240,12 @@ pub const Descriptor = union(enum) {
         }
     }
 
+    /// Words `write` builds.
+    fn words(d: Descriptor) u32 {
+        const extra = if (d == .receiver_answer) promised_words(d.receiver_answer.ops) else 0;
+        return struct_words(wire.CapDescriptor) + extra;
+    }
+
     /// The export a descriptor this vat wrote added to, if any.
     fn export_id(d: Descriptor) ?u32 {
         return switch (d) {
@@ -262,10 +268,30 @@ pub const RecordFailure = struct {
         reasons: []const Failure,
     ) layout.Error!void {
         e.set_type(f.kind);
-        const text = if (f.reason == reason_none) @tagName(f.kind) else reasons[f.reason].reason();
-        try e.set_reason(text);
+        try e.set_reason(f.text(reasons));
+    }
+
+    fn text(f: RecordFailure, reasons: []const Failure) []const u8 {
+        return if (f.reason == reason_none) @tagName(f.kind) else reasons[f.reason].reason();
+    }
+
+    /// Words `write` builds: the exception, and its reason with a NUL.
+    fn words(f: RecordFailure, reasons: []const Failure) u32 {
+        const bytes: u32 = @intCast(f.text(reasons).len + 1);
+        return struct_words(wire.Exception) + (bytes + word_bytes - 1) / word_bytes;
     }
 };
+
+/// Words a struct of type `T` takes in a message.
+fn struct_words(comptime T: type) u32 {
+    return T.data_words + T.ptr_count;
+}
+
+/// Words `write_promised` builds for a path of `ops`: the answer, and its
+/// transform, a list of structs behind a tag word.
+fn promised_words(ops: Ops) u32 {
+    return struct_words(wire.PromisedAnswer) + 1 + ops.count * struct_words(wire.PromisedAnswer.Op);
+}
 
 pub const reason_none = std.math.maxInt(u16);
 
@@ -297,6 +323,30 @@ pub const Record = union(enum) {
         context: union(enum) { sender_loopback: u32, receiver_loopback: u32 },
     },
     abort: RecordFailure,
+
+    /// Bytes of the frame `build` makes, from the schema's struct sizes,
+    /// without building it: its segment table, root pointer, `Message`,
+    /// and what that holds. A test checks each kind against `build`.
+    pub fn frame_bytes(record: *const Record, reasons: []const Failure) u32 {
+        const body: u32 = switch (record.*) {
+            .bootstrap => struct_words(wire.Bootstrap),
+            .finish => struct_words(wire.Finish),
+            .@"return" => |r| struct_words(wire.Return) + switch (r.result) {
+                .empty => struct_words(wire.Payload),
+                .sent_elsewhere, .canceled, .take_from_other => 0,
+                .failure => |f| f.words(reasons),
+            },
+            .release => struct_words(wire.Release),
+            .resolve => |r| struct_words(wire.Resolve) + switch (r.to) {
+                .cap => |d| d.words(),
+                .failure => |f| f.words(reasons),
+            },
+            .disembargo => |d| struct_words(wire.Disembargo) + struct_words(wire.MessageTarget) +
+                if (d.target == .promised) promised_words(d.target.promised.ops) else 0,
+            .abort => |f| f.words(reasons),
+        };
+        return (2 + struct_words(wire.Message) + body) * word_bytes;
+    }
 
     fn failure(record: *const Record) ?RecordFailure {
         return switch (record.*) {

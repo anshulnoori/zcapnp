@@ -5480,6 +5480,58 @@ fn test_streaming_survives_dropped_client(driver: Driver) !void {
     try settle(io, &pair, 0);
 }
 
+// A record's frame is as large as `Record.frame_bytes` says, for every
+// kind and variant.
+test "a record's frame size is known without building it" {
+    const Vat = rpc.Vat;
+    var ops: Vat.Ops = .{};
+    ops.push(3);
+    ops.push(1);
+    const reasons = [_]Vat.Failure{ .init(.failed, "seven b"), .init(.failed, "eight by") };
+    const failures = [_]Vat.RecordFailure{
+        .{ .kind = .failed, .reason = 0 },
+        .{ .kind = .failed, .reason = 1 },
+        .{ .kind = .unimplemented },
+    };
+    var records: std.ArrayList(Vat.Record) = .empty;
+    defer records.deinit(testing.allocator);
+    const a = testing.allocator;
+    try records.appendSlice(a, &.{
+        .{ .bootstrap = 4 },
+        .{ .finish = .{ .question = 4, .release = true } },
+        .{ .release = .{ .id = 4, .count = 9 } },
+        .{ .@"return" = .{ .id = 4, .result = .empty } },
+        .{ .@"return" = .{ .id = 4, .result = .sent_elsewhere } },
+        .{ .@"return" = .{ .id = 4, .result = .canceled } },
+        .{ .@"return" = .{ .id = 4, .result = .{ .take_from_other = 5 } } },
+        .{ .resolve = .{ .id = 4, .to = .{ .cap = .none } } },
+        .{ .resolve = .{ .id = 4, .to = .{ .cap = .{ .sender_hosted = 2 } } } },
+        .{ .resolve = .{ .id = 4, .to = .{ .cap = .{ .receiver_answer = .{
+            .question = 9,
+            .ops = .{},
+        } } } } },
+        .{ .resolve = .{ .id = 4, .to = .{ .cap = .{ .receiver_answer = .{
+            .question = 9,
+            .ops = ops,
+        } } } } },
+        .{ .disembargo = .{ .target = .{ .imported = 2 }, .context = .{ .sender_loopback = 1 } } },
+        .{ .disembargo = .{
+            .target = .{ .promised = .{ .question = 9, .ops = ops } },
+            .context = .{ .receiver_loopback = 3 },
+        } },
+    });
+    for (failures) |f| try records.appendSlice(a, &.{
+        .{ .@"return" = .{ .id = 4, .result = .{ .failure = f } } },
+        .{ .resolve = .{ .id = 4, .to = .{ .failure = f } } },
+        .{ .abort = f },
+    });
+    for (records.items) |*record| {
+        var buffer: Vat.RecordBuffer = .{};
+        const frame = Vat.encode_record(record, &reasons, &buffer);
+        try testing.expectEqual(frame.len, record.frame_bytes(&reasons));
+    }
+}
+
 // Every record at its largest builds into a record buffer, and reads back.
 test "records fit their buffer" {
     const Vat = rpc.Vat;
