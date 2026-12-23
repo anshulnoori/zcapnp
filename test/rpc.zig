@@ -6748,12 +6748,14 @@ fn test_finish_twice(driver: Driver) !void {
     _ = try r.raw.sync(io, 1);
     try r.raw.send_finish(io, 1, false);
     try r.raw.send_finish(io, 1, false);
-    try r.raw.expect_violation(io, 9);
+    // Ignored, as by `rpc.c++`: the call still gets its `Return`.
     if (r.impl.never) |*d| d.fail(io, .init(.failed, "test over"));
     r.impl.never = null;
+    var ret = try r.raw.next_return(1);
+    ret.deinit();
 }
 
-test "a second Finish for a question aborts" {
+test "a second Finish for a call still running is ignored, as C++" {
     for (drivers) |driver| try test_finish_twice(driver);
 }
 

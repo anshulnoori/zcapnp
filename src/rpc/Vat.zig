@@ -4798,7 +4798,8 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
     // `Return` marked `noFinishNeeded` is ignored, so any unknown one is.
     const index = s.answers.getContext(finish.get_question_id(), vat.ids) orelse return;
     const p = &vat.promises[index];
-    if (p.answer.?.finished) return vat.violate("finish sent twice");
+    // `rpc.c++` runs a second one for a call still running, to no effect.
+    if (p.answer.?.finished) return;
     if (p.state == .pending) {
         // As in `rpc.c++`, the caller still gets a `Return`, `canceled`,
         // and its question id stays taken until then.
