@@ -10601,6 +10601,42 @@ fn test_stream_tail_dropped(driver: Driver) !void {
     for (backend.held[0..backend.count]) |*d| d.finish(io, null);
 }
 
+// A call queued behind a stream call that is dropped during its tail call
+// ran its server method inside the free of the stream call's promise. It
+// now runs once the command is handled.
+test "a call queued behind a dropped stream call runs after the free" {
+    for (drivers) |driver| try test_stream_tail_dropped_queued(driver);
+}
+
+fn test_stream_tail_dropped_queued(driver: Driver) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const vat = &node.vat;
+    var backend: DeferAll = .{};
+    const backend_cap = try vat.local_client(io, backend.server());
+    defer backend_cap.release(io);
+    var proxy: StreamTailProxy = .{ .backend = backend_cap };
+    const proxy_cap = try vat.local_client(io, proxy.server());
+    defer proxy_cap.release(io);
+    var first = try (try vat.request_start(io, proxy_cap, 1, 0)).send(io);
+    var second = try (try vat.request_start(io, proxy_cap, 1, 0)).send(io);
+    defer second.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(1, backend.count);
+    try testing.expectEqual(1, proxy.calls);
+    first.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(2, proxy.calls);
+    for (backend.held[0..backend.count]) |*d| d.finish(io, null);
+}
+
 /// Holds the two capabilities its call's params name, calls the first,
 /// and defers its return.
 const EmbargoCycleServer = struct {

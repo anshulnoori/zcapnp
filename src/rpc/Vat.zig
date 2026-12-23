@@ -667,6 +667,10 @@ const NodeStream = struct {
     failed: u32 = none,
     /// A local server runs a stream call: later calls wait in `queued`.
     busy: bool = false,
+    /// Its local server's stream call was freed, and the calls that waited
+    /// go once the command is handled: the next in `Vat.servers_due`.
+    due: bool = false,
+    due_next: u32 = none,
 };
 
 /// A promise's part in streaming.
@@ -1383,6 +1387,9 @@ tails: List = .{},
 /// Calls to deliver once the redeliveries running return: see
 /// `redeliver_list`.
 ready: List = .{},
+/// Nodes whose local server's stream call was freed, linked through
+/// `NodeStream.due_next`: see `servers_redeliver`.
+servers_due: u32 = none,
 /// Redeliveries running, one inside another.
 redelivering: u32 = 0,
 /// Peers' disembargoes waiting to be reflected: see `reflections_max`.
@@ -2875,16 +2882,56 @@ fn park(vat: *Vat, session: u16, index: u32) void {
 /// finds none free. Tail calls those frames start, and the calls sent, may
 /// end answers or settle questions in turn.
 fn run_tails_and_unparks(vat: *Vat) void {
+    vat.servers_redeliver();
     vat.send_due();
     vat.run_tails();
     // A slot may have freed, here or in a task that gave one back. Those
     // that find none park again.
     while (vat.slot_parked.pop()) |session| vat.unparks.add(session);
-    while (vat.unparks.count > 0 or vat.due.count > 0) {
+    while (vat.unparks.count > 0 or vat.due.count > 0 or vat.servers_due != none) {
         while (vat.unparks.pop()) |session| vat.unpark(session);
+        vat.servers_redeliver();
         vat.send_due();
         vat.run_tails();
     }
+}
+
+/// A stream call on a local server is freed, during its tail call: the
+/// server takes the calls that waited once the command is handled, as
+/// `send_due` sends, since freeing runs no call.
+fn server_due(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    assert(p.stream.role == .server);
+    // Nobody holds the promise, so nothing could see the failure.
+    assert(!p.failed);
+    const node = p.stream.node;
+    p.stream.role = .none;
+    p.stream.node = .{};
+    const w = &vat.clients[node.index].stream;
+    assert(vat.clients[node.index].generation == node.generation);
+    assert(w.busy);
+    assert(!w.due);
+    w.due = true;
+    w.due_next = vat.servers_due;
+    vat.servers_due = node.index;
+}
+
+/// Each node in `servers_due` takes the calls that waited, and drops the
+/// reference `stream_serve` took. Those calls can free more stream calls.
+fn servers_redeliver(vat: *Vat) void {
+    for (0..vat.clients.len + 1) |_| {
+        const at = vat.servers_due;
+        if (at == none) return;
+        const e = &vat.clients[at];
+        assert(e.stream.due and e.stream.busy);
+        vat.servers_due = e.stream.due_next;
+        e.stream.due = false;
+        e.stream.due_next = none;
+        e.stream.busy = false;
+        vat.redeliver_uncanceled(&e.queued);
+        vat.client_unref_index(at);
+    }
+    unreachable;
 }
 
 /// Sends the calls waiting for questions that settled, in the order they
@@ -2976,6 +3023,7 @@ fn run_deferred(vat: *Vat) void {
     assert(vat.tails.head == none);
     assert(vat.unparks.count == 0);
     assert(vat.due.count == 0);
+    assert(vat.servers_due == none);
 }
 
 fn run_aborts(vat: *Vat) void {
@@ -3584,6 +3632,10 @@ fn promise_free_ready(vat: *Vat, index: u32) bool {
 /// A loop: a peer chains tail links with `takeFromOtherQuestion` on calls
 /// this vat forwards back to it, as many as there are promises.
 fn promise_free_now(vat: *Vat, index: u32) void {
+    // Freeing drops references, which can free more entries, but starts
+    // no call: what it lets go waits for the end of the command.
+    frees_running += 1;
+    defer frees_running -= 1;
     var at = index;
     for (0..vat.promises.len) |_| {
         const tail = vat.promise_free_one(at);
@@ -3625,7 +3677,7 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
     // ended with a tail call and lost its caller cancels that: its server
     // takes the next call, as it would once the tail call returned.
     assert(p.stream.role != .window);
-    if (p.stream.role == .server) vat.stream_ended(index);
+    if (p.stream.role == .server) vat.server_due(index);
     if (p.result != none) vat.slot_unref(p.result);
     if (p.params != none) vat.slot_unref(p.params);
     if (p.pipeline != none) vat.slot_unref(p.pipeline);
@@ -4717,6 +4769,10 @@ threadlocal var method_vat: ?*const Vat = null;
 /// a `Finish` and settles a question, and must complete or take nothing.
 threadlocal var freeing: bool = false;
 
+/// How many `promise_free_now` run on this thread, the actor's, one inside
+/// another: no server method starts meanwhile.
+threadlocal var frees_running: u32 = 0;
+
 /// Whether a server method of this vat runs on this thread: it runs on the
 /// actor, so it must not wait for what only the actor does.
 fn in_method(vat: *const Vat) bool {
@@ -4745,6 +4801,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     // target too, so the server lives until the call returns, even once
     // the caller dropped the capability, as in C++.
     p.params = index;
+    assert(!freeing and frees_running == 0);
     const outer = method_vat;
     method_vat = vat;
     const dispatched = server.vtable.dispatch(server.ptr, &ctx);
