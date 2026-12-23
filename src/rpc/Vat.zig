@@ -1330,6 +1330,9 @@ slots_free: SlotStack,
 /// Actor only.
 slots_cache: [slots_cache_max]u32 = undefined,
 slots_cached: u32 = 0,
+/// Promises the actor freed and keeps for itself, as `slots_cache`.
+promises_cache: [slots_cache_max]u32 = undefined,
+promises_cached: u32 = 0,
 /// Probes, named in lists by `slots.len` plus their index.
 probes: []Probe,
 probe_free: Io.Queue(u32),
@@ -2189,6 +2192,7 @@ fn shutdown(vat: *Vat) void {
     vat.session_free.close(vat.io);
     // Nothing frees an entry to a task from now on: a task waiting for one
     // fails `Closed`, as one that asks after this does.
+    vat.promises_spill();
     vat.promise_free.close(vat.io);
     vat.slots_free.close(vat.io);
 }
@@ -2410,6 +2414,7 @@ fn reserve_put(vat: *Vat, io: Io, index: u32) void {
 /// Hands the slots the actor holds free to every task. Actor only, after
 /// each batch of commands.
 pub fn slots_spill(vat: *Vat) void {
+    vat.promises_spill();
     if (vat.slots_cached == 0) return;
     vat.slots_free.put_all(vat.io, vat.slots_cache[0..vat.slots_cached]);
     vat.slots_cached = 0;
@@ -3557,6 +3562,14 @@ fn promise_init(vat: *Vat, index: u32, refs: u32) void {
     p.refs.store(refs, .monotonic);
 }
 
+/// Hands the promises the actor holds free to every task. Actor only.
+fn promises_spill(vat: *Vat) void {
+    for (vat.promises_cache[0..vat.promises_cached]) |index| {
+        vat.promise_free.putOneUncancelable(vat.io, index) catch {};
+    }
+    vat.promises_cached = 0;
+}
+
 /// A new pending promise with one reference. Any task.
 fn promise_new_user(vat: *Vat, io: Io) Error!u32 {
     if (vat.closed.load(.acquire)) return error.Closed;
@@ -3569,6 +3582,12 @@ fn promise_new_user(vat: *Vat, io: Io) Error!u32 {
 
 /// A new pending promise with one reference, if one is free now. Actor only.
 fn promise_new(vat: *Vat) ?u32 {
+    if (vat.promises_cached > 0 and !vat.closed.load(.monotonic)) {
+        vat.promises_cached -= 1;
+        const index = vat.promises_cache[vat.promises_cached];
+        vat.promise_init(index, 1);
+        return index;
+    }
     var buffer: [1]u32 = undefined;
     const n = vat.promise_free.getUncancelable(vat.io, &buffer, 0) catch return null;
     if (n == 0) return null;
@@ -3689,7 +3708,9 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
         }
     }
     // Closed by `shutdown`, after which no task takes a promise.
-    vat.promise_free.putOneUncancelable(vat.io, index) catch {};
+    if (vat.promises_cached == slots_cache_max) vat.promises_spill();
+    vat.promises_cache[vat.promises_cached] = index;
+    vat.promises_cached += 1;
     return tail_index;
 }
 
