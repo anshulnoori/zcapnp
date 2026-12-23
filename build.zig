@@ -20,4 +20,29 @@ pub fn build(b: *std.Build) void {
     const tests = b.addSystemCommand(&.{"test/run.sh"});
     tests.has_side_effects = true;
     b.step("test", "Run every test (needs capnp on PATH)").dependOn(&tests.step);
+
+    // `zig build fuzz` runs each parser fuzz test once on its corpus, and
+    // `zig build fuzz --fuzz` searches for inputs that fail one. Each target
+    // is its own test binary, so --fuzz works on all of them at once.
+    const fuzz = b.step("fuzz", "Fuzz the parsers of a peer's bytes (add --fuzz)");
+    for ([_][2][]const u8{
+        .{ "fuzz-read-message", "read_message" },
+        .{ "fuzz-read-packed-message", "read_packed_message" },
+        .{ "fuzz-ws-read-header", "websocket read_header" },
+        .{ "fuzz-ws-apply-mask", "websocket apply_mask" },
+        .{ "fuzz-ws-accept", "websocket accept" },
+        .{ "fuzz-ws-read-response", "websocket read_response" },
+    }) |entry| {
+        const fuzz_tests = b.addTest(.{
+            .name = entry[0],
+            .filters = b.dupeStrings(&.{entry[1]}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/fuzz.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "capnp", .module = capnp }},
+            }),
+        });
+        fuzz.dependOn(&b.addRunArtifact(fuzz_tests).step);
+    }
 }

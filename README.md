@@ -266,7 +266,10 @@ musl binary. `test/rpc.zig` ports tests from the C++ implementation's
 `rpc-test.c++` and runs each on both drivers. `test/interop/run.sh` runs the
 calculator and the test peer against the C++ ones, and `test/interop/go.sh`
 runs the test peer against go-capnp's (`nix build
-.#checks.<system>.zcapnp-interop-go` in the flake). `test/conformance`
+.#checks.<system>.zcapnp-interop-go` in the flake). `zig build fuzz
+--fuzz` fuzzes the parsers of a peer's bytes: framed and packed messages
+with canonicalization, and the WebSocket frame and handshake parsers; CI
+does not run it. `test/conformance`
 holds capnproto v1.1.0's `test.capnp` and test
 messages, under their MIT license, and `test/interop/calculator.capnp` is
 the C++ sample's schema, under the same license.
