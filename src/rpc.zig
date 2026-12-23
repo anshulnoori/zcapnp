@@ -193,7 +193,9 @@ fn has_release_hook(comptime Impl: type) bool {
     if (!@hasDecl(Impl, "release")) return false;
     const info = @typeInfo(@TypeOf(Impl.release));
     if (info != .@"fn" or info.@"fn".param_types.len != 1) return false;
-    const Self = info.@"fn".param_types[0];
+    // A generic one would go unnoticed too.
+    const Self = info.@"fn".param_types[0] orelse
+        @compileError(@typeName(Impl) ++ ".release must be fn (*" ++ @typeName(Impl) ++ ") void");
     if (Self != *Impl and Self != *const Impl and Self != Impl) return false;
     if (Self == Impl or info.@"fn".return_type != void) {
         @compileError(@typeName(Impl) ++ ".release must be fn (*" ++ @typeName(Impl) ++ ") void");
