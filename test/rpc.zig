@@ -14034,6 +14034,49 @@ test "an impl with methods named release and partial is served" {
     try testing.expect(server.vtable.release == null);
 }
 
+/// Keeps `foo`'s `Call` past its method, and checks it in `bar`, whose
+/// context lives at the same address.
+const KeepsCall = struct {
+    kept: ?rpc.Call(TestInterface.Methods.foo) = null,
+    kept_running: ?bool = null,
+
+    pub const partial = true;
+
+    pub fn foo(self: *KeepsCall, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        assert(call.running());
+        self.kept = call;
+    }
+
+    pub fn bar(self: *KeepsCall, call: rpc.Call(TestInterface.Methods.bar)) rpc.Error!void {
+        assert(call.running());
+        self.kept_running = self.kept.?.running();
+    }
+};
+
+test "a Call kept past its method is not running in a later method" {
+    const io = testing.io;
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, Pair.options);
+    defer vat.deinit();
+    var actors: Io.Group = .init;
+    defer actors.cancel(io);
+    try actors.concurrent(io, rpc.IoDriver.run, .{&vat});
+    defer rpc.IoDriver.shutdown(&vat, io);
+    var impl: KeepsCall = .{};
+    const client: TestInterface.Client = .{
+        .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
+    };
+    defer client.raw.release(io);
+    inline for (.{ "foo", "bar" }) |name| {
+        var request = try @field(TestInterface.Client, name)(client, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        _ = try promise.wait(io);
+    }
+    try testing.expectEqual(false, impl.kept_running.?);
+}
+
 /// A hook that only signals, through a pointer, needs no mutable impl.
 const ConstHook = struct {
     released: *bool,

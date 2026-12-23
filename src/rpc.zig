@@ -279,7 +279,7 @@ fn dispatch_method(
             comptime assert(M.id == id);
             if (comptime !serves(Impl, M)) return error.Unimplemented;
             ctx.stream = comptime is_stream(M);
-            return @field(Impl, M.name)(self, Call(M){ .ctx = ctx });
+            return @field(Impl, M.name)(self, Call(M){ .ctx = ctx, .promise = ctx.promise });
         },
         else => return error.Unimplemented,
     }
@@ -445,25 +445,36 @@ pub const CallContext = Vat.CallContext;
 pub fn Call(comptime M: type) type {
     return struct {
         ctx: *CallContext,
+        /// The call's own promise: a `Call` kept past its method and used
+        /// in a later one sees that method's context at the same address.
+        promise: Vat.Handle,
 
         const Self = @This();
         pub const Method = M;
 
+        /// Whether this call's method runs, on this thread: a `Call` is
+        /// valid only then.
+        pub fn running(self: Self) bool {
+            if (!self.ctx.running()) return false;
+            const p = self.ctx.promise;
+            return p.index == self.promise.index and p.generation == self.promise.generation;
+        }
+
         pub fn params(self: Self) Error!M.Params.Reader {
-            assert(self.ctx.running());
+            assert(self.running());
             return capnp.read_as(M.Params, try self.ctx.params_content());
         }
 
         /// The results, started empty on first use.
         pub fn results(self: Self) Error!M.Results.Builder {
-            assert(self.ctx.running());
+            assert(self.running());
             return capnp.get_as(M.Results, try self.ctx.results_content(null));
         }
 
         /// Sets the results to a deep copy of `value`, as C++'s
         /// `setResults` does.
         pub fn set_results(self: Self, value: M.Results.Reader) Error!void {
-            assert(self.ctx.running());
+            assert(self.running());
             return (try self.ctx.results_content(null)).set_struct(value._r);
         }
 
@@ -472,7 +483,7 @@ pub fn Call(comptime M: type) type {
         /// `deinit` it. Fails with `Overloaded` when no message slot is
         /// free, since the method may not wait.
         pub fn tail_request(self: Self, target: Client, comptime N: type) Error!Request(N) {
-            assert(self.ctx.running());
+            assert(self.running());
             comptime check_tail(M, N);
             return .{ .raw = try self.ctx.tail_request(target, N.interface_id, N.id) };
         }
@@ -481,7 +492,7 @@ pub fn Call(comptime M: type) type {
         /// gets its results, and its calls pipelined on this one go to it.
         /// Write no results, before or after; the method may not defer too.
         pub fn tail_call(self: Self, request: anytype) void {
-            assert(self.ctx.running());
+            assert(self.running());
             comptime check_tail(M, @TypeOf(request.*).Method);
             self.ctx.tail_call(request.take());
         }
@@ -491,7 +502,7 @@ pub fn Call(comptime M: type) type {
         /// use, in a message slot taken without waiting: fails with
         /// `Overloaded` when none is free, and the call goes on without one.
         pub fn pipeline(self: Self) Error!M.Results.Builder {
-            assert(self.ctx.running());
+            assert(self.running());
             return capnp.get_as(M.Results, try self.ctx.pipeline_content(null));
         }
 
@@ -500,7 +511,7 @@ pub fn Call(comptime M: type) type {
         /// need not wait for a deferred call's results. Those results
         /// should hold the same capabilities.
         pub fn set_pipeline(self: Self) void {
-            assert(self.ctx.running());
+            assert(self.running());
             self.ctx.set_pipeline();
         }
 
@@ -516,13 +527,13 @@ pub fn Call(comptime M: type) type {
         /// method that hands its handle to a task it cannot start fails it:
         /// `catch return deferred.fail(io, ...)`.
         pub fn defer_return(self: Self) Deferred(M) {
-            assert(self.ctx.running());
+            assert(self.running());
             return .{ .raw = self.ctx.defer_return() };
         }
 
         /// Whether the caller canceled the call.
         pub fn is_canceled(self: Self) bool {
-            assert(self.ctx.running());
+            assert(self.running());
             return self.ctx.is_canceled();
         }
     };
