@@ -1036,8 +1036,6 @@ const Session = struct {
     reserve_free: std.atomic.Value(bool) = .init(true),
     /// See `Vat.session_usage`. Actor only.
     usage: SessionUsage = .{},
-    /// Listed in `Vat.touched`. Actor only.
-    touched: bool = false,
     /// The peer hung up while its reader waited for a slot: the reader
     /// waits no more. See `hung_up_starved`.
     slot_wait_ended: std.atomic.Value(bool) = .init(false),
@@ -1145,6 +1143,34 @@ const ReadGate = struct {
     fn blocked(gate: *ReadGate, ahead_max: u32) bool {
         if (gate.paused.load(.seq_cst)) return true;
         return gate.posted.load(.seq_cst) -% gate.taken.load(.seq_cst) > ahead_max;
+    }
+};
+
+/// Sessions to visit, each once, in no order. Actor only.
+const SessionSet = struct {
+    items: []u16,
+    listed: []bool,
+    count: u32 = 0,
+
+    fn init(a: Allocator, n: u16) Allocator.Error!SessionSet {
+        const listed = try a.alloc(bool, n);
+        @memset(listed, false);
+        return .{ .items = try a.alloc(u16, n), .listed = listed };
+    }
+
+    fn add(set: *SessionSet, session: u16) void {
+        if (set.listed[session]) return;
+        set.listed[session] = true;
+        set.items[set.count] = session;
+        set.count += 1;
+    }
+
+    fn pop(set: *SessionSet) ?u16 {
+        if (set.count == 0) return null;
+        set.count -= 1;
+        const session = set.items[set.count];
+        set.listed[session] = false;
+        return session;
     }
 };
 
@@ -1312,8 +1338,8 @@ wait_ns: std.atomic.Value(u32) = .init(0),
 /// again for each result.
 wakes: []Handle = &.{},
 wakes_count: u32 = 0,
-/// Whether a session has an abort waiting: see `Session.abort`.
-aborts_pending: bool = false,
+/// Sessions with an abort waiting: see `Session.abort`.
+aborts: SessionSet = undefined,
 /// Tail calls to deliver once the actor finishes what it is doing, linked
 /// through their slots, so a chain of tail calls to local servers runs
 /// one at a time instead of each inside the last: see `tail_start`.
@@ -1336,17 +1362,17 @@ sessions_refused: std.atomic.Value(u64) = .init(0),
 deferred: u32 = 0,
 /// Answers sessions keep beyond `calls_max` each: see `answers_shared_max`.
 answers_shared: u32 = 0,
-/// An answer ended on a session with parked frames: see `unpark`.
-unparks_pending: bool = false,
-/// A session has `waiting_due` set.
-waiting_due_pending: bool = false,
+/// Sessions with parked frames on which an answer ended: see `unpark`.
+unparks: SessionSet = undefined,
+/// Sessions with `waiting_due` set: see `send_due`.
+due: SessionSet = undefined,
 /// Sessions whose first parked frame waits for a free slot: each command
-/// applied meanwhile retries them.
+/// applied meanwhile retries them. Some may wait no more.
+slot_parked: SessionSet = undefined,
 slot_parks: u32 = 0,
-/// Sessions a driver on the actor must look at again, once each: see
-/// `touch`. Only the io_uring driver turns it on and takes from it.
-touched: []u16 = &.{},
-touched_count: u32 = 0,
+/// Sessions a driver on the actor must look at again: see `touch`. Only
+/// the io_uring driver turns it on and takes from it.
+touched: SessionSet = undefined,
 touch_enabled: bool = false,
 /// Slots freed on the actor, over the vat's life: a driver retries the
 /// connections that found none once it changes. Wraps.
@@ -1597,7 +1623,11 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     vat.sessions = try a.alloc(Session, options.sessions_max);
     for (vat.sessions) |*s| try vat.init_session(a, s);
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
-    vat.touched = try a.alloc(u16, options.sessions_max);
+    vat.touched = try .init(a, options.sessions_max);
+    vat.unparks = try .init(a, options.sessions_max);
+    vat.slot_parked = try .init(a, options.sessions_max);
+    vat.aborts = try .init(a, options.sessions_max);
+    vat.due = try .init(a, options.sessions_max);
 }
 
 /// Counts what `init` takes from the arena: see `table_bytes`.
@@ -1836,21 +1866,17 @@ pub fn read_allowed(vat: *Vat, session: u16) bool {
 /// The driver must look at `s` again: its outbox has entries or closed, or
 /// its reading was held or let go. Actor only.
 fn touch(vat: *Vat, s: *Session) void {
-    if (!vat.touch_enabled or s.touched) return;
-    s.touched = true;
-    const session = (@intFromPtr(s) - @intFromPtr(vat.sessions.ptr)) / @sizeOf(Session);
-    vat.touched[vat.touched_count] = @intCast(session);
-    vat.touched_count += 1;
+    if (vat.touch_enabled) vat.touched.add(vat.session_of(s));
 }
 
 /// A session `touch` named, for a driver on the actor to look at. Actor
 /// only.
 pub fn touched_pop(vat: *Vat) ?u16 {
-    if (vat.touched_count == 0) return null;
-    vat.touched_count -= 1;
-    const session = vat.touched[vat.touched_count];
-    vat.sessions[session].touched = false;
-    return session;
+    return vat.touched.pop();
+}
+
+fn session_of(vat: *const Vat, s: *const Session) u16 {
+    return @intCast((@intFromPtr(s) - @intFromPtr(vat.sessions.ptr)) / @sizeOf(Session));
 }
 
 /// Slots of a session's replies left unwritten, with one for each of its
@@ -1888,7 +1914,7 @@ fn writes_changed(vat: *Vat, s: *Session) void {
     // A reader waiting for room wakes at the end of each half of its window.
     s.gate.half_left = @min(s.gate.half_left, @max(1, window / 2));
     if (!s.parked.is_empty()) {
-        vat.unparks_pending = true;
+        vat.unparks.add(vat.session_of(s));
     } else if (s.gate.paused.load(.monotonic)) {
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
         vat.touch(s);
@@ -1909,7 +1935,7 @@ pub fn inbox_pending(vat: *Vat) bool {
 /// Applies one command. Actor only.
 pub fn apply(vat: *Vat, command: Command) void {
     // Calls that waited for a question never wait for the next command.
-    defer assert(!vat.waiting_due_pending);
+    defer assert(vat.due.count == 0);
     defer vat.apply_later();
     defer vat.run_deferred();
     switch (command) {
@@ -2500,7 +2526,7 @@ fn returns_written(vat: *Vat, session: u16, count: u32) void {
     const s = &vat.sessions[session];
     assert(s.returns_unwritten >= count);
     s.returns_unwritten -= count;
-    if (!s.parked.is_empty()) vat.unparks_pending = true;
+    if (!s.parked.is_empty()) vat.unparks.add(session);
 }
 
 /// Slots one session may have waiting to be written: its share of
@@ -2735,7 +2761,7 @@ fn abort_later(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state != .open or s.abort != null) return;
     s.abort = failure;
-    vat.aborts_pending = true;
+    vat.aborts.add(session);
 }
 
 /// Whether the peer on `session` has `calls_max` calls in flight, each
@@ -2772,11 +2798,11 @@ fn park(vat: *Vat, session: u16, index: u32) void {
 fn run_tails_and_unparks(vat: *Vat) void {
     vat.send_due();
     vat.run_tails();
-    // A slot may have freed, here or in a task that gave one back.
-    if (vat.slot_parks > 0) vat.unparks_pending = true;
-    while (vat.unparks_pending or vat.waiting_due_pending) {
-        vat.unparks_pending = false;
-        for (0..vat.sessions.len) |i| vat.unpark(@intCast(i));
+    // A slot may have freed, here or in a task that gave one back. Those
+    // that find none park again.
+    while (vat.slot_parked.pop()) |session| vat.unparks.add(session);
+    while (vat.unparks.count > 0 or vat.due.count > 0) {
+        while (vat.unparks.pop()) |session| vat.unpark(session);
         vat.send_due();
         vat.run_tails();
     }
@@ -2787,22 +2813,23 @@ fn run_tails_and_unparks(vat: *Vat) void {
 /// handled: nothing is half freed or half completed then. Sends can settle
 /// more questions, each turn after the first by freeing a promise.
 fn send_due(vat: *Vat) void {
-    for (0..vat.promises.len + 1) |_| {
-        if (!vat.waiting_due_pending) return;
-        vat.waiting_due_pending = false;
-        for (vat.sessions, 0..) |*s, i| {
-            if (!s.waiting_due) continue;
-            s.waiting_due = false;
-            vat.send_calls_waiting(@intCast(i));
-        }
+    while (vat.due.pop()) |session| {
+        const s = &vat.sessions[session];
+        // A session closed since it was listed.
+        if (!s.waiting_due) continue;
+        s.waiting_due = false;
+        vat.send_calls_waiting(session);
     }
-    unreachable;
 }
 
 fn unpark(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state != .open or s.parked.is_empty()) return;
-    if (vat.answers_full(session) or vat.writes_held(s)) return;
+    if (vat.answers_full(session) or vat.writes_held(s)) {
+        // Still waiting for a slot too, retried with the next command.
+        if (s.parked_for_slot) vat.slot_parked.add(session);
+        return;
+    }
     vat.slot_park_end(session);
     var list = s.parked;
     s.parked = .{};
@@ -2864,33 +2891,29 @@ fn parked_drop(vat: *Vat, session: u16) void {
 fn run_deferred(vat: *Vat) void {
     for (0..vat.sessions.len + 1) |_| {
         vat.run_tails_and_unparks();
-        if (!vat.aborts_pending) break;
+        if (vat.aborts.count == 0) break;
         vat.run_aborts();
     } else unreachable;
     assert(vat.tails.head == none);
-    assert(!vat.unparks_pending);
-    assert(!vat.waiting_due_pending);
+    assert(vat.unparks.count == 0);
+    assert(vat.due.count == 0);
 }
 
 fn run_aborts(vat: *Vat) void {
     // Each session aborts once: a teardown closes it.
-    for (0..vat.sessions.len + 1) |_| {
-        if (!vat.aborts_pending) return;
-        vat.aborts_pending = false;
-        for (vat.sessions, 0..) |*s, i| {
-            const failure = s.abort orelse continue;
-            s.abort = null;
-            vat.abort_session(@intCast(i), failure);
-            // The driver reads no more, so nothing else would end its writer.
-            if (s.input_ended) {
-                s.outbox.close(vat.io);
-                vat.touch(s);
-            }
+    while (vat.aborts.pop()) |session| {
+        const s = &vat.sessions[session];
+        const failure = s.abort orelse continue;
+        s.abort = null;
+        vat.abort_session(session, failure);
+        // The driver reads no more, so nothing else would end its writer.
+        if (s.input_ended) {
+            s.outbox.close(vat.io);
+            vat.touch(s);
         }
         // A teardown can free another session's question.
         vat.send_due();
     }
-    unreachable;
 }
 
 /// The frame of an outbox entry: a sealed slot's segment table and one
@@ -5008,7 +5031,7 @@ fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
         const s = &vat.sessions[a.session];
         s.answers_pending -= 1;
         // A call held back for an answer in flight may go now.
-        if (!s.parked.is_empty()) vat.unparks_pending = true;
+        if (!s.parked.is_empty()) vat.unparks.add(a.session);
         vat.send_return(index);
         vat.writes_changed(s);
     }
@@ -5189,7 +5212,7 @@ fn question_settled(vat: *Vat, index: u32) void {
     // call that comes finds the question free.
     if (s.waiting.is_empty()) return;
     s.waiting_due = true;
-    vat.waiting_due_pending = true;
+    vat.due.add(q.session);
 }
 
 /// A valid `Return` (or an echoed call) arrived for question `index`. Frees
@@ -5336,6 +5359,7 @@ fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reade
         assert(!s.parked_for_slot);
         s.parked_for_slot = true;
         vat.slot_parks += 1;
+        vat.slot_parked.add(session);
         return vat.park(session, index);
     };
     vat.slot_build(fresh);
