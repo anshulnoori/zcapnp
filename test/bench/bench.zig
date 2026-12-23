@@ -6,6 +6,11 @@
 //!     bench client [--uring] [--large] ADDRESS latency CALLS
 //!     bench client [--uring] [--large] ADDRESS rate DEPTH CALLS
 //!     bench client [--uring] [--large] ADDRESS payload BYTES DEPTH CALLS
+//!     bench idle ADDRESS COUNT
+//!
+//! `idle` opens COUNT connections that send nothing and holds them, so a
+//! server can be measured while it serves idle peers; give that server
+//! `--sessions=N` to admit them, which allows 16 calls in flight each.
 //!
 //! ADDRESS is `HOST:PORT` for TCP or `unix:PATH`. A server prints
 //! `Listening on port N...` or `Listening...` once it accepts. `--large`
@@ -67,6 +72,11 @@ pub fn main(init: std.process.Init) !void {
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--uring")) {
             driver = .uring;
+        } else if (std.mem.startsWith(u8, arg, "--sessions=")) {
+            const n = std.fmt.parseInt(u16, arg["--sessions=".len..], 10) catch return usage();
+            if (n == 0) return usage();
+            options.sessions_max = n;
+            options.calls_max = 16;
         } else if (std.mem.eql(u8, arg, "--large")) {
             options = options_large;
         } else if (std.mem.eql(u8, arg, "--ws")) {
@@ -105,6 +115,10 @@ pub fn main(init: std.process.Init) !void {
     }
     defer ca_bundle.deinit(init.gpa);
     if (std.mem.eql(u8, mode, "server")) return serve(io, address, driver, options);
+    if (std.mem.eql(u8, mode, "idle")) {
+        if (count != 3) return usage();
+        return idle(io, address, try std.fmt.parseInt(u32, rest[2], 10));
+    }
     if (std.mem.eql(u8, mode, "client")) {
         return run_client(io, address, driver, options, rest[2..count]);
     }
@@ -262,6 +276,22 @@ fn run_client(
     // The measurement is done: exit without the teardown, whose cost and
     // any hang in it belong to no workload.
     std.process.exit(0);
+}
+
+/// Opens `count` connections that send nothing, says so, and holds them
+/// until the process is killed: a server's idle peers.
+fn idle(io: Io, address: Address, count: u32) !void {
+    for (0..count) |_| {
+        _ = switch (address) {
+            .ip => |*a| try a.connect(io, .{ .mode = .stream }),
+            .unix => |*a| try a.connect(io),
+        };
+    }
+    var out_buffer: [64]u8 = undefined;
+    var out = Io.File.stdout().writer(io, &out_buffer);
+    try out.interface.print("idle {d}\n", .{count});
+    try out.interface.flush();
+    while (true) try io.sleep(.fromSeconds(3600), .awake);
 }
 
 fn now_ns(io: Io) i96 {
