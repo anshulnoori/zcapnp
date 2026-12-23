@@ -719,9 +719,9 @@ const Session = struct {
     waiting_next: []u32,
     waiting_records_head: u32 = 0,
     waiting_records_count: u32 = 0,
-    /// Whether `send_calls_waiting` runs for this session: a call it sends
-    /// can settle another question, which must not nest another loop.
-    sending_waiting: bool = false,
+    /// A question settled: the calls waiting for one go out once the
+    /// command is handled, see `send_due`.
+    waiting_due: bool = false,
     /// The peer's questions this vat answers, by id, until their `Finish`:
     /// `calls_max` of its own, and more from the vat's shared ones: see
     /// `answers_shared_max`.
@@ -1045,6 +1045,8 @@ deferred: u32 = 0,
 answers_shared: u32 = 0,
 /// An answer ended on a session with parked frames: see `unpark`.
 unparks_pending: bool = false,
+/// A session has `waiting_due` set.
+waiting_due_pending: bool = false,
 /// The vat got `shutdown`: calls to local servers and promises fail.
 /// Atomic where `stream_keep` reads it, from an attaching task.
 stopping: bool = false,
@@ -1339,6 +1341,7 @@ fn reset_session(s: *Session) void {
     assert(s.waiting.is_empty());
     s.waiting_records_head = 0;
     assert(s.waiting_records_count == 0);
+    s.waiting_due = false;
     s.questions = 0;
     s.outbox = .init(s.outbox_buffer);
     s.records_next = 0;
@@ -1448,6 +1451,8 @@ pub fn inbox_pending(vat: *Vat) bool {
 
 /// Applies one command. Actor only.
 pub fn apply(vat: *Vat, command: Command) void {
+    // Calls that waited for a question never wait for the next command.
+    defer assert(!vat.waiting_due_pending);
     defer vat.apply_later();
     defer vat.run_aborts();
     defer vat.run_tails_and_unparks();
@@ -2081,11 +2086,27 @@ fn park(vat: *Vat, session: u16, index: u32) void {
 /// first call that still finds none free. Tail calls those frames start may
 /// end answers in turn.
 fn run_tails_and_unparks(vat: *Vat) void {
+    vat.send_due();
     vat.run_tails();
-    while (vat.unparks_pending) {
+    while (vat.unparks_pending or vat.waiting_due_pending) {
         vat.unparks_pending = false;
         for (0..vat.sessions.len) |i| vat.unpark(@intCast(i));
+        vat.send_due();
         vat.run_tails();
+    }
+}
+
+/// Sends the calls waiting for questions that settled, in the order they
+/// waited. Only here, once a command is handled: nothing is half freed or
+/// half completed then. Sends can settle more questions.
+fn send_due(vat: *Vat) void {
+    while (vat.waiting_due_pending) {
+        vat.waiting_due_pending = false;
+        for (vat.sessions, 0..) |*s, i| {
+            if (!s.waiting_due) continue;
+            s.waiting_due = false;
+            vat.send_calls_waiting(@intCast(i));
+        }
     }
 }
 
@@ -2130,14 +2151,17 @@ fn parked_drop(vat: *Vat, session: u16) void {
 }
 
 fn run_aborts(vat: *Vat) void {
-    if (!vat.aborts_pending) return;
-    vat.aborts_pending = false;
-    for (vat.sessions, 0..) |*s, i| {
-        const failure = s.abort orelse continue;
-        s.abort = null;
-        vat.abort_session(@intCast(i), failure);
-        // The driver reads no more, so nothing else would end its writer.
-        if (s.input_ended) s.outbox.close(vat.io);
+    while (vat.aborts_pending) {
+        vat.aborts_pending = false;
+        for (vat.sessions, 0..) |*s, i| {
+            const failure = s.abort orelse continue;
+            s.abort = null;
+            vat.abort_session(@intCast(i), failure);
+            // The driver reads no more, so nothing else would end its writer.
+            if (s.input_ended) s.outbox.close(vat.io);
+        }
+        // A teardown can free another session's question.
+        vat.send_due();
     }
 }
 
@@ -2237,6 +2261,7 @@ pub fn drain_dropped(vat: *Vat) void {
             assert(before & refs_queued != 0);
             vat.client_maybe_free(index);
         }
+        vat.send_due();
         vat.run_aborts();
         // What release hooks posted.
         vat.apply_later();
@@ -2673,6 +2698,8 @@ fn promise_drop(vat: *Vat, index: u32) void {
 }
 
 fn promise_ref(vat: *Vat, index: u32) void {
+    // Freeing takes no reference: it must not run what could.
+    assert(!freeing);
     const before = vat.promises[index].refs.fetchAdd(1, .monotonic);
     assert(before > 0);
 }
@@ -2687,6 +2714,9 @@ fn promise_unref(vat: *Vat, index: u32) void {
 
 /// Sends a question's `Finish`; whether the entry can be freed now.
 fn promise_free_ready(vat: *Vat, index: u32) bool {
+    assert(!freeing);
+    freeing = true;
+    defer freeing = false;
     const p = &vat.promises[index];
     assert(p.refs.load(.acquire) == 0);
     assert(p.answer == null);
@@ -3814,6 +3844,10 @@ fn fail_call(vat: *Vat, index: u32, failure: Failure) void {
 /// The vat whose actor runs a server method on this thread, if one does.
 threadlocal var method_vat: ?*const Vat = null;
 
+/// Whether `promise_free_ready` runs on this thread, the actor's: it sends
+/// a `Finish` and settles a question, and must complete or take nothing.
+threadlocal var freeing: bool = false;
+
 /// Whether a server method of this vat runs on this thread: it runs on the
 /// actor, so it must not wait for what only the actor does.
 fn in_method(vat: *const Vat) bool {
@@ -3997,11 +4031,6 @@ fn send_call(vat: *Vat, session: u16, index: u32, target: WireTarget) void {
 /// and the records queued behind them.
 fn send_calls_waiting(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
-    // The loop running further up sends the calls this settle freed: a
-    // peer can chain each send freeing the next call's question.
-    if (s.sending_waiting) return;
-    s.sending_waiting = true;
-    defer s.sending_waiting = false;
     while (s.state == .open) {
         const next = s.waiting.head;
         if (next == none) return;
@@ -4205,6 +4234,7 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
 }
 
 fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
+    assert(!freeing);
     const p = &vat.promises[index];
     assert(p.state == .pending);
     // Tasks check the state: see `check_promise`.
@@ -4402,7 +4432,10 @@ fn question_settled(vat: *Vat, index: u32) void {
     const s = &vat.sessions[q.session];
     assert(s.questions > 0);
     s.questions -= 1;
-    vat.send_calls_waiting(q.session);
+    // Not now: this runs where a promise is freed or completed, and sending
+    // can fail calls, which completes other promises.
+    s.waiting_due = true;
+    vat.waiting_due_pending = true;
 }
 
 /// A valid `Return` (or an echoed call) arrived for question `index`. Frees
@@ -4743,9 +4776,7 @@ fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!
         // but the question. So is a tail call, once nothing holds it.
         if (p.route == .question and p.refs.load(.acquire) == 1) {
             vat.send_finish(index);
-            // A returned question then lets the calls waiting for one go,
-            // and the tail call it took its results from may fail there.
-            if (p.state == .pending) vat.complete(index, none, .init(.failed, "canceled"));
+            vat.complete(index, none, .init(.failed, "canceled"));
         } else if (p.tail != none) {
             vat.complete(index, none, .init(.failed, "canceled"));
         }
