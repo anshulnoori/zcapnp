@@ -4,11 +4,12 @@
 //! Each turn of the loop applies the commands other tasks posted, queues a
 //! read for each connection that lacks one and a write for each connection
 //! with frames to send, then submits them all with one `io_uring_enter` and
-//! handles what completed. Reads land in the vat's message slots, which are
-//! one registered buffer: a frame is parsed where the kernel put it, and only
-//! the bytes read along with it are copied, each once, to fresh slots.
-//! Writes gather a batch of frames, one iovec each, into one `writev`;
-//! a lone message frame goes out with `write_fixed` from the registered buffer.
+//! handles what completed. Reads land in the vat's message slots: a frame
+//! is parsed where the kernel put it, and only the bytes read along with it
+//! are copied, each once, to fresh slots. Writes gather a batch of frames,
+//! one iovec each, into one `writev`. The slots are not registered with the
+//! ring: pinning them all would cost their whole size in memory, for no
+//! speed that measures.
 //!
 //! Tasks on other threads post to the vat as with any driver. A post writes
 //! the eventfd, which the ring keeps a read queued on, only while the loop
@@ -61,10 +62,6 @@ wake_armed: bool = false,
 /// write the eventfd to wake it. Otherwise the loop applies the post on
 /// its next turn without one, sparing a syscall on each side.
 sleeping: std.atomic.Value(bool) = .init(false),
-/// Whether the slots are one registered buffer. Registering fails when the
-/// slots exceed the memory-lock limit or 1 GiB; plain reads and writes then
-/// serve.
-registered: bool = false,
 /// Set once the inbox closed: the loop ends when every connection closed.
 stopping: bool = false,
 /// Bytes copied out of held read slots, over the driver's life: at most
@@ -332,18 +329,6 @@ pub fn run(driver: *UringDriver) !void {
     // hook must not spend a cancelation of this thread either.
     const outer = vat.io.swapCancelProtection(.blocked);
     defer _ = vat.io.swapCancelProtection(outer);
-    driver.registered = blk: {
-        // The kernel faults in every page before it checks the limit, so a
-        // registration bound to fail would leave all of them resident.
-        const limit = posix.getrlimit(.MEMLOCK) catch break :blk false;
-        if (limit.cur != linux.RLIM.INFINITY and vat.bytes_buffer.len > limit.cur) break :blk false;
-        // The kernel registers no buffer over 1 GiB (EFAULT).
-        if (vat.bytes_buffer.len > 1 << 30) break :blk false;
-        const iovec: posix.iovec = .{ .base = vat.bytes_buffer.ptr, .len = vat.bytes_buffer.len };
-        ring.register_buffers(&.{iovec}) catch break :blk false;
-        break :blk true;
-    };
-    vat.counted.buffers_registered = driver.registered;
     vat.touch_enabled = true;
     var cqes: [ring_entries]linux.io_uring_cqe = undefined;
     // An event loop: it ends when the inbox closed and the last connection
@@ -588,7 +573,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
     if (!c.writing) {
         if (c.iovec_count > 0) {
             // The rest of a short write.
-            try driver.submit_write(ring, c, session);
+            try submit_write(ring, c, session);
         } else {
             try driver.queue_write(ring, c, session);
         }
@@ -633,12 +618,7 @@ fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16
     const bytes = vat.slot_bytes(c.read_slot);
     assert(c.read_bytes < bytes.len);
     const free = bytes[c.read_bytes..][0..read_len(vat, bytes[0..c.read_bytes], bytes.len)];
-    if (driver.registered) {
-        var iovec: posix.iovec = .{ .base = free.ptr, .len = free.len };
-        _ = try ring.read_fixed(user_data(.read, session), c.fd, &iovec, 0, 0);
-    } else {
-        _ = try ring.read(user_data(.read, session), c.fd, .{ .buffer = free }, 0);
-    }
+    _ = try ring.read(user_data(.read, session), c.fd, .{ .buffer = free }, 0);
     c.reading = true;
 }
 
@@ -712,7 +692,7 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
         if (c.write_count == 0) return false;
         c.iovec_count = c.write_count;
     }
-    try driver.submit_write(ring, c, session);
+    try submit_write(ring, c, session);
     return false;
 }
 
@@ -738,20 +718,10 @@ fn encode(driver: *UringDriver, c: *Connection, layer: *Layer) Io.Writer.Error!v
     try link.out.flush();
 }
 
-fn submit_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !void {
+fn submit_write(ring: *IoUring, c: *Connection, session: u16) !void {
     assert(c.iovec_at < c.iovec_count);
     const rest = c.iovecs[c.iovec_at..c.iovec_count];
-    const data = user_data(.write, session);
-    // A record's frame, and a layer's buffer, are outside the registered
-    // buffer.
-    const fixed = rest.len == 1 and driver.registered and c.layer == null and
-        driver.vat.handle_slot(c.write_entries[c.iovec_at]) != null;
-    if (fixed) {
-        var iovec: posix.iovec = .{ .base = @constCast(rest[0].base), .len = rest[0].len };
-        _ = try ring.write_fixed(data, c.fd, &iovec, 0, 0);
-    } else {
-        _ = try ring.writev(data, c.fd, rest, 0);
-    }
+    _ = try ring.writev(user_data(.write, session), c.fd, rest, 0);
     c.writing = true;
 }
 

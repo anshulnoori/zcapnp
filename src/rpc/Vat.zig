@@ -120,9 +120,6 @@ pub const Metrics = struct {
     aborts: [2][4]u64 = @splat(@splat(0)),
     /// Calls of peers answered `overloaded`.
     calls_overloaded: u64 = 0,
-    /// The io_uring driver registered the slots' buffer with the kernel.
-    /// Always false on the std.Io driver.
-    buffers_registered: bool = false,
     slots_in_use: u32 = 0,
     sessions_open: u32 = 0,
     /// This vat's calls to peers that have not returned.

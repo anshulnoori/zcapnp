@@ -269,9 +269,6 @@ fn run_client(
         const depth = try number(u32, args[2], 10);
         try payload(io, w, bench, bytes, depth, try number(u32, args[3], 10));
     } else return usage();
-    if (builtin.os.tag == .linux and driver == .uring) {
-        try w.print("registered={}\n", .{node.uring.registered});
-    }
     try w.flush();
     // The measurement is done: exit without the teardown, whose cost and
     // any hang in it belong to no workload.

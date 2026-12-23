@@ -12,9 +12,8 @@
 # its own client, and with BENCH_CROSS=1 (the default) the C++ client calls
 # each Zig server and each Zig client calls the C++ server; such a pair is
 # named CLIENT/SERVER. The summary gives the median of REPEATS runs (default
-# 5) with the minimum and maximum. Raise RLIMIT_MEMLOCK first (ulimit -l) for
-# the io_uring driver to register its buffers; the summary says whether it
-# did. BENCH_TIMEOUT caps each client run in seconds (default 300).
+# 5) with the minimum and maximum. BENCH_TIMEOUT caps each client run in
+# seconds (default 300).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 repeats=${1:-5}
@@ -106,7 +105,6 @@ results=$out/results.txt
   echo "kernel $(uname -r)"
   echo "cpus $(nproc) ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'))"
   echo "client_cpus ${BENCH_CLIENT_CPUS:-2} server_cpus ${BENCH_SERVER_CPUS:-4}"
-  echo "memlock_kib $(ulimit -l)"
   echo "repeats $repeats"
 } | tee "$out/machine.txt"
 

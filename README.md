@@ -165,12 +165,11 @@ wait at once.
 Two drivers run a vat. `rpc.IoDriver` works on any `std.Io` that supports
 `concurrent` and runs each task on its own thread, as `std.Io.Threaded`
 does: a server method is known by a thread-local. On Linux, `rpc.UringDriver` runs the actor and every
-connection on one io_uring: reads land in registered message buffers and are
-parsed in place, and writes go out in batches. When the buffers exceed the
-memory-lock limit or 1 GiB, it falls back to plain reads and writes. The
-std.Io driver's threads cost about 0.5 MiB of resident memory per session in
-stacks, 6.7 GB at 10,000 sessions against 1.6 GB in all on io_uring, so a
-server with that many sessions should run on io_uring.
+connection on one io_uring: reads land in message buffers and are parsed in
+place, and writes go out in batches. The std.Io driver's threads cost about
+0.5 MiB of resident memory per session in stacks, 6.7 GB at 10,000 sessions
+against 1.6 GB in all on io_uring, so a server with that many sessions
+should run on io_uring.
 
 Message buffers come from one pool of `slots_max` slots of
 `message_bytes_max` bytes each, which all sessions share. Left null, it is
@@ -199,9 +198,8 @@ messages, which needs about 1/28 of that address space.
 
 `vat.metrics(io)` returns counters and gauges for an exporter, read through
 a barrier on the actor: sessions accepted and refused, aborts by side and
-kind, calls answered `overloaded`, whether io_uring registered the buffers,
-and the slots, sessions, questions, answers, and queued bytes in use, in all
-and for the busiest session. `vat.session_usage(io, session)` gives one
+kind, calls answered `overloaded`, and the slots, sessions, questions,
+answers, and queued bytes in use, in all and for the busiest session. `vat.session_usage(io, session)` gives one
 session's bytes and messages in and out, and what waits to be written.
 `Options.on_session` is told on the actor when a session opens, aborts, and
 closes. It may call what a server method may, and must not wait for the vat.

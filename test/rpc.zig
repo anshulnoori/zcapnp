@@ -128,8 +128,6 @@ const Pair = struct {
     /// Between the vats over TLS.
     proxy: TlsProxy = undefined,
 
-    /// Small enough that the uring driver can register every slot under
-    /// the default 8 MiB memory-lock limit.
     const options: rpc.Options = .{
         .sessions_max = 2,
         .calls_max = 8,
@@ -2696,16 +2694,6 @@ fn test_metrics(driver: Driver, remote: bool) !void {
     try testing.expectEqual(0, m.questions_in_flight);
     try testing.expectEqual(0, m.answers_in_flight);
     try testing.expect(m.slots_in_use <= 1);
-    // The kernel may refuse a registration: locked memory counts for the
-    // whole user.
-    const registered = switch (driver) {
-        .io, .websocket, .tls, .wss => false,
-        .uring, .uring_websocket, .uring_tls, .uring_wss => if (builtin.os.tag == .linux)
-            raw.node.uring.registered
-        else
-            unreachable,
-    };
-    try testing.expectEqual(registered, m.buffers_registered);
     const u = try vat.session_usage(io, raw.session);
     try testing.expectEqual(1, u.messages_in);
     try testing.expectEqual(raw.bytes_sent, u.bytes_in);
