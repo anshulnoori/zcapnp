@@ -157,6 +157,9 @@ const Layer = struct {
     ws_mask: ?[4]u8 = null,
     ws_left: u64 = 0,
     ws_offset: u64 = 0,
+    /// The read in flight goes straight into `read_slot`: see
+    /// `queue_wire_read`.
+    ws_direct: bool = false,
     /// The WebSocket close and TLS `close_notify` are encoded.
     ended: bool = false,
     /// A read of the socket found its end, or failed: the messages before
@@ -654,7 +657,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
         !c.read_ended and !wire_ended and c.tail_slot == none and !c.held_back and !c.starved)
     {
         if (c.layer) |layer| {
-            try queue_wire_read(ring, c, layer, session);
+            try driver.queue_wire_read(ring, c, layer, session);
         } else {
             try driver.queue_read(ring, c, session);
         }
@@ -673,7 +676,7 @@ fn step(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16) !voi
             // wait for a peer that may send nothing more.
             c.hung_up = true;
             driver.vat.apply(.{ .hung_up = session });
-        } else if (tls and !c.reading) try queue_wire_read(ring, c, c.layer.?, session);
+        } else if (tls and !c.reading) try driver.queue_wire_read(ring, c, c.layer.?, session);
         if (!c.hung_up and (!tls or !c.reading)) {
             const hangup = linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
             _ = try ring.poll_add(user_data(.poll, session), c.fd, hangup);
@@ -920,8 +923,20 @@ fn read_done(driver: *UringDriver, c: *Connection, session: u16, res: i32) void 
     assert(c.reading);
     c.reading = false;
     if (c.layer) |layer| {
+        const direct = layer.ws_direct;
+        layer.ws_direct = false;
         if (res <= 0) {
             layer.wire_ended = true;
+        } else if (direct) {
+            // As `take_ws` takes a payload, with the bytes already in place.
+            const n: u32 = @intCast(res);
+            assert(n <= layer.ws_left);
+            const part = driver.vat.slot_bytes(c.read_slot)[c.read_bytes..][0..n];
+            if (layer.ws_mask) |m| websocket.apply_mask(part, m, layer.ws_offset);
+            c.read_bytes += n;
+            layer.ws_offset += n;
+            layer.ws_left -= n;
+            if (layer.ws_left == 0) layer.ws = if (layer.ws_fin) .whole else .header;
         } else {
             layer.link.net_in.interface.end += @intCast(res);
         }
@@ -1060,6 +1075,8 @@ fn refuse(driver: *UringDriver, c: *Connection, command: Vat.Command) void {
 
 fn release_read_slot(driver: *UringDriver, c: *Connection) void {
     if (c.read_slot == none) return;
+    // The kernel may still write into it.
+    if (c.layer) |layer| assert(!layer.ws_direct);
     driver.vat.slot_give(driver.vat.io, c.read_slot);
     driver.slot_given = true;
     c.read_slot = none;
@@ -1083,9 +1100,30 @@ fn close(driver: *UringDriver, c: *Connection, session: u16) void {
 }
 
 /// Reads more of a layered connection's bytes, after what it holds.
-fn queue_wire_read(ring: *IoUring, c: *Connection, layer: *Layer, session: u16) !void {
+fn queue_wire_read(
+    driver: *UringDriver,
+    ring: *IoUring,
+    c: *Connection,
+    layer: *Layer,
+    session: u16,
+) !void {
     const wire = &layer.link.net_in.interface;
     const held = wire.buffered();
+    // A WebSocket payload larger than the buffer, with nothing of it held,
+    // is read straight into its slot, all that is left of it and no more:
+    // as a plain read stops at its frame, so few reads take a large message
+    // and a small one reads as before.
+    if (layer.link.in == wire and layer.ws == .payload and held.len == 0 and
+        c.read_slot != none and layer.ws_left > wire.buffer.len)
+    {
+        const slot = driver.vat.slot_bytes(c.read_slot);
+        assert(layer.ws_left <= slot.len - c.read_bytes);
+        const part = slot[c.read_bytes..][0..@intCast(layer.ws_left)];
+        _ = try ring.read(user_data(.read, session), c.fd, .{ .buffer = part }, 0);
+        layer.ws_direct = true;
+        c.reading = true;
+        return;
+    }
     if (wire.seek > 0) {
         @memmove(wire.buffer[0..held.len], held);
         wire.seek = 0;

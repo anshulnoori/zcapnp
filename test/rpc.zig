@@ -15150,6 +15150,74 @@ test "a vat over WebSocket unmasks a payload read in parts" {
     for (ws_drivers) |driver| try test_ws_payload_read_in_parts(driver);
 }
 
+/// A payload larger than the socket buffer, its parts arriving apart and
+/// off the mask's period, is unmasked from where each starts: on io_uring
+/// the parts after the first go straight into the message's slot.
+fn test_ws_large_payload_read_in_parts(driver: Driver) !void {
+    const io = testing.io;
+    var impl: LargeImpl = .{};
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(t.TestExtends, &impl));
+    defer peer.deinit(io);
+    var bootstrap: capnp.MessageBuilder = try .init(testing.allocator);
+    defer bootstrap.deinit();
+    (try (try bootstrap.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    try ws_send_message(&peer, io, &bootstrap);
+    _, const reply_payload = try peer.next();
+    var in: Io.Reader = .fixed(reply_payload);
+    var reply = try capnp.read_message(testing.allocator, &in, .{});
+    const results = try (try (try reply.get_root(rpc.wire.Message)).get_return()).get_results();
+    const cap = (try results.get_cap_table()).get(0).get_sender_hosted();
+    reply.deinit();
+
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const call = try (try msg.init_root(rpc.wire.Message)).init_call();
+    call.set_question_id(1);
+    call.set_interface_id(t.TestExtends.type_id);
+    call.set_method_id(t.TestExtends.Methods.corge.id);
+    (try call.init_target()).set_imported_cap(cap);
+    // A `TestAllTypes` with only its data field, the reader's defaults
+    // standing in for the rest.
+    const params: t.TestAllTypes.Builder = .{
+        ._b = try (try call.init_params()).get_content().init_struct(0, 2),
+    };
+    LargeImpl.fill(try params.init_data_field(LargeImpl.bytes), 7);
+    var bytes: Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try capnp.write_message(&bytes.writer, &msg);
+    const payload = bytes.written();
+    const mask: [4]u8 = .{ 0x5a, 0xc3, 0x91, 0x27 };
+    const frame = try testing.allocator.alloc(u8, 8 + payload.len);
+    defer testing.allocator.free(frame);
+    frame[0..2].* = .{ 0x82, 0x80 | 126 };
+    std.mem.writeInt(u16, frame[2..4], @intCast(payload.len), .big);
+    frame[4..8].* = mask;
+    for (frame[8..], payload, 0..) |*f, b, i| f.* = b ^ mask[i % 4];
+    // Each part ends off the mask's period.
+    const splits = [_]usize{ 8 + 5, 8 + 5 + 20_003, frame.len };
+    var w = peer.stream.writer(io, &.{});
+    var at: usize = 0;
+    for (splits) |end| {
+        try w.interface.writeAll(frame[at..end]);
+        at = end;
+        _ = try peer.node.vat.sync(io);
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    const opcode, const ret_payload = try peer.next();
+    try testing.expectEqual(ws.Opcode.binary, opcode);
+    var ret_in: Io.Reader = .fixed(ret_payload);
+    var ret = try capnp.read_message(testing.allocator, &ret_in, .{});
+    defer ret.deinit();
+    const root = try (try ret.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(1, root.get_answer_id());
+    try testing.expectEqual(rpc.wire.Return.Which.results, root.which());
+}
+
+test "a vat over WebSocket unmasks a large payload read in parts" {
+    for (ws_drivers) |driver| try test_ws_large_payload_read_in_parts(driver);
+}
+
 /// Sends `msg` as one masked binary frame.
 fn ws_send_message(peer: *WsPeer, io: Io, msg: *capnp.MessageBuilder) !void {
     var bytes: Io.Writer.Allocating = .init(testing.allocator);
