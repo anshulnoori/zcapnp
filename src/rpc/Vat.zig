@@ -2917,9 +2917,11 @@ fn server_due(vat: *Vat, index: u32) void {
 }
 
 /// Each node in `servers_due` takes the calls that waited, and drops the
-/// reference `stream_serve` took. Those calls can free more stream calls.
+/// reference `stream_serve` took. A queued stream call freed in its
+/// dispatch makes its node due again, so each turn after a node's first
+/// ran a call from its queue, which holds a slot.
 fn servers_redeliver(vat: *Vat) void {
-    for (0..vat.clients.len + 1) |_| {
+    for (0..vat.clients.len + vat.slots.len + 1) |_| {
         const at = vat.servers_due;
         if (at == none) return;
         const e = &vat.clients[at];
@@ -2928,7 +2930,15 @@ fn servers_redeliver(vat: *Vat) void {
         e.stream.due = false;
         e.stream.due_next = none;
         e.stream.busy = false;
-        vat.redeliver_uncanceled(&e.queued);
+        // Only until a stream call makes it busy again: the rest stay
+        // queued, in order, and are not walked again.
+        while (!e.stream.busy and !e.queued.is_empty()) {
+            var one: List = .{};
+            const head = e.queued.head;
+            vat.list_remove(head);
+            vat.list_push(&one, head);
+            vat.redeliver_uncanceled(&one);
+        }
         vat.client_unref_index(at);
     }
     unreachable;

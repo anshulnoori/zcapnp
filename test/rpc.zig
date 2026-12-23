@@ -10679,6 +10679,94 @@ fn test_stream_tail_canceled(driver: Driver) !void {
     try testing.expectEqual(before.promises, after.promises);
 }
 
+// r9-12 F1: more stream calls queued behind a stream call freed during its
+// tail call than the vat has clients reached `unreachable` in
+// `servers_redeliver`, which bounded a node's turns by the clients: each
+// queued call that is freed in its dispatch makes the node due again.
+test "more stream calls queued behind a freed one than the vat has clients all run" {
+    for (drivers) |driver| try test_stream_queue_past_clients(driver, 290);
+}
+
+/// A stream method that always ends with a tail call to `backend`.
+const AlwaysTailStream = struct {
+    backend: rpc.Client,
+    calls: u32 = 0,
+
+    fn server(self: *AlwaysTailStream) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *AlwaysTailStream = @ptrCast(@alignCast(ptr));
+        ctx.stream = true;
+        self.calls += 1;
+        ctx.tail_call(try ctx.tail_request(self.backend, 1, 0));
+    }
+};
+
+/// Sends `count` stream calls to `target` from inside its method.
+const RawStreamBurst = struct {
+    target: rpc.Client,
+    count: u32,
+    sent: u32 = 0,
+
+    fn server(self: *RawStreamBurst) rpc.Server {
+        return .{ .ptr = self, .vtable = &.{ .dispatch = dispatch } };
+    }
+
+    fn dispatch(ptr: *anyopaque, ctx: *rpc.Vat.CallContext) rpc.Error!void {
+        const self: *RawStreamBurst = @ptrCast(@alignCast(ptr));
+        const io = testing.io;
+        for (0..self.count) |_| {
+            const r = try ctx.vat.request_start(io, self.target, 1, 0);
+            try r.send_stream(io);
+            self.sent += 1;
+        }
+    }
+};
+
+fn test_stream_queue_past_clients(driver: Driver, count: u32) !void {
+    const io = testing.io;
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    const options: rpc.Options = .{
+        .sessions_max = 1,
+        .calls_max = 64,
+        .caps_max = 8,
+        .message_bytes_max = 16 * 1024,
+    };
+    try node.start(io, driver, options, &actors);
+    defer {
+        node.stop(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const vat = &node.vat;
+    const never = try vat.promise_client();
+    defer never.release(io);
+    var proxy: AlwaysTailStream = .{ .backend = never };
+    const proxy_cap = try vat.local_client(io, proxy.server());
+    defer proxy_cap.release(io);
+    var burst: RawStreamBurst = .{ .target = proxy_cap, .count = count };
+    const burst_cap = try vat.local_client(io, burst.server());
+    defer burst_cap.release(io);
+    // The proxy is busy with `first`, whose caller holds it.
+    var first = try (try vat.request_start(io, proxy_cap, 1, 0)).send(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(1, proxy.calls);
+    var b = try (try vat.request_start(io, burst_cap, 1, 0)).send(io);
+    _ = try b.wait(io);
+    b.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(count, burst.sent);
+    try testing.expectEqual(1, proxy.calls);
+    // Freeing `first` makes the proxy due: each queued stream call frees
+    // itself during dispatch and makes it due again.
+    first.deinit(io);
+    _ = try vat.sync(io);
+    try testing.expectEqual(1 + count, proxy.calls);
+}
+
 /// Holds the two capabilities its call's params name, calls the first,
 /// and defers its return.
 const EmbargoCycleServer = struct {
