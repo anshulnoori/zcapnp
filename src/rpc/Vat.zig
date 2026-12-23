@@ -78,6 +78,22 @@ pub const Options = struct {
 
 /// Hashes ids with a secret seed: with a known one, a peer could pick ids
 /// that share a slot and make each lookup walk all of them.
+const AnswerContext = struct {
+    seed: u64,
+    pub fn hash(c: AnswerContext, key: u64) u32 {
+        return @truncate(std.hash.Wyhash.hash(c.seed, std.mem.asBytes(&key)));
+    }
+    pub fn eql(_: AnswerContext, a: u64, b: u64, _: usize) bool {
+        return a == b;
+    }
+};
+
+/// An answer's key in `Vat.answers`: its session and the peer's question id.
+fn answer_key(session: u16, id: u32) u64 {
+    return @as(u64, session) << 32 | id;
+}
+
+/// Hashes `u32` ids the same way.
 const IdContext = struct {
     seed: u64,
     pub fn hash(c: IdContext, id: u32) u32 {
@@ -624,6 +640,9 @@ const PromiseEntry = struct {
         redirected: bool = false,
         /// A `takeFromOtherQuestion` named this answer.
         taken: bool = false,
+        /// The session's other answers: see `Session.answers_head`.
+        prev: u32 = none,
+        next: u32 = none,
     } = null,
     /// The params of a call a local server is running, or of a question
     /// whose params hold capabilities, until its `Return`: see
@@ -681,6 +700,9 @@ const Question = struct {
     pipelined: bool = false,
     embargo: u32 = none,
     embargo_ops: Ops = .{},
+    /// The session's other questions: see `Session.questions_head`.
+    prev: u32 = none,
+    next: u32 = none,
 
     /// Whether the peer is done with the id: it sent the `Return`, and
     /// needs no `Finish` or has it.
@@ -727,10 +749,15 @@ const Session = struct {
     /// A question settled: the calls waiting for one go out once the
     /// command is handled, see `send_due`.
     waiting_due: bool = false,
-    /// The peer's questions this vat answers, by id, until their `Finish`:
-    /// `calls_max` of its own, and more from the vat's shared ones: see
-    /// `answers_shared_max`.
-    answers: std.ArrayHashMapUnmanaged(u32, u32, IdContext, false) = .empty,
+    /// The peer's questions this vat answers, in `Vat.answers` until their
+    /// `Finish`: `calls_max` of its own, and more from the vat's shared
+    /// ones (see `answers_shared_max`). Their promises, linked through
+    /// `answer.next` and `answer.prev`.
+    answers_count: u32 = 0,
+    answers_head: u32 = none,
+    /// Its questions' promises, linked through `Question.next` and
+    /// `Question.prev`, so that closing it visits only them.
+    questions_head: u32 = none,
     /// Answers not returned yet: at most `calls_max`, as `rpc.c++` counts
     /// a call against its flow limit until it returns.
     answers_pending: u32 = 0,
@@ -979,6 +1006,8 @@ io: Io,
 options: Options,
 /// Hashes the ids a peer chooses, keyed so it cannot choose colliding ones.
 ids: IdContext = .{ .seed = 0 },
+/// Every session's answers, by `answer_key`: see `Session.answers_count`.
+answers: std.ArrayHashMapUnmanaged(u64, u32, AnswerContext, false) = .empty,
 /// Slots, each for one whole message.
 slots: []Slot,
 slots_free: SlotStack,
@@ -1279,6 +1308,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     vat.later = try a.alloc(Command, index_count(@as(u64, vat.slots.len) +
         2 * @as(u64, promises_max) + 2 * @as(u64, clients_max)));
     vat.dropped = .init(try a.alloc(u32, clients_max));
+    try vat.answers.ensureTotalCapacityContext(a, answers_max(options), vat.answer_ids());
     vat.sessions = try a.alloc(Session, options.sessions_max);
     for (vat.sessions) |*s| try vat.init_session(a, s);
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
@@ -1342,7 +1372,6 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
         .outbox_buffer = try a.alloc(u32, vat.outbox_count()),
         .records = try a.alloc(Record, records_limit(o) + 1),
     };
-    try s.answers.ensureTotalCapacityContext(a, answers_per_session_max(o), vat.ids);
     try s.imports.ensureTotalCapacityContext(a, o.caps_max, vat.ids);
     try s.exports.ensureTotalCapacity(a, o.caps_max);
     reset_session(s);
@@ -1350,7 +1379,8 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
 
 /// Empties a session's tables.
 fn reset_session(s: *Session) void {
-    s.answers.clearRetainingCapacity();
+    assert(s.answers_count == 0 and s.answers_head == none);
+    assert(s.questions_head == none);
     s.answers_pending = 0;
     s.imports.clearRetainingCapacity();
     s.exports.clearRetainingCapacity();
@@ -2798,6 +2828,7 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
     const p = &vat.promises[index];
     assert(p.refs.load(.acquire) == 0);
     assert(p.route != .question or p.route.question.returned);
+    if (p.route == .question) vat.question_unlink(index);
     assert(p.pipelines == none);
     assert(p.queue == null);
     // The tail holds no reference back, so it never outlives this one.
@@ -4330,13 +4361,8 @@ fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
 /// The peer finished an answer and has its `Return`: frees the id.
 fn answer_end(vat: *Vat, index: u32) void {
     const p = &vat.promises[index];
-    const a = p.answer.?;
     assert(p.state == .done);
-    const s = &vat.sessions[a.session];
-    if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
-    const removed = s.answers.swapRemoveContext(a.id, vat.ids);
-    assert(removed);
-    p.answer = null;
+    vat.answer_remove(index);
     vat.promise_unref(index);
 }
 
@@ -4453,7 +4479,19 @@ fn question_start(vat: *Vat, session: u16, index: u32) void {
     const s = &vat.sessions[session];
     assert(s.questions < vat.options.calls_max);
     s.questions += 1;
-    vat.promises[index].route = .{ .question = .{ .session = session } };
+    vat.promises[index].route = .{ .question = .{ .session = session, .next = s.questions_head } };
+    if (s.questions_head != none) vat.promises[s.questions_head].route.question.prev = index;
+    s.questions_head = index;
+}
+
+/// Takes question `index` out of its session's list.
+fn question_unlink(vat: *Vat, index: u32) void {
+    const q = &vat.promises[index].route.question;
+    const s = &vat.sessions[q.session];
+    if (q.prev == none) s.questions_head = q.next else vat.promises[q.prev].route.question.next = q.next;
+    if (q.next != none) vat.promises[q.next].route.question.prev = q.prev;
+    q.prev = none;
+    q.next = none;
 }
 
 /// Tells the peer this vat is done with question `index`, unless it said
@@ -4637,14 +4675,25 @@ fn send_unimplemented(vat: *Vat, session: u16, m: wire.Message.Reader) void {
 /// Starts an answer: a promise a peer waits on under question `id`.
 fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
     const s = &vat.sessions[session];
-    if (s.answers.containsContext(id, vat.ids)) return vat.violate("question id already in use");
+    const key = answer_key(session, id);
+    if (vat.answers.containsContext(key, vat.answer_ids())) {
+        return vat.violate("question id already in use");
+    }
     // Past its own, a session takes one of the shared pool.
-    const shared = s.answers.count() >= vat.options.calls_max;
+    const shared = s.answers_count >= vat.options.calls_max;
     if (shared and vat.answers_shared >= answers_shared_max(vat.options)) return null;
     const p = vat.promise_new() orelse return null;
     if (shared) vat.answers_shared += 1;
-    vat.promises[p].answer = .{ .session = session, .id = id, .sent_elsewhere = elsewhere };
-    s.answers.putAssumeCapacityContext(id, p, vat.ids);
+    vat.promises[p].answer = .{
+        .session = session,
+        .id = id,
+        .sent_elsewhere = elsewhere,
+        .next = s.answers_head,
+    };
+    if (s.answers_head != none) vat.promises[s.answers_head].answer.?.prev = p;
+    s.answers_head = p;
+    s.answers_count += 1;
+    vat.answers.putAssumeCapacityContext(key, p, vat.answer_ids());
     s.answers_pending += 1;
     assert(s.answers_pending <= vat.options.calls_max);
     return p;
@@ -4652,7 +4701,30 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
 
 /// Answers `s` keeps from the shared pool.
 fn answers_beyond_own(vat: *const Vat, s: *const Session) u32 {
-    return @intCast(s.answers.count() -| vat.options.calls_max);
+    return s.answers_count -| vat.options.calls_max;
+}
+
+/// Answer `index` leaves its session's table, and frees its id.
+fn answer_remove(vat: *Vat, index: u32) void {
+    const p = &vat.promises[index];
+    const a = p.answer.?;
+    const s = &vat.sessions[a.session];
+    if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
+    const removed = vat.answers.swapRemoveContext(answer_key(a.session, a.id), vat.answer_ids());
+    assert(removed);
+    if (a.prev == none) s.answers_head = a.next else vat.promises[a.prev].answer.?.next = a.next;
+    if (a.next != none) vat.promises[a.next].answer.?.prev = a.prev;
+    s.answers_count -= 1;
+    p.answer = null;
+}
+
+/// The vat's answer of question `id` on `session`, if it has one.
+fn answer_get(vat: *const Vat, session: u16, id: u32) ?u32 {
+    return vat.answers.getContext(answer_key(session, id), vat.answer_ids());
+}
+
+fn answer_ids(vat: *const Vat) AnswerContext {
+    return .{ .seed = vat.ids.seed };
 }
 
 fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
@@ -4789,8 +4861,7 @@ fn return_take_from_other(
     no_finish_needed: bool,
     other_id: u32,
 ) Violation!void {
-    const s = &vat.sessions[session];
-    const other = s.answers.getContext(other_id, vat.ids) orelse
+    const other = vat.answer_get(session, other_id) orelse
         return vat.violate("takeFromOtherQuestion names no answer");
     const o = &vat.promises[other];
     const a = &o.answer.?;
@@ -4812,10 +4883,9 @@ fn return_take_from_other(
 }
 
 fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!void {
-    const s = &vat.sessions[session];
     // As in `rpc.c++`, a `Finish` for an answer that ended with a
     // `Return` marked `noFinishNeeded` is ignored, so any unknown one is.
-    const index = s.answers.getContext(finish.get_question_id(), vat.ids) orelse return;
+    const index = vat.answer_get(session, finish.get_question_id()) orelse return;
     const p = &vat.promises[index];
     // `rpc.c++` runs a second one for a call still running, to no effect.
     if (p.answer.?.finished) return;
@@ -5036,12 +5106,11 @@ fn answer_client(
     pa: wire.PromisedAnswer.Reader,
     own: u32,
 ) (Error || Violation)!Client {
-    const s = &vat.sessions[session];
     // As in `rpc.c++`: the answer may have ended with a `Return` marked
     // `noFinishNeeded`, which had no caps to pipeline on. A call's params
     // are read there before its answer is recorded, so one naming its own
     // answer finds none.
-    const found = s.answers.getContext(pa.get_question_id(), vat.ids);
+    const found = vat.answer_get(session, pa.get_question_id());
     const answer = if (found != null and found.? != own) found.? else {
         const c = vat.client_new_for(session, .{ .broken = .init(
             .failed,
@@ -5730,12 +5799,12 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     s.state = .closed;
     s.outbox.close(vat.io);
     vat.parked_drop(session);
-    for (vat.promises, 0..) |*p, i| {
-        // A task may be initializing a free entry: see `promise_init`.
-        const state = @atomicLoad(@TypeOf(p.state), &p.state, .monotonic);
-        if (state == .free or p.route != .question) continue;
+    while (s.questions_head != none) {
+        const i = s.questions_head;
+        const p = &vat.promises[i];
         const q = p.route.question;
-        if (q.session != session) continue;
+        assert(q.session == session);
+        vat.question_unlink(i);
         // A question's promise outlives the session: unroute it, so
         // dropping it later finds no question on a reused session.
         p.route = .none;
@@ -5761,11 +5830,10 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     }
     // Each answer leaves the map before it is released: releasing one can
     // end another of this session's answers, which `answer_end` removes.
-    while (s.answers.count() > 0) {
-        if (vat.answers_beyond_own(s) > 0) vat.answers_shared -= 1;
-        const index = s.answers.popContext(vat.ids).?.value;
+    while (s.answers_head != none) {
+        const index = s.answers_head;
+        vat.answer_remove(index);
         const p = &vat.promises[index];
-        p.answer = null;
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
         vat.promise_unref(index);
     }
