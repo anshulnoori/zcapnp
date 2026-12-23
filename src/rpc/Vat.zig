@@ -3587,7 +3587,7 @@ fn promise_drop(vat: *Vat, index: u32) void {
 
 fn promise_ref(vat: *Vat, index: u32) void {
     // Freeing takes no reference: it must not run what could.
-    assert(!freeing);
+    assert(freeing == 0);
     const before = vat.promises[index].refs.fetchAdd(1, .monotonic);
     assert(before > 0);
 }
@@ -3602,9 +3602,8 @@ fn promise_unref(vat: *Vat, index: u32) void {
 
 /// Sends a question's `Finish`; whether the entry can be freed now.
 fn promise_free_ready(vat: *Vat, index: u32) bool {
-    assert(!freeing);
-    freeing = true;
-    defer freeing = false;
+    freeing += 1;
+    defer freeing -= 1;
     const p = &vat.promises[index];
     assert(p.refs.load(.acquire) == 0);
     assert(p.answer == null);
@@ -3625,8 +3624,8 @@ fn promise_free_ready(vat: *Vat, index: u32) bool {
 fn promise_free_now(vat: *Vat, index: u32) void {
     // Freeing drops references, which can free more entries, but starts
     // no call: what it lets go waits for the end of the command.
-    frees_running += 1;
-    defer frees_running -= 1;
+    freeing += 1;
+    defer freeing -= 1;
     var at = index;
     for (0..vat.promises.len) |_| {
         const tail = vat.promise_free_one(at);
@@ -4772,13 +4771,10 @@ threadlocal var method_vat: ?*const Vat = null;
 /// The context of the server method this thread runs, if it runs one.
 threadlocal var method_ctx: ?*const CallContext = null;
 
-/// Whether `promise_free_ready` runs on this thread, the actor's: it sends
-/// a `Finish` and settles a question, and must complete or take nothing.
-threadlocal var freeing: bool = false;
-
-/// How many `promise_free_now` run on this thread, the actor's, one inside
-/// another: no server method starts meanwhile.
-threadlocal var frees_running: u32 = 0;
+/// How many `promise_free_ready` and `promise_free_now` run on this
+/// thread, the actor's, one inside another: they send a `Finish`, settle a
+/// question or free entries, and complete, take or start nothing.
+threadlocal var freeing: u32 = 0;
 
 /// Whether a server method of this vat runs on this thread: it runs on the
 /// actor, so it must not wait for what only the actor does.
@@ -4808,7 +4804,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
     // target too, so the server lives until the call returns, even once
     // the caller dropped the capability, as in C++.
     p.params = index;
-    assert(!freeing and frees_running == 0);
+    assert(freeing == 0);
     const outer = method_vat;
     const outer_ctx = method_ctx;
     method_vat = vat;
@@ -5170,7 +5166,7 @@ fn complete(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
 }
 
 fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
-    assert(!freeing);
+    assert(freeing == 0);
     const p = &vat.promises[index];
     assert(p.state == .pending);
     // Tasks check the state: see `check_promise`.
