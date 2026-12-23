@@ -15720,12 +15720,15 @@ fn test_failed_handshake_leaves_the_stream(driver: Driver) !void {
     try w.interface.flush();
     const server: rpc.Transport = .{ .websocket = .server };
     try testing.expectError(error.Disconnected, node.attach_over(io, &connections, b, server));
-    // Still open: what the caller writes on it arrives.
+    // Still open: what the caller writes on it arrives, after the refusal.
     var bw = b.writer(io, &buffer);
     try bw.interface.writeAll("still open");
     try bw.interface.flush();
-    var read_buffer: [64]u8 = undefined;
+    var read_buffer: [128]u8 = undefined;
     var r = a.reader(io, &read_buffer);
+    // As many bytes as "still open" first, so a missing refusal fails.
+    try testing.expectEqualStrings(ws.refusal[0..10], try r.interface.take(10));
+    try testing.expectEqualStrings(ws.refusal[10..], try r.interface.take(ws.refusal.len - 10));
     try testing.expectEqualStrings("still open", try r.interface.take(10));
 }
 

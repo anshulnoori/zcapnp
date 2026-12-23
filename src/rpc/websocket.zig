@@ -41,6 +41,10 @@ pub const head_bytes_max = 128 * 1024;
 /// browser's cookies, is skipped as a header it does not read.
 const line_bytes_max = 4 * 1024;
 
+/// What a server answers an upgrade it refuses, as KJ's.
+pub const refusal = "HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\n" ++
+    "Content-Length: 0\r\n\r\n";
+
 pub const HandshakeError = error{HandshakeFailed} || Io.Reader.Error || Io.Writer.Error;
 
 /// The `Sec-WebSocket-Accept` value for a `Sec-WebSocket-Key`.

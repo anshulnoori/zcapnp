@@ -130,7 +130,15 @@ pub const Link = struct {
                     try websocket.read_response(link.in, key);
                 },
                 .server => {
-                    try websocket.accept(link.in, link.out);
+                    websocket.accept(link.in, link.out) catch |err| {
+                        // As KJ's server and RFC 6455 4.2.1: a refused upgrade
+                        // gets an HTTP error, naming the version spoken (4.4).
+                        if (err == error.HandshakeFailed) {
+                            link.out.writeAll(websocket.refusal) catch {};
+                            link.flush_out() catch {};
+                        }
+                        return err;
+                    };
                     try link.flush_out();
                 },
             }
