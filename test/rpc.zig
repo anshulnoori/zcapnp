@@ -12255,7 +12255,7 @@ const WriteDeferFail = struct {
     }
 };
 
-test "results written before defer_return are freed once when the method then fails" {
+test "a handle whose method failed frees its results once and reads no params" {
     const io = testing.io;
     for (drivers) |driver| {
         var chain: Chain = .{};
@@ -12274,6 +12274,8 @@ test "results written before defer_return are freed once when the method then fa
         // and its later end frees them, once.
         try testing.expectEqual(before.slots + 1, (try vat.sync(io)).slots);
         var stale = impl.stale.?;
+        // Its params were freed with the call, and may hold another's now.
+        try testing.expectError(error.Failed, stale.params());
         stale.finish(io);
         try testing.expectEqual(before.slots, (try vat.sync(io)).slots);
     }

@@ -3384,7 +3384,11 @@ pub const CallContext = struct {
 pub const RawDeferred = struct {
     ctx: CallContext,
 
+    /// Fails once the method's failure ended the call, which freed them.
     pub fn params_content(self: *RawDeferred) Error!layout.PointerReader {
+        assert(self.ctx.promise.index != none); // Used after its end.
+        const p = &self.ctx.vat.promises[self.ctx.promise.index];
+        if (p.deferred_held.load(.acquire) != held_tag(self.ctx.promise)) return error.Failed;
         return self.ctx.params_content();
     }
 

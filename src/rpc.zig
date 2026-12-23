@@ -486,6 +486,8 @@ pub fn Deferred(comptime M: type) type {
 
         const Self = @This();
 
+        /// Fails `Failed` once the method's failure or a shutdown ended the
+        /// call, which freed them.
         pub fn params(self: *Self) Error!M.Params.Reader {
             return capnp.read_as(M.Params, try self.raw.params_content());
         }
