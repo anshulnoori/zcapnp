@@ -12397,6 +12397,25 @@ test "an impl with methods named release and partial is served" {
     try testing.expect(server.vtable.release == null);
 }
 
+/// A hook that only signals, through a pointer, needs no mutable impl.
+const ConstHook = struct {
+    released: *bool,
+
+    pub const partial = true;
+
+    pub fn release(self: *const ConstHook) void {
+        self.released.* = true;
+    }
+};
+
+test "a release hook may take *const" {
+    var released = false;
+    var impl: ConstHook = .{ .released = &released };
+    const server = rpc.Server.of(TestInterface, &impl);
+    server.vtable.release.?(server.ptr);
+    try testing.expect(released);
+}
+
 /// A promise the vat exports to two sessions resolves: each must hear of
 /// it, not only the first `export_resolved` finds.
 fn test_resolve_to_two_sessions(driver: Driver) !void {

@@ -153,9 +153,9 @@ pub const Server = struct {
     /// method of `Interface` and its superclasses, named as the generated
     /// client names them. A struct that declares `pub const partial = true;`
     /// may leave methods out; calls to them fail as unimplemented. A
-    /// `pub fn release(self: *Impl) void` runs once the last client is
-    /// released; a schema method named `release` or `partial` is a method,
-    /// not the hook or the flag.
+    /// `pub fn release(self: *Impl) void`, or `*const Impl`, runs once the
+    /// last client is released; a schema method named `release` or
+    /// `partial` is a method, not the hook or the flag.
     pub fn of(comptime Interface: type, impl: anytype) Server {
         const Impl = @typeInfo(@TypeOf(impl)).pointer.child;
         const S = struct {
@@ -180,19 +180,19 @@ pub const Server = struct {
     }
 };
 
-/// A `release` that takes only the impl is the hook, and must return
-/// `void`: one that returns an error would be dropped unnoticed.
+/// A `release` that takes only the impl is the hook. It must take it by
+/// pointer and return `void`, or it is a compile error: a hook on a copy,
+/// or one that returns an error, would go unnoticed.
 fn has_release_hook(comptime Impl: type) bool {
     if (!@hasDecl(Impl, "release")) return false;
-    const Hook = fn (*Impl) void;
-    if (@TypeOf(Impl.release) == Hook) return true;
     const info = @typeInfo(@TypeOf(Impl.release));
-    if (info == .@"fn" and info.@"fn".param_types.len == 1 and
-        info.@"fn".param_types[0] == *Impl)
-    {
-        @compileError(@typeName(Impl) ++ ".release must be " ++ @typeName(Hook));
+    if (info != .@"fn" or info.@"fn".param_types.len != 1) return false;
+    const Self = info.@"fn".param_types[0];
+    if (Self != *Impl and Self != *const Impl and Self != Impl) return false;
+    if (Self == Impl or info.@"fn".return_type != void) {
+        @compileError(@typeName(Impl) ++ ".release must be fn (*" ++ @typeName(Impl) ++ ") void");
     }
-    return false;
+    return true;
 }
 
 /// Whether `M` is a `-> stream` method: capnpc-zig marks those.
