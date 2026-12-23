@@ -70,6 +70,20 @@ stopping: bool = false,
 /// Bytes copied out of held read slots, over the driver's life: at most
 /// the bytes read, as each moves once.
 moved_bytes: u64 = 0,
+/// Connections to step next turn, each once (`Connection.marked`): those
+/// with a completion, those the vat touched, and those with frames left
+/// for it. A turn steps only these, so idle connections cost nothing. The
+/// turn steps `current`, a copy taken as it starts.
+next: []u16,
+next_count: u32 = 0,
+current: []u16,
+/// Connections that found no free slot, each once
+/// (`Connection.listed_starved`): every one is stepped again once the vat
+/// freed a slot, or this driver gave one back.
+starved: []u16,
+starved_count: u32 = 0,
+slots_freed_seen: u32 = 0,
+slot_given: bool = false,
 
 const Connection = struct {
     state: enum { free, open, closing } = .free,
@@ -120,6 +134,9 @@ const Connection = struct {
     /// Over WebSocket or TLS. Reading goes through it instead of
     /// `read_slot`'s buffer, and a message is put together in `read_slot`.
     layer: ?*Layer = null,
+    /// In the driver's `next` and `starved` lists. They outlive a close.
+    marked: bool = false,
+    listed_starved: bool = false,
 };
 
 /// The state of a connection over WebSocket or TLS.
@@ -168,6 +185,9 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
     const records_count = @as(usize, vat.options.sessions_max) * Vat.write_batch_max;
     const records = try gpa.alloc(Vat.RecordBuffer, records_count);
     errdefer gpa.free(records);
+    const lists = try gpa.alloc(u16, 3 * @as(usize, vat.options.sessions_max));
+    errdefer gpa.free(lists);
+    const n = vat.options.sessions_max;
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
@@ -180,6 +200,9 @@ pub fn init(driver: *UringDriver, vat: *Vat, gpa: std.mem.Allocator) !void {
         .connections = connections,
         .records = records,
         .event_fd = @intCast(rc),
+        .next = lists[0..n],
+        .current = lists[n .. 2 * n],
+        .starved = lists[2 * n ..],
     };
     vat.wake = .{ .ctx = driver, .function = wake };
     // The loop has a thread of its own, so a task waiting for a result may
@@ -197,6 +220,7 @@ pub fn deinit(driver: *UringDriver) void {
     _ = linux.close(driver.event_fd);
     driver.gpa.free(driver.connections);
     driver.gpa.free(driver.records);
+    driver.gpa.free(driver.next.ptr[0 .. 3 * driver.next.len]);
     driver.* = undefined;
 }
 
@@ -320,23 +344,38 @@ pub fn run(driver: *UringDriver) !void {
         break :blk true;
     };
     vat.counted.buffers_registered = driver.registered;
+    vat.touch_enabled = true;
     var cqes: [ring_entries]linux.io_uring_cqe = undefined;
     // An event loop: it ends when the inbox closed and the last connection
     // with it.
     while (true) {
         driver.apply_commands();
-        var busy = false;
-        // A step that hands the vat frames can queue frames for a
-        // connection stepped before it: the next turn writes them.
-        const sent = vat.frames_sent;
-        for (driver.connections, 0..) |*c, i| {
+        driver.mark_touched_and_starved();
+        const count = driver.next_count;
+        @memcpy(driver.current[0..count], driver.next[0..count]);
+        driver.next_count = 0;
+        for (driver.current[0..count]) |session| {
+            const c = &driver.connections[session];
+            assert(c.marked);
+            c.marked = false;
             // A step queues at most a read or a poll, and a write; the wake
             // read takes one more. Many connections fill the queue.
             if (ring.sq_ready() + 3 > ring_entries) _ = try ring.submit();
-            try driver.step(&ring, c, @intCast(i));
-            busy = busy or c.held_back;
+            try driver.step(&ring, c, session);
+            // Frames left for the next turn.
+            if (c.held_back) driver.mark(session);
+            if (c.starved and !c.listed_starved) {
+                c.listed_starved = true;
+                driver.starved[driver.starved_count] = session;
+                driver.starved_count += 1;
+            }
         }
-        busy = busy or vat.frames_sent != sent;
+        // A step that hands the vat frames can queue frames for a
+        // connection stepped before it: queuing touched that connection,
+        // so it is in `next` and the loop does not sleep.
+        driver.mark_touched_and_starved();
+        if (std.debug.runtime_safety) try driver.assert_rest_idle(&ring);
+        const busy = driver.next_count > 0;
         // Slots this turn freed reach tasks waiting for one before the loop
         // sleeps.
         vat.slots_spill();
@@ -389,6 +428,56 @@ fn user_data(op: Op, session: u16) u64 {
     return @as(u64, session) << 8 | @backingInt(op);
 }
 
+/// Steps `session`'s connection next turn.
+fn mark(driver: *UringDriver, session: u16) void {
+    const c = &driver.connections[session];
+    if (c.marked) return;
+    c.marked = true;
+    driver.next[driver.next_count] = session;
+    driver.next_count += 1;
+}
+
+/// Marks the connections the vat touched, and the starved ones once a slot
+/// may be free.
+fn mark_touched_and_starved(driver: *UringDriver) void {
+    const vat = driver.vat;
+    while (vat.touched_pop()) |session| driver.mark(session);
+    if (driver.starved_count == 0) return;
+    if (vat.slots_freed == driver.slots_freed_seen and !driver.slot_given) return;
+    driver.slots_freed_seen = vat.slots_freed;
+    driver.slot_given = false;
+    for (driver.starved[0..driver.starved_count]) |session| {
+        driver.connections[session].listed_starved = false;
+        driver.mark(session);
+    }
+    driver.starved_count = 0;
+}
+
+/// Safe builds: a connection the turn did not step, and that waits for no
+/// slot, has nothing to do, or the vat failed to touch it. Steps each to
+/// check: it must change nothing.
+fn assert_rest_idle(driver: *UringDriver, ring: *IoUring) !void {
+    for (driver.connections, 0..) |*c, i| {
+        if (c.state == .free or c.marked or c.listed_starved) continue;
+        const before = idle_view(c);
+        const queued = ring.sq_ready();
+        if (queued + 3 > ring_entries) continue;
+        try driver.step(ring, c, @intCast(i));
+        assert(std.meta.eql(before, idle_view(c)));
+        assert(ring.sq_ready() == queued);
+    }
+}
+
+fn idle_view(c: *const Connection) [14]u32 {
+    return .{
+        @backingInt(c.state),    c.read_slot,                   c.read_bytes,
+        c.tail_slot,             @intFromBool(c.reading),       @intFromBool(c.held_back),
+        @intFromBool(c.starved), @intFromBool(c.read_ended),    @intFromBool(c.polling),
+        @intFromBool(c.hung_up), @intFromBool(c.watching),      c.write_count,
+        c.iovec_count,           @intFromBool(c.outbox_closed),
+    };
+}
+
 fn all_free(driver: *UringDriver) bool {
     for (driver.connections) |c| if (c.state != .free) return false;
     return true;
@@ -415,6 +504,7 @@ fn apply_commands(driver: *UringDriver) void {
                 const c = &driver.connections[command.open];
                 assert(c.state == .free);
                 c.state = .open;
+                driver.mark(command.open);
             }
             vat.apply(command);
         }
@@ -651,6 +741,7 @@ fn submit_write(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u
 fn complete(driver: *UringDriver, cqe: linux.io_uring_cqe) void {
     const op: Op = @fromBackingInt(@intCast(@as(u8, @truncate(cqe.user_data))));
     const session: u16 = @intCast(cqe.user_data >> 8);
+    if (op != .wake) driver.mark(session);
     switch (op) {
         .wake => driver.wake_armed = false,
         .read => driver.read_done(&driver.connections[session], session, cqe.res),
@@ -850,6 +941,7 @@ fn refuse(driver: *UringDriver, c: *Connection, command: Vat.Command) void {
 fn release_read_slot(driver: *UringDriver, c: *Connection) void {
     if (c.read_slot == none) return;
     driver.vat.slot_give(driver.vat.io, c.read_slot);
+    driver.slot_given = true;
     c.read_slot = none;
     c.read_bytes = 0;
 }
@@ -866,7 +958,7 @@ fn close(driver: *UringDriver, c: *Connection, session: u16) void {
         layer.out.deinit();
         driver.gpa.destroy(layer);
     }
-    c.* = .{};
+    c.* = .{ .marked = c.marked, .listed_starved = c.listed_starved };
     driver.vat.apply(.{ .closed = session });
 }
 

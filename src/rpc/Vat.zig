@@ -1036,6 +1036,8 @@ const Session = struct {
     reserve_free: std.atomic.Value(bool) = .init(true),
     /// See `Vat.session_usage`. Actor only.
     usage: SessionUsage = .{},
+    /// Listed in `Vat.touched`. Actor only.
+    touched: bool = false,
     /// The peer hung up while its reader waited for a slot: the reader
     /// waits no more. See `hung_up_starved`.
     slot_wait_ended: std.atomic.Value(bool) = .init(false),
@@ -1341,6 +1343,14 @@ waiting_due_pending: bool = false,
 /// Sessions whose first parked frame waits for a free slot: each command
 /// applied meanwhile retries them.
 slot_parks: u32 = 0,
+/// Sessions a driver on the actor must look at again, once each: see
+/// `touch`. Only the io_uring driver turns it on and takes from it.
+touched: []u16 = &.{},
+touched_count: u32 = 0,
+touch_enabled: bool = false,
+/// Slots freed on the actor, over the vat's life: a driver retries the
+/// connections that found none once it changes. Wraps.
+slots_freed: u32 = 0,
 /// The vat got `shutdown`: calls to local servers and promises fail.
 /// Atomic where `stream_keep` reads it, from an attaching task.
 stopping: bool = false,
@@ -1587,6 +1597,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     vat.sessions = try a.alloc(Session, options.sessions_max);
     for (vat.sessions) |*s| try vat.init_session(a, s);
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
+    vat.touched = try a.alloc(u16, options.sessions_max);
 }
 
 /// Counts what `init` takes from the arena: see `table_bytes`.
@@ -1822,6 +1833,26 @@ pub fn read_allowed(vat: *Vat, session: u16) bool {
     return s.parked.is_empty() and !vat.writes_held(s);
 }
 
+/// The driver must look at `s` again: its outbox has entries or closed, or
+/// its reading was held or let go. Actor only.
+fn touch(vat: *Vat, s: *Session) void {
+    if (!vat.touch_enabled or s.touched) return;
+    s.touched = true;
+    const session = (@intFromPtr(s) - @intFromPtr(vat.sessions.ptr)) / @sizeOf(Session);
+    vat.touched[vat.touched_count] = @intCast(session);
+    vat.touched_count += 1;
+}
+
+/// A session `touch` named, for a driver on the actor to look at. Actor
+/// only.
+pub fn touched_pop(vat: *Vat) ?u16 {
+    if (vat.touched_count == 0) return null;
+    vat.touched_count -= 1;
+    const session = vat.touched[vat.touched_count];
+    vat.sessions[session].touched = false;
+    return session;
+}
+
 /// Slots of a session's replies left unwritten, with one for each of its
 /// calls in flight, which may add one, past which its reader is held: its
 /// own read slot and half the shared rest, so a peer that does not read
@@ -1848,7 +1879,10 @@ fn writes_changed(vat: *Vat, s: *Session) void {
     if (s.state != .open) return;
     const used = s.slots_unwritten + s.answers_pending;
     const cap = vat.unwritten_cap();
-    if (used >= cap) return s.gate.pause(vat.io);
+    if (used >= cap) {
+        if (!s.gate.paused.load(.monotonic)) vat.touch(s);
+        return s.gate.pause(vat.io);
+    }
     const window = @min(read_ahead_max(vat.options), cap - used);
     s.window.store(window, .monotonic);
     // A reader waiting for room wakes at the end of each half of its window.
@@ -1857,6 +1891,7 @@ fn writes_changed(vat: *Vat, s: *Session) void {
         vat.unparks_pending = true;
     } else if (s.gate.paused.load(.monotonic)) {
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
+        vat.touch(s);
     }
 }
 
@@ -2002,6 +2037,7 @@ fn end_session(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state == .open) vat.abort_session(session, failure);
     s.outbox.close(vat.io);
+    vat.touch(s);
 }
 
 /// Shuts `s`'s std.Io stream down, unless its driver closed it or handed
@@ -2047,6 +2083,7 @@ fn shutdown(vat: *Vat) void {
         vat.stream_hang_up(s);
         if (s.state == .open) vat.abort_session(@intCast(i), failure);
         s.outbox.close(vat.io);
+        vat.touch(s);
     }
     // Nothing would apply a resolution posted later: calls waiting
     // on a local promise fail now.
@@ -2370,6 +2407,7 @@ fn slot_free(vat: *Vat, index: u32) void {
     assert(slot.refs == 0 and !slot.writing);
     assert(slot.caps.count == 0);
     slot.state = .free;
+    vat.slots_freed +%= 1;
     if (vat.slot_reserved(index)) return vat.reserve_put(vat.io, index);
     if (vat.slots_cached == slots_cache_max) vat.slots_spill();
     vat.slots_cache[vat.slots_cached] = index;
@@ -2491,6 +2529,7 @@ fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
         },
     };
     s.outbox.putOneUncancelable(vat.io, out) catch return false;
+    vat.touch(s);
     const bytes = switch (entry) {
         .slot => |index| slot_frame_bytes(vat.slots[index].bytes),
         .record => |*record| record.frame_bytes(s.reasons),
@@ -2720,6 +2759,7 @@ fn park(vat: *Vat, session: u16, index: u32) void {
     // `shutdown` tore down every open session.
     assert(!vat.stopping);
     s.gate.pause(vat.io);
+    vat.touch(s);
     if ((s.peer_hung_up or s.input_ended) and vat.stall_possible(session)) {
         vat.abort_later(session, .init(.disconnected, "disconnected"));
     }
@@ -2785,6 +2825,7 @@ fn unpark(vat: *Vat, session: u16) void {
         if (s.state == .open) vat.receive_frame(session, index);
         vat.slot_unref(index);
     }
+    vat.touch(s);
     if (s.state == .open and s.parked.is_empty() and !vat.writes_held(s)) {
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
         if (s.input_ended) vat.end_session(session, .init(.disconnected, "disconnected"));
@@ -2814,6 +2855,7 @@ fn parked_drop(vat: *Vat, session: u16) void {
         at = next;
     }
     s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
+    vat.touch(s);
 }
 
 /// What a command left to do once it is handled: tail calls, unparks,
@@ -2840,7 +2882,10 @@ fn run_aborts(vat: *Vat) void {
             s.abort = null;
             vat.abort_session(@intCast(i), failure);
             // The driver reads no more, so nothing else would end its writer.
-            if (s.input_ended) s.outbox.close(vat.io);
+            if (s.input_ended) {
+                s.outbox.close(vat.io);
+                vat.touch(s);
+            }
         }
         // A teardown can free another session's question.
         vat.send_due();
@@ -6439,6 +6484,7 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
     if (s.state != .open) return;
     s.state = .closed;
     s.outbox.close(vat.io);
+    vat.touch(s);
     vat.parked_drop(session);
     while (s.questions_head != none) {
         const i = s.questions_head;
