@@ -10409,10 +10409,13 @@ fn test_shutdown_after_abort(driver: Driver) !void {
     try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small));
     const vat = &raw.node.vat;
     try flood_then_refused(io, &raw, 120);
+    // Until the vat aborted the session itself: `attach` returns before the
+    // actor opens it, so a session not yet open reads as ended too.
     const state = &vat.sessions[raw.session].state;
-    while (@atomicLoad(@TypeOf(state.*), state, .acquire) == .open) {
+    for (0..5000) |_| {
+        if (@atomicLoad(@TypeOf(state.*), state, .acquire) == .closed) break;
         try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    } else return error.SessionNeverAborted;
     var done: std.atomic.Value(bool) = .init(false);
     const group = switch (driver) {
         .io, .websocket, .tls, .wss => group: {
