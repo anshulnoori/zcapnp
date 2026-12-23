@@ -7593,6 +7593,84 @@ fn done_soon(io: Io, done: *std.atomic.Value(bool)) !bool {
     return false;
 }
 
+/// Starts calls until one waits for a free promise, or builds requests
+/// until one waits for a free slot, and stores how that one ended.
+fn wait_for_pool(
+    io: Io,
+    client: TestInterface.Client,
+    pool: Pool,
+    held: *std.ArrayList(rpc.Promise(TestInterface.Methods.foo)),
+    requests: *std.ArrayList(rpc.Request(TestInterface.Methods.foo)),
+    result: *?rpc.Error,
+    done: *std.atomic.Value(bool),
+) void {
+    defer done.store(true, .release);
+    while (true) {
+        var request = client.foo(io) catch |err| {
+            result.* = err;
+            return;
+        };
+        if (pool == .slots) {
+            requests.appendAssumeCapacity(request);
+            continue;
+        }
+        defer request.deinit(io);
+        held.appendAssumeCapacity(request.send(io) catch |err| {
+            result.* = err;
+            return;
+        });
+    }
+}
+
+const Pool = enum { promises, slots };
+
+/// A task waiting for a free promise or slot when the vat shuts down fails
+/// `Closed`, as one that asks after the shutdown does: nothing would free
+/// one to it.
+fn test_pool_wait_at_shutdown(driver: Driver, pool: Pool) !void {
+    const io = testing.io;
+    var impl: DeferFoo = .{ .hold = false };
+    var pair: Pair = undefined;
+    try pair.init(io, driver, null);
+    defer pair.deinit(io);
+    const vat = &pair.client.vat;
+    const client: TestInterface.Client = .{ .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)) };
+    defer client.raw.release(io);
+    var held: std.ArrayList(rpc.Promise(TestInterface.Methods.foo)) = try .initCapacity(testing.allocator, vat.promises.len);
+    defer held.deinit(testing.allocator);
+    var requests: std.ArrayList(rpc.Request(TestInterface.Methods.foo)) = try .initCapacity(testing.allocator, vat.slots.len);
+    defer requests.deinit(testing.allocator);
+    var result: ?rpc.Error = null;
+    var done: std.atomic.Value(bool) = .init(false);
+    var task = try io.concurrent(wait_for_pool, .{ io, client, pool, &held, &requests, &result, &done });
+    defer task.cancel(io);
+    // The task waits once its pool is empty, so what it holds stops growing.
+    var used: u32 = 0;
+    while (true) {
+        try io.sleep(.fromMilliseconds(50), .awake);
+        const usage = try vat.sync(io);
+        const now = if (pool == .promises) usage.promises else usage.slots;
+        if (now == used) break;
+        used = now;
+    }
+    try testing.expect(used > 0 and !done.load(.acquire));
+    switch (driver) {
+        .io, .websocket, .tls, .wss => rpc.IoDriver.shutdown(vat, io),
+        .uring, .uring_websocket, .uring_tls, .uring_wss => pair.client.stop(io),
+    }
+    try testing.expect(try done_soon(io, &done));
+    try testing.expectEqual(error.Closed, result.?);
+    for (held.items) |*p| p.deinit(io);
+    for (requests.items) |*r| r.deinit(io);
+}
+
+test "a task waiting for a free promise or slot fails Closed at shutdown" {
+    for (drivers) |driver| {
+        try test_pool_wait_at_shutdown(driver, .promises);
+        try test_pool_wait_at_shutdown(driver, .slots);
+    }
+}
+
 /// The vat has megabytes queued for a peer that stopped reading but did
 /// not hang up, so its writer blocks. Ending the vat's connections, by
 /// shutting the vat down or canceling them, must not wait for the peer.

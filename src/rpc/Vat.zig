@@ -323,11 +323,14 @@ pub const SlotStack = struct {
     below: []u32,
     /// Takes waiting in `take`: a put locks to wake one only then.
     waiters: std.atomic.Value(u32) = .init(0),
+    /// Set by the vat's shutdown, under `mutex`: nothing frees a slot to a
+    /// task after it.
+    closed: bool = false,
     mutex: Io.Mutex = .init,
     freed: Io.Condition = .init,
 
-    /// Waits for a free slot.
-    pub fn take(stack: *SlotStack, io: Io) Io.Cancelable!u32 {
+    /// Waits for a free slot. Fails `Closed` once the vat shut down.
+    pub fn take(stack: *SlotStack, io: Io) (Io.Cancelable || error{Closed})!u32 {
         if (stack.pop()) |index| return index;
         try stack.mutex.lock(io);
         defer stack.mutex.unlock(io);
@@ -337,6 +340,7 @@ pub const SlotStack = struct {
         defer _ = stack.waiters.fetchSub(1, .monotonic);
         while (true) {
             if (stack.pop()) |index| return index;
+            if (stack.closed) return error.Closed;
             try stack.freed.wait(io, &stack.mutex);
         }
     }
@@ -380,6 +384,14 @@ pub const SlotStack = struct {
         if (stack.waiters.load(.seq_cst) == 0) return;
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
+        stack.freed.broadcast(io);
+    }
+
+    /// Wakes every waiting take, which fails `Closed`.
+    pub fn close(stack: *SlotStack, io: Io) void {
+        stack.mutex.lockUncancelable(io);
+        defer stack.mutex.unlock(io);
+        stack.closed = true;
         stack.freed.broadcast(io);
     }
 
@@ -1591,6 +1603,10 @@ fn shutdown(vat: *Vat) void {
     // No session frees on std.Io once the inbox closed: `attach` fails
     // instead of waiting for one.
     vat.session_free.close(vat.io);
+    // Nothing frees an entry to a task from now on: a task waiting for one
+    // fails `Closed`, as one that asks after this does.
+    vat.promise_free.close(vat.io);
+    vat.slots_free.close(vat.io);
 }
 
 /// A barrier: the vat's usage once its actor has applied every command
@@ -2726,7 +2742,8 @@ fn promise_free_one(vat: *Vat, index: u32) u32 {
     if (p.params != none) vat.slot_unref(p.params);
     if (p.pipeline != none) vat.slot_unref(p.pipeline);
     p.* = .{ .generation = p.generation +% 1 };
-    vat.promise_free.putOneUncancelable(vat.io, index) catch unreachable;
+    // Closed by `shutdown`, after which no task takes a promise.
+    vat.promise_free.putOneUncancelable(vat.io, index) catch {};
     return tail_index;
 }
 

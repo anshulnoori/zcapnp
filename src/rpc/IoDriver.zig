@@ -207,7 +207,10 @@ fn read_loop(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!void {
         if (!go and !try read_held(vat, io, session, link)) return;
         const slot = vat.slots_free.take(io) catch |err| {
             vat.read_unpost(session);
-            return err;
+            switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Closed => return,
+            }
         };
         read_frame(vat, io, link, slot) catch |err| {
             vat.read_unpost(session);
