@@ -15812,6 +15812,8 @@ const TlsPeer = struct {
     /// handshake is done.
     in: Keys,
     out: Keys,
+    /// The KeyUpdates `read` took from the client.
+    key_updates: u32,
     read_buffer: [tls.max_ciphertext_record_len]u8,
     write_buffer: [tls.max_ciphertext_record_len]u8,
     /// The two directions run in tasks of their own: each has its buffers.
@@ -15891,6 +15893,7 @@ const TlsPeer = struct {
 
     fn init(peer: *TlsPeer, io: Io, stream: Io.net.Stream) void {
         peer.stream = stream;
+        peer.key_updates = 0;
         peer.reader = stream.reader(io, &peer.read_buffer);
         peer.writer = stream.writer(io, &peer.write_buffer);
     }
@@ -16056,6 +16059,15 @@ const TlsPeer = struct {
             switch (@as(tls.ContentType, @fromBackingInt(inner[inner.len - 1]))) {
                 .application_data => return content,
                 .alert => return if (std.mem.eql(u8, content, &tls.close_notify_alert)) null else error.TlsAlert,
+                // The client answers `key_update`, under its old keys.
+                .handshake => {
+                    const kind = @backingInt(tls.HandshakeType.key_update);
+                    const update_not_requested = [_]u8{ kind, 0, 0, 1, 0 };
+                    if (!std.mem.eql(u8, content, &update_not_requested))
+                        return error.TlsUnexpectedMessage;
+                    peer.in = peer.in.updated();
+                    peer.key_updates += 1;
+                },
                 else => {},
             }
         }
@@ -16301,14 +16313,19 @@ test "a TLS peer that hangs up without close_notify gets its replies and the Abo
 
 /// A TLS peer of a vat that sends it Bootstraps, each followed by a
 /// KeyUpdate, so the vat writes `Return`s while its reader updates the keys
-/// it writes with, and reads none of what the vat sends.
+/// it writes with. It decrypts what the vat sends until its close_notify.
 const KeyUpdater = struct {
     peer: TlsPeer,
     rounds: u32,
+    /// Set once `read_vat` ends; then `read_err` and `records_updated` hold.
+    read_done: std.atomic.Value(bool) = .init(false),
+    read_err: ?anyerror = null,
+    /// Application data records the vat sent after a KeyUpdate of its own.
+    records_updated: u32 = 0,
 
     fn run(updater: *KeyUpdater, io: Io, group: *Io.Group) void {
         updater.peer.handshake(io) catch return;
-        group.concurrent(io, discard, .{ updater.peer.stream, io }) catch return;
+        group.concurrent(io, read_vat, .{updater}) catch return;
         var bytes: [256]u8 = undefined;
         for (0..updater.rounds) |question| {
             var w: Io.Writer = .fixed(&bytes);
@@ -16332,10 +16349,12 @@ const KeyUpdater = struct {
         try capnp.write_message(w, &finish);
     }
 
-    fn discard(stream: Io.net.Stream, io: Io) void {
-        var buffer: [4096]u8 = undefined;
-        var r = stream.reader(io, &buffer);
-        _ = r.interface.discardRemaining() catch {};
+    fn read_vat(updater: *KeyUpdater) void {
+        defer updater.read_done.store(true, .release);
+        while (updater.peer.read()) |bytes| {
+            _ = bytes orelse return;
+            if (updater.peer.key_updates > 0) updater.records_updated += 1;
+        } else |err| updater.read_err = err;
     }
 };
 
@@ -16443,6 +16462,15 @@ test "a TLS peer's KeyUpdate races no write of the std.Io driver" {
         try settle_pause(io);
     } else return error.NotSettled;
     _ = session;
+    // The vat answered each KeyUpdate under its old keys before it wrote
+    // under new ones, until its close_notify.
+    for (0..settle_rounds_max) |_| {
+        if (updater.read_done.load(.acquire)) break;
+        try settle_pause(io);
+    } else return error.NotSettled;
+    try testing.expectEqual(null, updater.read_err);
+    try testing.expect(updater.peer.key_updates > 0);
+    try testing.expect(updater.records_updated > 0);
 }
 
 /// A shutdown ends a transport's handshake with a silent client, which on

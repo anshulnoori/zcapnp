@@ -2,9 +2,10 @@
 //! be248cc1fdc3cc654f9ec8ba68514bcb93b204fe), lib/std/crypto/tls/Client.zig.
 //! It differs in the `std` import, in two checks and in tests, each marked
 //! "zcapnp:": a server's handshake record shorter than its header, and a
-//! KeyUpdate on a TLS 1.2 connection, each panicked in safe builds. Remove
-//! this file, and use `std.crypto.tls.Client` again, once Zig fixes both
-//! upstream.
+//! KeyUpdate on a TLS 1.2 connection, each panicked in safe builds. It also
+//! answers a KeyUpdate request with a KeyUpdate of its own, which std never
+//! sent. Remove this file, and use `std.crypto.tls.Client` again, once Zig
+//! fixes all three upstream.
 
 const builtin = @import("builtin");
 const native_endian = builtin.cpu.arch.endian();
@@ -57,6 +58,8 @@ application_cipher: tls.ApplicationCipher,
 /// allows other programs with access to that file to decrypt all traffic over
 /// this connection.
 ssl_key_log: ?*SslKeyLog,
+/// zcapnp: the server asked for a KeyUpdate, which the next write sends.
+key_update_pending: bool = false,
 
 pub const ReadError = error{
     /// The alert description will be stored in `alert`.
@@ -970,11 +973,41 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     }
 }
 
+/// zcapnp: sends the KeyUpdate the server asked for, under the old keys,
+/// then switches to the new ones (RFC 8446 4.6.3). Returns its length in
+/// `ciphertext_buf`.
+fn sendKeyUpdate(c: *Client, ciphertext_buf: []u8) usize {
+    if (!c.key_update_pending) return 0;
+    const update_not_requested = [_]u8{ @backingInt(tls.HandshakeType.key_update), 0, 0, 1, 0 };
+    const prepared = prepareCiphertextRecord(c, ciphertext_buf, &update_not_requested, .handshake);
+    assert(prepared.cleartext_len == update_not_requested.len);
+    switch (c.application_cipher) {
+        inline else => |*p| {
+            const pv = &p.tls_1_3;
+            const P = @TypeOf(p.*);
+            const n = P.Hash.digest_length;
+            const client_secret = hkdfExpandLabel(P.Hkdf, pv.client_secret, "traffic upd", "", n);
+            if (c.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
+                .counter = key_log.clientCounter(),
+                .client_random = &key_log.client_random,
+            }, .{
+                .CLIENT_TRAFFIC_SECRET = &client_secret,
+            });
+            pv.client_secret = client_secret;
+            pv.client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
+            pv.client_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length);
+        },
+    }
+    c.write_seq = 0;
+    c.key_update_pending = false;
+    return prepared.ciphertext_end;
+}
+
 fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
     const c: *Client = @alignCast(@fieldParentPtr("writer", w));
     const output = c.output;
     const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
-    var ciphertext_end: usize = 0;
+    var ciphertext_end: usize = sendKeyUpdate(c, ciphertext_buf); // zcapnp
     var total_clear: usize = 0;
     done: {
         {
@@ -1005,6 +1038,8 @@ fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize 
 fn flush(w: *Writer) Writer.Error!void {
     const c: *Client = @alignCast(@fieldParentPtr("writer", w));
     const output = c.output;
+    // zcapnp: the KeyUpdate first, leaving the record room for all of `w`.
+    output.advance(sendKeyUpdate(c, try output.writableSliceGreedy(min_buffer_len)));
     const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
     const prepared = prepareCiphertextRecord(c, ciphertext_buf, w.buffered(), .application_data);
     output.advance(prepared.ciphertext_end);
@@ -1294,25 +1329,10 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                         c.read_seq = 0;
 
                         switch (@as(tls.KeyUpdateRequest, @fromBackingInt(@intCast(handshake[0])))) {
-                            .update_requested => {
-                                switch (c.application_cipher) {
-                                    inline else => |*p| {
-                                        const pv = &p.tls_1_3;
-                                        const P = @TypeOf(p.*);
-                                        const client_secret = hkdfExpandLabel(P.Hkdf, pv.client_secret, "traffic upd", "", P.Hash.digest_length);
-                                        if (c.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
-                                            .counter = key_log.clientCounter(),
-                                            .client_random = &key_log.client_random,
-                                        }, .{
-                                            .CLIENT_TRAFFIC_SECRET = &client_secret,
-                                        });
-                                        pv.client_secret = client_secret;
-                                        pv.client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
-                                        pv.client_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length);
-                                    },
-                                }
-                                c.write_seq = 0;
-                            },
+                            // zcapnp: std rotated the client's keys here
+                            // without sending its own KeyUpdate. A read writes
+                            // nothing: the next write sends it, see `sendKeyUpdate`.
+                            .update_requested => c.key_update_pending = true,
                             .update_not_requested => {},
                             _ => return failRead(c, error.TlsIllegalParameter),
                         }
