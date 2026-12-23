@@ -1,5 +1,7 @@
 # zcapnp
 
+[![ci](https://github.com/anshulnoori/zcapnp/actions/workflows/ci.yml/badge.svg)](https://github.com/anshulnoori/zcapnp/actions/workflows/ci.yml)
+
 Cap'n Proto serialization and RPC for Zig 0.17.1, in pure Zig with no C
 dependencies.
 
@@ -14,6 +16,24 @@ and interoperates with the C++ implementation in both directions.
 
 Not yet: RPC Levels 2 to 4 (persistence, three-party handoff, equality), the
 dynamic (reflection) API, JSON.
+
+## Installing
+
+Add the package to `build.zig.zon`:
+
+```sh
+zig fetch --save git+https://github.com/anshulnoori/zcapnp
+```
+
+Then, in `build.zig`, import its `capnp` module and use its `capnpc-zig`
+artifact to generate code:
+
+```zig
+const zcapnp = b.dependency("zcapnp", .{});
+exe.root_module.addImport("capnp", zcapnp.module("capnp"));
+// Built for the machine that runs the build.
+const capnpc_zig = zcapnp.artifact("capnpc-zig");
+```
 
 ## Using it without build.zig
 
@@ -212,7 +232,8 @@ for untrusted peers should use it, and size `sessions_max` for them.
 
 ## Testing
 
-`test/run.sh` needs `zig` and `capnp` on `PATH`. It regenerates the
+`zig build test` runs `test/run.sh`, which needs `zig` and `capnp` on
+`PATH`; `nix develop` provides both. It regenerates the
 generator's own bindings and checks they are unchanged, runs the tests, has
 the C++ `capnp decode` read messages this library wrote, and builds a static
 musl binary. `test/rpc.zig` ports tests from the C++ implementation's
@@ -220,6 +241,11 @@ musl binary. `test/rpc.zig` ports tests from the C++ implementation's
 calculator and the test peer against the C++ ones. `test/conformance` holds capnproto v1.1.0's `test.capnp` and test
 messages, under their MIT license, and `test/interop/calculator.capnp` is
 the C++ sample's schema, under the same license.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems as
+[SECURITY.md](SECURITY.md) describes, not in public issues.
 
 ## License
 

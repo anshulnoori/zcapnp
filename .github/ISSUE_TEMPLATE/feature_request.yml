@@ -1,0 +1,11 @@
+name: Feature request
+description: Something zcapnp should do that it does not.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The problem you want solved, and how the C++ implementation handles it, if it does.
+    validations:
+      required: true
