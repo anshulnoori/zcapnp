@@ -2691,8 +2691,9 @@ pub fn slot_bytes(vat: *Vat, index: u32) []align(word_bytes) u8 {
 }
 
 /// Seals a built message and queues it for the session's driver. The
-/// caller's reference stays the caller's.
-fn send_slot(vat: *Vat, session: u16, index: u32) void {
+/// caller's reference stays the caller's. `is_return` says the message is
+/// a `Return`, which counts toward `calls_max` until written.
+fn send_slot(vat: *Vat, session: u16, index: u32, is_return: bool) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
     // A peer that does not read would hold every slot of the vat.
@@ -2710,8 +2711,11 @@ fn send_slot(vat: *Vat, session: u16, index: u32) void {
     s.slots_unwritten += 1;
     vat.writes_changed(s);
     slot.out_session = session;
-    const root = slot.builder.get_root(wire.Message) catch unreachable;
-    if (root.which() == .@"return") {
+    if (std.debug.runtime_safety) {
+        const root = slot.builder.get_root(wire.Message) catch unreachable;
+        assert(is_return == (root.which() == .@"return"));
+    }
+    if (is_return) {
         slot.out_return = true;
         s.returns_unwritten += 1;
         assert(s.returns_unwritten <= vat.options.calls_max);
@@ -5149,7 +5153,7 @@ fn send_call_now(vat: *Vat, session: u16, call_index: u32) void {
         return vat.fail_call(index, .from_error(err));
     };
     vat.question_start(session, p_index);
-    vat.send_slot(session, index);
+    vat.send_slot(session, index, false);
     if (redirect) vat.redirect_answer(session, p_index);
     const target = slot.target;
     slot.target = .{};
@@ -5422,7 +5426,7 @@ fn send_return(vat: *Vat, index: u32) void {
     };
     p.returned = true;
     if (no_caps) p.answer.?.finished = true;
-    vat.send_slot(a.session, result);
+    vat.send_slot(a.session, result, true);
 }
 
 fn return_failure(vat: *Vat, session: u16, id: u32, failure: Failure) void {
@@ -5684,7 +5688,7 @@ fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reade
         root.set_unimplemented(m) catch break :blk false;
         break :blk true;
     };
-    if (ok) vat.send_slot(session, fresh);
+    if (ok) vat.send_slot(session, fresh, false);
     vat.slot_unref(fresh);
     if (!ok) vat.abort_session(session, .init(.failed, "cannot echo an unimplemented message"));
 }
