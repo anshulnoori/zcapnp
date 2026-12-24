@@ -1272,10 +1272,12 @@ const ReadGate = struct {
     }
 };
 
-/// Sessions to visit, each once, in no order. Actor only.
+/// Sessions to visit, each once, oldest first. Actor only.
 const SessionSet = struct {
+    /// A ring, oldest first.
     items: []u16,
     listed: []bool,
+    head: u32 = 0,
     count: u32 = 0,
 
     fn init(a: Allocator, n: u16) Allocator.Error!SessionSet {
@@ -1288,14 +1290,17 @@ const SessionSet = struct {
         if (set.listed[session]) return;
         assert(set.count < set.items.len);
         set.listed[session] = true;
-        set.items[set.count] = session;
+        const at = set.head + set.count;
+        set.items[if (at >= set.items.len) at - set.items.len else at] = session;
         set.count += 1;
     }
 
     fn pop(set: *SessionSet) ?u16 {
         if (set.count == 0) return null;
         set.count -= 1;
-        const session = set.items[set.count];
+        const session = set.items[set.head];
+        set.head += 1;
+        if (set.head == set.items.len) set.head = 0;
         assert(set.listed[session]);
         set.listed[session] = false;
         return session;
@@ -3025,11 +3030,12 @@ fn run_tails_and_unparks(vat: *Vat) void {
     vat.servers_redeliver();
     vat.send_due();
     vat.run_tails();
-    // A slot may have freed, here or in a task that gave one back. Those
-    // that find none park again, so with none free, none is retried: each
-    // would cost every command a parse of its frame.
-    if (vat.slot_any()) {
-        while (vat.slot_parked.pop()) |session| vat.unparks.add(session);
+    // A slot may have freed, here or in a task that gave one back. All wait
+    // for one, so they go oldest first while one is free: the first that
+    // finds none parks again, last. Each retry costs a parse of its frame.
+    for (0..vat.slot_parked.count) |_| {
+        if (!vat.slot_any()) break;
+        vat.unpark(vat.slot_parked.pop().?);
     }
     // Each turn after the first is due to an answer that ended, a question
     // that settled or a stream call that ended in the turn before: each
@@ -5689,6 +5695,7 @@ fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reade
         assert(s.parked.is_empty());
         assert(!s.parked_for_slot);
         s.parked_for_slot = true;
+        if (builtin.is_test) _ = test_slot_parks.fetchAdd(1, .monotonic);
         vat.slot_parked.add(session);
         return vat.park(session, index);
     };
@@ -6449,6 +6456,10 @@ fn waits_for(vat: *Vat, from: u32, index: u32) bool {
     const p = vat.pipeline_promise(from) orelse return false;
     return vat.call_waits_in(p, &vat.clients[index].queued, index, none);
 }
+
+/// Tests only: the messages `send_unimplemented` parked for a slot.
+pub var test_slot_parks: if (builtin.is_test) std.atomic.Value(u64) else void =
+    if (builtin.is_test) .init(0) else {};
 
 /// Tests only: the steps `call_waits_in` walked, on the actor.
 pub var test_walk_steps: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};

@@ -7462,6 +7462,63 @@ test "an unimplemented message waits for a slot to echo it from" {
     for (drivers) |driver| try test_unimplemented_waits_for_slot(driver);
 }
 
+/// Many sessions' unimplemented messages wait for a slot to echo them
+/// from, and one is given back: each echo frees its slot once written for
+/// the next, and the sessions are retried in turn, never all at once for
+/// each freed slot, which cost the actor a parse of each parked frame.
+fn test_sessions_parked_for_a_slot_drain_in_turn(driver: Driver) !void {
+    const io = testing.io;
+    const parked = 16;
+    var options = Pair.options;
+    options.sessions_max = parked + 1;
+    options.calls_max = 2;
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var streams: [parked]Io.net.Stream = undefined;
+    for (&streams) |*a| {
+        const peer_end, const vat_end = try loopback(io);
+        rpc.no_delay(peer_end);
+        a.* = peer_end;
+        _ = try raw.node.attach(io, &raw.connections, vat_end);
+    }
+    defer for (streams) |a| a.close(io);
+    _ = try vat.sync(io);
+    while (@atomicLoad(u32, &vat.slots_cached, .monotonic) > 0) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    defer for (taken.items) |slot| vat.slots_free.put(io, slot);
+    while (vat.slots_free.try_take()) |slot| try taken.append(testing.allocator, slot);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
+    provide.set_question_id(3);
+    (try provide.init_target()).set_imported_cap(0);
+    var frame: [256]u8 = undefined;
+    var fw: Io.Writer = .fixed(&frame);
+    try capnp.write_message(&fw, &msg);
+    for (streams) |a| {
+        var buffer: [256]u8 = undefined;
+        var w = a.writer(io, &buffer);
+        try w.interface.writeAll(fw.buffered());
+        try w.interface.flush();
+    }
+    while ((try vat.sync(io)).parked < parked) try io.sleep(.fromMilliseconds(1), .awake);
+    const before = rpc.Vat.test_slot_parks.load(.monotonic);
+    vat.slots_free.put(io, taken.pop().?);
+    while ((try vat.sync(io)).parked > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    // A task may take a slot the actor saw free, so allow a few; retrying
+    // all for each freed slot parks again 120 times.
+    try testing.expect(rpc.Vat.test_slot_parks.load(.monotonic) - before < parked);
+}
+
+test "sessions parked for a slot are retried in turn" {
+    for (drivers) |driver| try test_sessions_parked_for_a_slot_drain_in_turn(driver);
+}
+
 /// A call the peer answers with `unimplemented` fails as
 /// unimplemented.
 fn test_unimplemented_call(driver: Driver) !void {
