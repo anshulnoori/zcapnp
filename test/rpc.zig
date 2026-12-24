@@ -2653,15 +2653,11 @@ fn expect_abort(raw: *Raw) !void {
 /// What `Options.on_session` was told, read after a barrier.
 const SessionEvents = struct {
     events: [8]rpc.SessionEvent = undefined,
-    kinds: [8]?rpc.wire.Exception.Type = undefined,
     count: u32 = 0,
 
     fn record(context: *anyopaque, event: rpc.SessionEvent) void {
         const self: *SessionEvents = @ptrCast(@alignCast(context));
         self.events[self.count] = event;
-        // The reason lives only during the call.
-        self.kinds[self.count] = if (event.reason) |f| f.kind else null;
-        self.events[self.count].reason = null;
         self.count += 1;
     }
 
@@ -2739,7 +2735,10 @@ fn test_metrics(driver: Driver, remote: bool) !void {
     try testing.expectEqual(3, events.count);
     try events.expect(0, .open, .local);
     try events.expect(1, .abort, side);
-    try testing.expectEqual(kind, events.kinds[1].?);
+    // Kept past the hook.
+    const reason = events.events[1].reason.?;
+    try testing.expectEqual(kind, reason.kind);
+    if (remote) try testing.expectEqualStrings("going", reason.reason());
     try events.expect(2, .close, .local);
 }
 

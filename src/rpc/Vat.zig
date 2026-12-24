@@ -113,9 +113,8 @@ pub const SessionEvent = struct {
     session: u16,
     event: enum { open, abort, close },
     side: Side = .local,
-    /// The `Abort`'s exception, valid only while the hook runs: copy it to
-    /// keep it.
-    reason: ?*const Failure = null,
+    /// The `Abort`'s exception, on `abort`.
+    reason: ?Failure = null,
 };
 
 pub const SessionHook = struct {
@@ -5701,7 +5700,7 @@ fn handle(vat: *Vat, session: u16, index: u32) (Error || Violation)!void {
                 .session = session,
                 .event = .abort,
                 .side = .remote,
-                .reason = &f,
+                .reason = f,
             });
             vat.teardown(session, .init(.disconnected, f.reason()));
         },
@@ -6996,7 +6995,7 @@ fn abort_session(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
     vat.counted.count_abort(.local, failure.kind);
-    vat.session_event(.{ .session = session, .event = .abort, .reason = &failure });
+    vat.session_event(.{ .session = session, .event = .abort, .reason = failure });
     // Admitted always: `records` and `outbox_count` keep room for it.
     _ = vat.outbox_put(s, .{ .record = .{ .abort = vat.record_failure(session, failure) } });
     vat.teardown(session, .init(.disconnected, failure.reason()));
