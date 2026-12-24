@@ -6295,7 +6295,22 @@ fn read_cap_table(
     if (list.len() > table.clients.len) return vat.violate("too many capabilities in a message");
     const own = vat.slots[index].promise.index;
     for (0..list.len()) |i| {
-        const c = try vat.read_descriptor(session, list.get(@intCast(i)), own);
+        const c = vat.read_descriptor(session, list.get(@intCast(i)), own) catch |err| {
+            // `rpc.c++` imports every descriptor and releases each: the
+            // peer's exports past the one that failed come back, as those a
+            // full import table refuses do.
+            if (err != error.Violation) for (i + 1..list.len()) |j| {
+                const d = list.get(@intCast(j));
+                const id = switch (d.which()) {
+                    .sender_hosted => d.get_sender_hosted(),
+                    .sender_promise => d.get_sender_promise(),
+                    .third_party_hosted => (d.get_third_party_hosted() catch continue).get_vine_id(),
+                    else => continue,
+                };
+                vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
+            };
+            return err;
+        };
         _ = table.add(c) catch unreachable;
     }
 }

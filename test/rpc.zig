@@ -13688,6 +13688,67 @@ test "with slots_max set, a std.Io reader reads ahead only what the slots leave"
     };
 }
 
+/// A call's cap table fails midway once the session's nodes run out: the
+/// call fails, and every capability the peer exported in it comes back,
+/// those read before the failure and those after it, each by a `Release`,
+/// as `rpc.c++` imports and releases each.
+fn test_cap_table_failing_midway(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    // Five nodes for the session.
+    options.caps_max = 1;
+    options.calls_max = 2;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    try r.call(io, .{
+        .question = 1,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{
+            .{ .sender_hosted = 6 },
+            .{ .receiver_answer = 0 },
+            .{ .receiver_answer = 0 },
+            .{ .receiver_answer = 0 },
+            .{ .receiver_answer = 0 },
+            .{ .receiver_answer = 0 },
+            .{ .sender_hosted = 7 },
+        },
+    });
+    // Releases come before the probe's `Return`.
+    try r.raw.send_bootstrap(io, 50);
+    var released = [_]u32{ 0, 0 };
+    var failed = false;
+    while (try r.raw.next()) |m| {
+        var msg = m;
+        defer msg.deinit();
+        const root = try msg.get_root(rpc.wire.Message);
+        switch (root.which()) {
+            .release => {
+                const rel = try root.get_release();
+                if (rel.get_id() == 6) released[0] += rel.get_reference_count();
+                if (rel.get_id() == 7) released[1] += rel.get_reference_count();
+            },
+            .@"return" => {
+                const ret = try root.get_return();
+                if (ret.get_answer_id() == 1) {
+                    failed = ret.which() == .exception and !ret.get_release_param_caps();
+                }
+                if (ret.get_answer_id() == 50) break;
+            },
+            .abort => return error.Aborted,
+            else => {},
+        }
+    }
+    try testing.expect(failed);
+    try testing.expectEqual([_]u32{ 1, 1 }, released);
+}
+
+test "a call whose cap table fails midway gives back each of the peer's capabilities" {
+    for (drivers) |driver| try test_cap_table_failing_midway(driver);
+}
+
 /// A peer that reads everything sends calls carrying many new capabilities
 /// while the vat's import table is full: each refused import costs a
 /// `Release`, and they fit the session's records, so it is not aborted.
