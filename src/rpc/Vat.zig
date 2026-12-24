@@ -1489,6 +1489,8 @@ slot_parks: u32 = 0,
 /// the io_uring driver turns it on and takes from it.
 touched: SessionSet = undefined,
 touch_enabled: bool = false,
+/// `unwritten_cap`, fixed once the slots are made.
+unwritten_limit: u32 = 0,
 /// Slots freed on the actor, or let go by the frame a driver holds one
 /// for, over the vat's life: a driver retries the connections that found
 /// none once it changes. Wraps.
@@ -1724,6 +1726,7 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     defer vat.table_bytes = counter.bytes;
     const a = counter.allocator();
     try vat.init_slots(a);
+    vat.unwritten_limit = vat.unwritten_cap();
     errdefer buffer_free(vat.bytes_buffer);
     const clients_max = clients_count(options);
     const promises_max = promises_count(options);
@@ -2029,7 +2032,7 @@ fn unwritten_cap(vat: *const Vat) u32 {
 /// Whether `s`'s reader is held for its unwritten replies: see
 /// `unwritten_cap`.
 fn writes_held(vat: *const Vat, s: *const Session) bool {
-    return s.slots_unwritten + s.answers_pending >= vat.unwritten_cap();
+    return s.slots_unwritten + s.answers_pending >= vat.unwritten_limit;
 }
 
 /// A session's unwritten replies or calls in flight changed. Each frame
@@ -2038,9 +2041,17 @@ fn writes_held(vat: *const Vat, s: *const Session) bool {
 /// before it stopped wait in `parked`. Once there is room again, they go
 /// first.
 fn writes_changed(vat: *Vat, s: *Session) void {
+    // A driver that reads on the actor has no window, and asks
+    // `read_allowed`: only a session held, let go or parked needs a look.
+    if (vat.touch_enabled and s.slots_unwritten + s.answers_pending < vat.unwritten_limit and
+        !s.gate.paused.load(.monotonic) and s.parked.is_empty()) return;
+    vat.writes_moved(s);
+}
+
+fn writes_moved(vat: *Vat, s: *Session) void {
     if (s.state != .open) return;
     const used = s.slots_unwritten + s.answers_pending;
-    const cap = vat.unwritten_cap();
+    const cap = vat.unwritten_limit;
     if (used >= cap) {
         if (!s.gate.paused.load(.monotonic)) vat.touch(s);
         return s.gate.pause(vat.io);
