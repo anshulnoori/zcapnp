@@ -578,7 +578,7 @@ pub const SlotStack = struct {
 
     /// Waits for a free slot. Fails `Closed` once the vat shut down.
     pub fn take(stack: *SlotStack, io: Io) (Io.Cancelable || error{Closed})!u32 {
-        if (stack.pop()) |index| return index;
+        if (stack.try_take()) |index| return index;
         var r: Reader = .{};
         return try stack.take_or(io, null, null, &r) orelse error.Closed;
     }
@@ -608,7 +608,7 @@ pub const SlotStack = struct {
                 const index = own.swap(none, .seq_cst);
                 if (index != none) return index;
             }
-            if (stack.pop()) |i| return i;
+            if (stack.try_take()) |i| return i;
             if (ended) |e| if (e.load(.seq_cst)) return null;
             if (stack.closed) return null;
             if (!r.queued) stack.reader_enqueue(r);
@@ -629,11 +629,6 @@ pub const SlotStack = struct {
         // Off the queue, so a freed slot never wakes it instead of another.
         stack.reader_remove(r);
         r.cond.signal(io);
-    }
-
-    /// A free slot if one is free now.
-    pub fn try_take(stack: *SlotStack) ?u32 {
-        return stack.pop();
     }
 
     pub fn put(stack: *SlotStack, io: Io, index: u32) void {
@@ -686,7 +681,8 @@ pub const SlotStack = struct {
         return @as(u32, @truncate(stack.head.load(.acquire))) != none;
     }
 
-    fn pop(stack: *SlotStack) ?u32 {
+    /// A free slot if one is free now.
+    pub fn try_take(stack: *SlotStack) ?u32 {
         var head = stack.head.load(.seq_cst);
         while (true) {
             const top: u32 = @truncate(head);
