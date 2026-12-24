@@ -1484,7 +1484,6 @@ due: SessionSet = undefined,
 /// Sessions whose first parked frame waits for a free slot: each command
 /// applied meanwhile retries them. Some may wait no more.
 slot_parked: SessionSet = undefined,
-slot_parks: u32 = 0,
 /// Sessions a driver on the actor must look at again: see `touch`. Only
 /// the io_uring driver turns it on and takes from it.
 touched: SessionSet = undefined,
@@ -3072,7 +3071,7 @@ fn unpark(vat: *Vat, session: u16) void {
         if (s.parked_for_slot) vat.slot_parked.add(session);
         return;
     }
-    vat.slot_park_end(session);
+    s.parked_for_slot = false;
     var list = s.parked;
     s.parked = .{};
     s.unparking = true;
@@ -3104,20 +3103,11 @@ fn unpark(vat: *Vat, session: u16) void {
     if (!vat.writes_held(s)) s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
 }
 
-/// The first parked frame of `session` no longer waits for a slot.
-fn slot_park_end(vat: *Vat, session: u16) void {
-    const s = &vat.sessions[session];
-    if (!s.parked_for_slot) return;
-    s.parked_for_slot = false;
-    assert(vat.slot_parks > 0);
-    vat.slot_parks -= 1;
-}
-
 /// The session ended: its parked frames go, and its reader reads on to the
 /// end of the connection.
 fn parked_drop(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
-    vat.slot_park_end(session);
+    s.parked_for_slot = false;
     var at = s.parked.head;
     s.parked = .{};
     while (at != none) {
@@ -5678,7 +5668,6 @@ fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reade
         assert(s.parked.is_empty());
         assert(!s.parked_for_slot);
         s.parked_for_slot = true;
-        vat.slot_parks += 1;
         vat.slot_parked.add(session);
         return vat.park(session, index);
     };
