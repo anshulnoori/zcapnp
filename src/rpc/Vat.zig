@@ -33,10 +33,9 @@ pub const Options = struct {
     reader: layout.ReaderOptions = .{},
     /// The largest message, framing included, sent or received: at least
     /// 16 KiB, a multiple of 8. A peer that sends a larger one is aborted;
-    /// a larger outgoing message fails with `error.MessageTooLarge`. A
-    /// message this vat does not handle is echoed as `unimplemented`, 16
-    /// bytes larger: one less than 16 bytes short of the limit aborts the
-    /// session instead, where C++ echoes it.
+    /// a larger outgoing message fails with `error.MessageTooLarge`, save
+    /// the `unimplemented` echo of a message this vat does not handle,
+    /// which is up to 16 bytes larger, as C++ echoes it.
     message_bytes_max: u32 = 256 * 1024,
     /// Connections open at once. A driver's `attach` waits for one past
     /// it, so idle peers can hold every session: a server that accepts
@@ -77,7 +76,8 @@ pub const Options = struct {
     caps_max: u16 = 256,
     /// Capabilities in one message.
     caps_per_message_max: u16 = 64,
-    /// Message slots of the whole vat, each of `message_bytes_max`, which
+    /// Message slots of the whole vat, each of `message_bytes_max` and the
+    /// echo's 16 bytes, which
     /// sessions share: at least `slots_min`. Each session
     /// keeps one slot of them to read with, so its reader never waits on
     /// another peer while its own frames hold none. Past the rest, a call
@@ -89,7 +89,7 @@ pub const Options = struct {
     /// see `slots_count`. Local requests, results and pipelines take from
     /// the same slots, so local code that holds more than that can make a
     /// peer's calls fail `overloaded`. The buffer reserves
-    /// `slots_max * message_bytes_max` bytes of address space.
+    /// `slots_max * (message_bytes_max + 16)` bytes of address space.
     slots_max: ?u32 = null,
     /// The capability a peer's `Bootstrap` gets.
     bootstrap: ?Server = null,
@@ -1527,7 +1527,7 @@ peer_nodes: u32 = 0,
 violation: []const u8 = "",
 arena: std.heap.ArenaAllocator,
 /// Bytes of the tables `init` allocated, message buffers aside: what a
-/// host pays per vat beyond `slots_max * message_bytes_max`. The arena
+/// host pays per vat beyond `slots_max * (message_bytes_max + 16)`. The arena
 /// reserves more address space ahead, which takes no memory until used.
 table_bytes: usize = 0,
 
@@ -1697,6 +1697,14 @@ fn outbox_count(vat: *const Vat) u32 {
 /// Bytes of the segment table before a built message's one segment.
 const header_room = 8;
 
+/// Bytes of each slot past `message_bytes_max`: an `unimplemented` echo
+/// wraps the frame it carries in a root and a `Message`, 16 bytes more.
+const echo_room = 16;
+
+fn slot_size(o: Options) u32 {
+    return o.message_bytes_max + echo_room;
+}
+
 /// The first rule of `Options` that `o` breaks, or null.
 fn options_broken(o: Options) ?[]const u8 {
     if (o.message_bytes_max < 16 * 1024 or o.message_bytes_max % word_bytes != 0) {
@@ -1828,13 +1836,13 @@ fn free_list(comptime T: type, a: Allocator, io: Io, first: u32, count: u32) !Io
 fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     const o = vat.options;
     const count = slots_count(o);
-    vat.bytes_buffer = try buffer_alloc(@as(usize, count) * o.message_bytes_max);
+    vat.bytes_buffer = try buffer_alloc(@as(usize, count) * slot_size(o));
     errdefer buffer_free(vat.bytes_buffer);
     vat.slots = try a.alloc(Slot, count);
     vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * segments_per_frame_max);
     vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
     for (vat.slots, 0..) |*slot, i| {
-        const message = o.message_bytes_max;
+        const message = slot_size(o);
         const caps = o.caps_per_message_max;
         const segments = segments_per_frame_max;
         slot.* = .{
@@ -2560,14 +2568,20 @@ pub fn slots_spill(vat: *Vat) void {
 
 /// Starts building a message in a free slot, with one reference.
 fn slot_build(vat: *Vat, index: u32) void {
+    vat.slot_build_to(index, vat.options.message_bytes_max);
+}
+
+/// As `slot_build`, for a message of up to `size` bytes.
+fn slot_build_to(vat: *Vat, index: u32, size: u32) void {
     const slot = &vat.slots[index];
+    assert(size <= slot.bytes.len);
     assert(slot.state == .free);
     assert(slot.refs == 0 and !slot.writing);
     // The message is one segment, the whole slot: the builder only ever
     // allocates in its last segment, so a second one would strand the room
     // left in the first. The builder keeps that one in its own list, so
     // its allocator has nothing to give.
-    slot.builder = .init_buffer(.failing, @alignCast(slot.bytes[header_room..]));
+    slot.builder = .init_buffer(.failing, @alignCast(slot.bytes[header_room..size]));
     slot.builder.cap_table = &slot.caps;
     slot.builder.bounded = true;
     slot.caps.count = 0;
@@ -2718,10 +2732,11 @@ pub fn slot_reclaim(vat: *Vat, index: u32) bool {
     return true;
 }
 
-/// The buffer of a slot, for a driver reading a frame into it.
+/// The buffer of a slot, for a driver reading a frame into it: the room
+/// past `message_bytes_max` is the echo's.
 pub fn slot_bytes(vat: *Vat, index: u32) []align(word_bytes) u8 {
     assert(vat.slots[index].state == .free);
-    return vat.slots[index].bytes;
+    return vat.slots[index].bytes[0..vat.options.message_bytes_max];
 }
 
 /// Seals a built message and queues it for the session's driver. The
@@ -5729,7 +5744,7 @@ fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reade
         vat.slot_parked.add(session);
         return vat.park(session, index);
     };
-    vat.slot_build(fresh);
+    vat.slot_build_to(fresh, slot_size(vat.options));
     const ok = blk: {
         const root = vat.slots[fresh].builder.init_root(wire.Message) catch break :blk false;
         root.set_unimplemented(m) catch break :blk false;

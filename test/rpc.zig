@@ -18100,3 +18100,50 @@ fn test_session_context(driver: Driver) !void {
 test "a session's events carry the context it was attached with" {
     for (drivers) |driver| try test_session_context(driver);
 }
+
+/// A message the vat does not handle, of exactly `message_bytes_max`, is
+/// echoed as `unimplemented`, as C++ echoes it, though the echo is larger.
+fn test_echo_at_the_limit(driver: Driver) !void {
+    const io = testing.io;
+    var raw: Raw = undefined;
+    try raw.init(io, driver, null);
+    defer raw.deinit(io);
+    const max = Pair.options.message_bytes_max;
+    var blob: u32 = max - 256;
+    var sent = false;
+    // One segment, as a far pointer the echo's copy drops would make room.
+    const buffer = try testing.allocator.alignedAlloc(u8, .@"8", max);
+    defer testing.allocator.free(buffer);
+    for (0..4) |_| {
+        var msg: capnp.MessageBuilder = try .init_buffer(testing.allocator, buffer);
+        defer msg.deinit();
+        const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
+        provide.set_question_id(1);
+        (try provide.init_target()).set_imported_cap(0);
+        const data = try testing.allocator.alloc(u8, blob);
+        defer testing.allocator.free(data);
+        @memset(data, 0xa5);
+        try provide.get_recipient().set_data(data);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try capnp.write_message(&out.writer, &msg);
+        const size: u32 = @intCast(out.written().len);
+        try testing.expectEqual(0, std.mem.readInt(u32, out.written()[0..4], .little));
+        if (size == max) {
+            try raw.send_message(io, &msg);
+            sent = true;
+            break;
+        }
+        blob = blob + max - size;
+    }
+    try testing.expect(sent);
+    var echo = try raw.next_kind(.unimplemented);
+    defer echo.deinit();
+    const inner = try (try echo.get_root(rpc.wire.Message)).get_unimplemented();
+    try testing.expectEqual(1, (try inner.get_provide()).get_question_id());
+    try testing.expectEqual(1, (try raw.node.vat.metrics(io)).sessions_open);
+}
+
+test "a message the vat does not handle at the size limit is echoed" {
+    for (drivers) |driver| try test_echo_at_the_limit(driver);
+}

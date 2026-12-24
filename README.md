@@ -246,7 +246,8 @@ call rate. `run` ends only once `shutdown` is posted and every connection
 closed; canceling its task does not end it.
 
 Message buffers come from one pool of `slots_max` slots of
-`message_bytes_max` bytes each, which all sessions share. Left null, it is
+`message_bytes_max` bytes each, and 16 more for an `unimplemented` echo,
+which all sessions share. Left null, it is
 the most the sessions can hold at once,
 `sessions_max * (7 * calls_max + 2) + calls_max` slots, which never runs
 short but grows with `sessions_max`; the least allowed is
@@ -267,8 +268,8 @@ server headroom: with `2 * sessions_max + 2 * calls_max` slots at 10,000
 sessions, a peer that never read or never sent `Finish` cost io_uring
 nothing measurable and std.Io 11 to 19% of its call rate.
 On Linux the pool is mapped with `MAP_NORESERVE`, so only the pages messages
-touch become resident, but it reserves `slots_max * message_bytes_max` bytes
-of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,
+touch become resident, but it reserves `slots_max * (message_bytes_max + 16)`
+bytes of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,
 `calls_max` 32, and 1 MiB messages. A host with strict overcommit
 (`vm.overcommit_memory=2`) counts all of it, and `init` fails with
 `error.OutOfMemory` when the mapping is refused. If hosts refuse it, the plan
