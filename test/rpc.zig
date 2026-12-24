@@ -6242,6 +6242,63 @@ test "takeFromOtherQuestion naming a refused call not redirected breaks the prot
     for (drivers) |driver| try test_refused_calls_fail_what_depends_on_them(driver, true);
 }
 
+/// Calls `echo` as question `q`, pipelined on question `on`, and expects it
+/// to fail with `reason`.
+fn pipeline_fails(io: Io, r: *RawMoreStuff, q: u32, on: u32, reason: []const u8) !void {
+    try echo_call(io, r, q, on, null);
+    var reply = try r.raw.next_return(q);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(.exception, ret.which());
+    try testing.expectEqualStrings(reason, try (try ret.get_exception()).get_reason());
+    try r.raw.send_finish(io, q, false);
+}
+
+/// A session remembers its last eight refusals, and forgets one whose id
+/// is finished or used again.
+fn test_refusal_ring(driver: Driver) !void {
+    const io = testing.io;
+    const gone = "pipeline on a call that returned no capabilities or was finished";
+    const refused = "too many answers kept";
+    var options = Pair.options;
+    options.answers_shared_max = 3;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    const kept = rpc.Vat.answers_per_session_max(options);
+    for (1..kept) |q| try echo_call(io, &r, @intCast(q), null, 7);
+    for (1..kept) |q| {
+        var reply = try r.raw.next_return(@intCast(q));
+        reply.deinit();
+    }
+    const first: u32 = kept;
+    for (0..9) |k| {
+        const q = first + @as(u32, @intCast(k));
+        try echo_call(io, &r, q, null, 7);
+        var reply = try r.raw.next_return(q);
+        reply.deinit();
+    }
+    // Room for one call at a time, each finished before the next.
+    try r.raw.send_finish(io, 1, true);
+    try pipeline_fails(io, &r, 1000, first, gone);
+    try pipeline_fails(io, &r, 1001, first + 1, refused);
+    try pipeline_fails(io, &r, 1002, first + 8, refused);
+    try r.raw.send_finish(io, first + 1, false);
+    try pipeline_fails(io, &r, 1003, first + 1, gone);
+    try echo_call(io, &r, first + 2, null, 7);
+    {
+        var reply = try r.raw.next_return(first + 2);
+        reply.deinit();
+    }
+    try r.raw.send_finish(io, first + 2, true);
+    try pipeline_fails(io, &r, 1004, first + 2, gone);
+    try testing.expectEqual(1, (try r.raw.node.vat.sync(io)).sessions);
+}
+
+test "a session forgets refusals past its last eight, and finished or reused ones" {
+    for (drivers) |driver| try test_refusal_ring(driver);
+}
+
 test "tail call to its own pipeline" {
     for (drivers) |driver| try test_tail_call_to_its_own_pipeline(driver);
 }
@@ -18608,6 +18665,25 @@ test "options whose reasons fill u16 start, and exceptions keep their reasons" {
 
 test "options_error names the rule options break, as init would" {
     try testing.expectEqual(null, rpc.Vat.options_error(Pair.options));
+    const Case = struct { rpc.Options, []const u8 };
+    const bytes_rule = "message_bytes_max must be at least 16 KiB and a multiple of 8";
+    var cases = [_]Case{
+        .{ Pair.options, bytes_rule },
+        .{ Pair.options, bytes_rule },
+        .{ Pair.options, "sessions_max out of range" },
+        .{ Pair.options, "sessions_max out of range" },
+        .{ Pair.options, "calls_max must be positive" },
+        .{ Pair.options, "caps_max must be positive" },
+        .{ Pair.options, "caps_per_message_max must be positive" },
+    };
+    cases[0][0].message_bytes_max = 16 * 1024 - 8;
+    cases[1][0].message_bytes_max = 16 * 1024 + 4;
+    cases[2][0].sessions_max = 0;
+    cases[3][0].sessions_max = std.math.maxInt(u16) - 1;
+    cases[4][0].calls_max = 0;
+    cases[5][0].caps_max = 0;
+    cases[6][0].caps_per_message_max = 0;
+    for (cases) |c| try testing.expectEqualStrings(c[1], rpc.Vat.options_error(c[0]) orelse "null");
     var o = Pair.options;
     o.slots_max = rpc.Vat.slots_min(o) - 1;
     try testing.expectEqualStrings("slots_max is below slots_min(options)", rpc.Vat.options_error(o).?);
