@@ -13855,11 +13855,13 @@ fn test_read_ahead_one_session(driver: Driver) !void {
     foo.stall.store(true, .release);
     defer foo.unstall.store(true, .release);
     try send_foo(&raw, io, &minter, 1, target);
+    // Sent once the actor took every frame before them: a reader that
+    // waits with frames still to take resumes only at half its window.
+    while (!foo.stalled.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
     var release: capnp.MessageBuilder = try .init(testing.allocator);
     defer release.deinit();
     (try (try release.init_root(rpc.wire.Message)).init_release()).set_id(5);
     for (0..2 * options.calls_max) |_| try raw.send_message(io, &release);
-    while (!foo.stalled.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
     while (!s.gate.waiting.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
     try testing.expectEqual(
         options.calls_max,
