@@ -510,8 +510,7 @@ const TestMoreStuffImpl = struct {
 
     pub fn throw_exception(self: *Self, call: rpc.Call(MS.throw_exception)) rpc.Error!void {
         _ = self;
-        _ = call;
-        return error.Failed;
+        return call.fail(.init(.failed, "test exception"));
     }
 
     /// Returns `echo`'s capability from a task.
@@ -2202,7 +2201,7 @@ fn test_method_throws_exception(driver: Driver) !void {
     var p = try send_now(try client.throw_exception(io), io);
     defer p.deinit(io);
     try testing.expectError(error.Failed, p.wait(io));
-    try testing.expect(p.failure() != null);
+    try testing.expectEqualStrings("test exception", p.failure().?.reason());
     // The connection survives.
     try settle(io, &pair, 0);
 }

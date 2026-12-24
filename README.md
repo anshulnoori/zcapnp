@@ -106,6 +106,7 @@ the client it set. `vat.local_client(io, server)` makes a client for a
 server in this program. Every results struct has a `Pipeline` for calls on
 capabilities it will hold. A call that fails ends `wait` with
 `error.Failed`, and `promise.failure().?.reason()` gives the peer's reason.
+A method sets its own with `return call.fail(.init(.failed, "no such key"))`.
 
 ```zig
 var request = try calculator.evaluate(io);

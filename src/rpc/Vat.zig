@@ -4447,6 +4447,8 @@ pub const CallContext = struct {
     /// The method is a `-> stream` method: later calls to the server wait
     /// until it ends. Set by `Server.of`'s dispatch.
     stream: bool = false,
+    /// What the method failed with through `Call.fail`.
+    failure: ?Failure = null,
 
     /// Whether its method runs, on this thread: a context is valid only
     /// then. Reads nothing through `self`, which may be gone.
@@ -5041,7 +5043,7 @@ fn dispatch(vat: *Vat, server: Server, index: u32, at: u32) void {
         }
         if (ctx.results_slot != none) vat.slot_unref(ctx.results_slot);
         if (ctx.stream) vat.stream_serve(at, p_index);
-        vat.complete(p_index, none, .from_error(err));
+        vat.complete(p_index, none, ctx.failure orelse .from_error(err));
         return vat.promise_unref(p_index);
     };
     // Until it ends, later calls to the server wait, as in `capability.c++`.

@@ -548,6 +548,15 @@ pub fn Call(comptime M: type) type {
             return .{ .raw = self.ctx.defer_return() };
         }
 
+        /// Fails the call with `failure`, as C++'s `KJ_FAIL_REQUIRE` does,
+        /// when the method returns what this returns:
+        /// `return call.fail(.init(.failed, "no such key"));`.
+        pub fn fail(self: Self, failure: Failure) Error {
+            assert(self.running());
+            self.ctx.failure = failure;
+            return failure.to_error();
+        }
+
         /// Whether the caller canceled the call.
         pub fn is_canceled(self: Self) bool {
             assert(self.running());
