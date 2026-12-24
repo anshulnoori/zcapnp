@@ -1,11 +1,12 @@
 //! zcapnp: vendored from Zig 0.17.1 (commit
 //! be248cc1fdc3cc654f9ec8ba68514bcb93b204fe), lib/std/crypto/tls/Client.zig.
-//! It differs in the `std` import, in two checks and in tests, each marked
-//! "zcapnp:": a server's handshake record shorter than its header, and a
-//! KeyUpdate on a TLS 1.2 connection, each panicked in safe builds. It also
+//! It differs in the `std` import, in checks and in tests, each marked
+//! "zcapnp:": a server's handshake record shorter than its header, a
+//! KeyUpdate on a TLS 1.2 connection, and a malformed certificate or RSA key,
+//! whose DER std parses unchecked, each panicked in safe builds. It also
 //! answers a KeyUpdate request with a KeyUpdate of its own, which std never
 //! sent. Remove this file, and use `std.crypto.tls.Client` again, once Zig
-//! fixes all three upstream.
+//! fixes all of them upstream.
 
 const builtin = @import("builtin");
 const native_endian = builtin.cpu.arch.endian();
@@ -647,7 +648,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 .buffer = certd.buf,
                                 .index = @intCast(certd.idx),
                             };
-                            const subject = try subject_cert.parse();
+                            const subject = try parseCert(subject_cert); // zcapnp
                             if (cert_index == 0) {
                                 // Verify the host on the first certificate.
                                 switch (options.host) {
@@ -1608,7 +1609,7 @@ const CertificatePublicKey = struct {
                 const RsaSignature = SchemeRsa(comptime_scheme);
                 const Hash = SchemeHash(comptime_scheme);
                 const PublicKey = Certificate.rsa.PublicKey;
-                const components = try PublicKey.parseDer(pub_key);
+                const components = try rsaParseDer(pub_key); // zcapnp
                 const exponent = components.exponent;
                 const modulus = components.modulus;
                 switch (modulus.len) {
@@ -1634,6 +1635,204 @@ const CertificatePublicKey = struct {
         }
     }
 };
+
+// zcapnp: std's `Certificate.der.Element.parse` reads an element's header and
+// length bytes without checking them against the buffer, and returns an end
+// past it, so every std DER parse of a server's bytes could read out of
+// bounds. These copies of std's parsers use `derElement`, which checks. A
+// certificate that `parseCert` accepts, and an RSA key that `rsaParseDer`
+// accepts, keep std's own walks over them in bounds.
+const der = Certificate.der;
+
+fn derElement(bytes: []const u8, index: u32) der.Element.ParseError!der.Element {
+    var i = index;
+    if (i >= bytes.len or bytes.len - i < 2) return error.CertificateFieldHasInvalidLength;
+    const identifier: der.Identifier = @bitCast(bytes[i]);
+    i += 1;
+    const size_byte = bytes[i];
+    i += 1;
+    if ((size_byte >> 7) == 0) {
+        if (size_byte > bytes.len - i) return error.CertificateFieldHasInvalidLength;
+        return .{ .identifier = identifier, .slice = .{ .start = i, .end = i + size_byte } };
+    }
+    const len_size: u7 = @truncate(size_byte);
+    if (len_size > @sizeOf(u32) or len_size > bytes.len - i) {
+        return error.CertificateFieldHasInvalidLength;
+    }
+    const end_i = i + len_size;
+    var long_form_size: u32 = 0;
+    while (i < end_i) : (i += 1) {
+        long_form_size = (long_form_size << 8) | bytes[i];
+    }
+    if (long_form_size > bytes.len - i) return error.CertificateFieldHasInvalidLength;
+    return .{ .identifier = identifier, .slice = .{ .start = i, .end = i + long_form_size } };
+}
+
+fn parseBitString(cert: Certificate, elem: der.Element) !der.Element.Slice {
+    if (elem.identifier.tag != .bitstring) return error.CertificateFieldHasWrongDataType;
+    if (elem.slice.start == elem.slice.end) return error.CertificateHasInvalidBitString;
+    return cert.parseBitString(elem);
+}
+
+/// `Certificate.parse`, over `derElement`. It also walks the subject alt
+/// names, as `Parsed.verifyHostName` does, and an RSA key, as
+/// `rsa.PublicKey.parseDer` does.
+fn parseCert(cert: Certificate) Certificate.ParseError!Certificate.Parsed {
+    const cert_bytes = cert.buffer;
+    const certificate = try derElement(cert_bytes, cert.index);
+    const tbs_certificate = try derElement(cert_bytes, certificate.slice.start);
+    const version_elem = try derElement(cert_bytes, tbs_certificate.slice.start);
+    const version = try Certificate.parseVersion(cert_bytes, version_elem);
+    const serial_number = if (@as(u8, @bitCast(version_elem.identifier)) == 0xa0)
+        try derElement(cert_bytes, version_elem.slice.end)
+    else
+        version_elem;
+    const tbs_signature = try derElement(cert_bytes, serial_number.slice.end);
+    const issuer = try derElement(cert_bytes, tbs_signature.slice.end);
+    const validity = try derElement(cert_bytes, issuer.slice.end);
+    const not_before = try derElement(cert_bytes, validity.slice.start);
+    const not_before_utc = try cert.parseTime(not_before);
+    const not_after = try derElement(cert_bytes, not_before.slice.end);
+    const not_after_utc = try cert.parseTime(not_after);
+    const subject = try derElement(cert_bytes, validity.slice.end);
+
+    const pub_key_info = try derElement(cert_bytes, subject.slice.end);
+    const pub_key_signature_algorithm = try derElement(cert_bytes, pub_key_info.slice.start);
+    const pub_key_algo_elem = try derElement(cert_bytes, pub_key_signature_algorithm.slice.start);
+    const PubKeyAlgo = Certificate.Parsed.PubKeyAlgo;
+    const category = try Certificate.parseAlgorithmCategory(cert_bytes, pub_key_algo_elem);
+    const pub_key_algo: PubKeyAlgo = switch (category) {
+        inline else => |tag| @unionInit(PubKeyAlgo, @tagName(tag), {}),
+        .X9_62_id_ecPublicKey => pub_key_algo: {
+            const params_elem = try derElement(cert_bytes, pub_key_algo_elem.slice.end);
+            const named_curve = try Certificate.parseNamedCurve(cert_bytes, params_elem);
+            break :pub_key_algo .{ .X9_62_id_ecPublicKey = named_curve };
+        },
+    };
+    const pub_key_elem = try derElement(cert_bytes, pub_key_signature_algorithm.slice.end);
+    const pub_key = try parseBitString(cert, pub_key_elem);
+    switch (pub_key_algo) {
+        .rsaEncryption, .rsassa_pss => _ = try rsaParseDer(cert_bytes[pub_key.start..pub_key.end]),
+        .X9_62_id_ecPublicKey, .curveEd25519 => {},
+    }
+
+    var common_name = der.Element.Slice.empty;
+    var name_i = subject.slice.start;
+    while (name_i < subject.slice.end) {
+        const rdn = try derElement(cert_bytes, name_i);
+        var rdn_i = rdn.slice.start;
+        while (rdn_i < rdn.slice.end) {
+            const atav = try derElement(cert_bytes, rdn_i);
+            var atav_i = atav.slice.start;
+            while (atav_i < atav.slice.end) {
+                const ty_elem = try derElement(cert_bytes, atav_i);
+                const val = try derElement(cert_bytes, ty_elem.slice.end);
+                atav_i = val.slice.end;
+                const ty = Certificate.parseAttribute(cert_bytes, ty_elem) catch |err|
+                    switch (err) {
+                        error.CertificateHasUnrecognizedObjectId => continue,
+                        else => |e| return e,
+                    };
+                switch (ty) {
+                    .commonName => common_name = val.slice,
+                    else => {},
+                }
+            }
+            rdn_i = atav.slice.end;
+        }
+        name_i = rdn.slice.end;
+    }
+
+    const sig_algo = try derElement(cert_bytes, tbs_certificate.slice.end);
+    const algo_elem = try derElement(cert_bytes, sig_algo.slice.start);
+    const signature_algorithm = try Certificate.parseAlgorithm(cert_bytes, algo_elem);
+    const sig_elem = try derElement(cert_bytes, sig_algo.slice.end);
+    const signature = try parseBitString(cert, sig_elem);
+
+    // Extensions
+    var subject_alt_name_slice = der.Element.Slice.empty;
+    ext: {
+        if (version == .v1)
+            break :ext;
+
+        if (pub_key_info.slice.end >= tbs_certificate.slice.end)
+            break :ext;
+
+        const outer_extensions = try derElement(cert_bytes, pub_key_info.slice.end);
+        if (outer_extensions.identifier.tag != .bitstring)
+            break :ext;
+
+        const extensions = try derElement(cert_bytes, outer_extensions.slice.start);
+
+        var ext_i = extensions.slice.start;
+        while (ext_i < extensions.slice.end) {
+            const extension = try derElement(cert_bytes, ext_i);
+            ext_i = extension.slice.end;
+            const oid_elem = try derElement(cert_bytes, extension.slice.start);
+            const ext_id = Certificate.parseExtensionId(cert_bytes, oid_elem) catch |err|
+                switch (err) {
+                    error.CertificateHasUnrecognizedObjectId => continue,
+                    else => |e| return e,
+                };
+            const critical_elem = try derElement(cert_bytes, oid_elem.slice.end);
+            const ext_bytes_elem = if (critical_elem.identifier.tag != .boolean)
+                critical_elem
+            else
+                try derElement(cert_bytes, critical_elem.slice.end);
+            switch (ext_id) {
+                .subject_alt_name => subject_alt_name_slice = ext_bytes_elem.slice,
+                else => continue,
+            }
+        }
+    }
+    const subject_alt_name = cert_bytes[subject_alt_name_slice.start..subject_alt_name_slice.end];
+    if (subject_alt_name.len != 0) {
+        const general_names = try derElement(subject_alt_name, 0);
+        var general_name_i = general_names.slice.start;
+        while (general_name_i < general_names.slice.end) {
+            general_name_i = (try derElement(subject_alt_name, general_name_i)).slice.end;
+        }
+    }
+
+    return .{
+        .certificate = cert,
+        .common_name_slice = common_name,
+        .issuer_slice = issuer.slice,
+        .subject_slice = subject.slice,
+        .signature_slice = signature,
+        .signature_algorithm = signature_algorithm,
+        .message_slice = .{ .start = certificate.slice.start, .end = tbs_certificate.slice.end },
+        .pub_key_algo = pub_key_algo,
+        .pub_key_slice = pub_key,
+        .validity = .{
+            .not_before = not_before_utc,
+            .not_after = not_after_utc,
+        },
+        .subject_alt_name_slice = subject_alt_name_slice,
+        .version = version,
+    };
+}
+
+/// `Certificate.rsa.PublicKey.parseDer`, over `derElement`.
+fn rsaParseDer(
+    pub_key: []const u8,
+) Certificate.rsa.PublicKey.ParseDerError!struct { modulus: []const u8, exponent: []const u8 } {
+    const pub_key_seq = try derElement(pub_key, 0);
+    if (pub_key_seq.identifier.tag != .sequence) return error.CertificateFieldHasWrongDataType;
+    const modulus_elem = try derElement(pub_key, pub_key_seq.slice.start);
+    if (modulus_elem.identifier.tag != .integer) return error.CertificateFieldHasWrongDataType;
+    const exponent_elem = try derElement(pub_key, modulus_elem.slice.end);
+    if (exponent_elem.identifier.tag != .integer) return error.CertificateFieldHasWrongDataType;
+    // Skip over meaningless zeroes in the modulus.
+    const modulus_raw = pub_key[modulus_elem.slice.start..modulus_elem.slice.end];
+    const modulus_offset = for (modulus_raw, 0..) |byte, i| {
+        if (byte != 0) break i;
+    } else modulus_raw.len;
+    return .{
+        .modulus = modulus_raw[modulus_offset..],
+        .exponent = pub_key[exponent_elem.slice.start..exponent_elem.slice.end],
+    };
+}
 
 fn tryDownloadRootCert(chain: *Certificate.Chain, options: *const Options) !void {
     if (Certificate.Chain != void) switch (options.ca) {
@@ -1820,6 +2019,16 @@ test "TLS 1.2 server sends a KeyUpdate after the handshake" {
 test "TLS 1.2 handshake record shorter than its header" {
     const wire = tls12Record(&.{ 0x04, 0x00 });
     try std.testing.expectEqual(error.TlsDecodeError, testReadError(&wire, .tls_1_2, tls12Cipher()));
+}
+
+// zcapnp: a server's RSA key cut short.
+test "rsaParseDer refuses a truncated key" {
+    const key = [_]u8{ 0x30, 0x0a, 0x02, 0x03, 0x01, 0x00, 0x01, 0x02, 0x03, 0x01, 0x00, 0x01 };
+    const short = error.CertificateFieldHasInvalidLength;
+    for (0..key.len) |len| try std.testing.expectError(short, rsaParseDer(key[0..len]));
+    const long_form = [_]u8{ 0x30, 0x84, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00 };
+    try std.testing.expectError(short, rsaParseDer(&long_form));
+    _ = try rsaParseDer(&key);
 }
 
 fn tls12Record(comptime plaintext: []const u8) [5 + 8 + plaintext.len + 16]u8 {

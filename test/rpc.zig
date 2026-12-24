@@ -17136,6 +17136,9 @@ const TlsPeer = struct {
     out: Keys,
     /// The KeyUpdates `read` took from the client.
     key_updates: u32,
+    /// How much of `certificate` the handshake sends: less is a hostile
+    /// server's.
+    certificate_len: usize,
     read_buffer: [tls.max_ciphertext_record_len]u8,
     write_buffer: [tls.max_ciphertext_record_len]u8,
     /// The two directions run in tasks of their own: each has its buffers.
@@ -17216,6 +17219,7 @@ const TlsPeer = struct {
     fn init(peer: *TlsPeer, io: Io, stream: Io.net.Stream) void {
         peer.stream = stream;
         peer.key_updates = 0;
+        peer.certificate_len = certificate.len;
         peer.reader = stream.reader(io, &peer.read_buffer);
         peer.writer = stream.writer(io, &peer.write_buffer);
     }
@@ -17296,12 +17300,18 @@ const TlsPeer = struct {
         transcript.update(&extensions_none);
         try peer.write_sealed(&keys, .handshake, &extensions_none);
 
-        const certificate_message = .{@backingInt(tls.HandshakeType.certificate)} ++
-            tls.int(u24, 1 + 3 + 3 + certificate.len + 2) ++ .{0} ++
-            tls.int(u24, 3 + certificate.len + 2) ++ tls.int(u24, certificate.len) ++
-            certificate ++ tls.int(u16, 0);
-        transcript.update(&certificate_message);
-        try peer.write_sealed(&keys, .handshake, &certificate_message);
+        const sent = certificate[0..peer.certificate_len];
+        var certificate_bytes: [1 + 3 + 1 + 3 + 3 + certificate.len + 2]u8 = undefined;
+        var certificate_message: Io.Writer = .fixed(&certificate_bytes);
+        try certificate_message.writeByte(@backingInt(tls.HandshakeType.certificate));
+        try certificate_message.writeInt(u24, @intCast(1 + 3 + 3 + sent.len + 2), .big);
+        try certificate_message.writeByte(0);
+        try certificate_message.writeInt(u24, @intCast(3 + sent.len + 2), .big);
+        try certificate_message.writeInt(u24, @intCast(sent.len), .big);
+        try certificate_message.writeAll(sent);
+        try certificate_message.writeInt(u16, 0, .big);
+        transcript.update(certificate_message.buffered());
+        try peer.write_sealed(&keys, .handshake, certificate_message.buffered());
 
         const pad: [64]u8 = @splat(' ');
         const signed = pad ++ "TLS 1.3, server CertificateVerify\x00".* ++ transcript.peek();
@@ -17753,6 +17763,49 @@ fn test_tls_short_record(driver: Driver, body: []const u8, padding: usize, ends:
         try settle_pause(io);
     }
     return error.NotSettled;
+}
+
+// std 0.17.1's certificate parser reads a DER element's header and length
+// without checking them against the bytes it has: a server, or anyone on the
+// path, crashed the client's process with a short certificate, whatever the
+// client's `ca` and `host`. The handshake now fails instead.
+test "a TLS server's truncated certificate fails the handshake" {
+    const tls_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .tls, .uring_tls } else &.{.tls};
+    for (tls_drivers) |driver| for ([_]usize{ 1, 100, 200 }) |len| {
+        try test_tls_truncated_certificate(driver, len);
+    };
+}
+
+fn test_tls_truncated_certificate(driver: Driver, certificate_len: usize) !void {
+    const io = testing.io;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    var node: Node = undefined;
+    try node.start(io, driver, Pair.options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    const a, const b = try loopback(io);
+    const peer = try testing.allocator.create(TlsPeer);
+    defer testing.allocator.destroy(peer);
+    var server_task: Io.Group = .init;
+    defer {
+        server_task.cancel(io);
+        b.close(io);
+    }
+    peer.init(io, b);
+    peer.certificate_len = certificate_len;
+    const serve = struct {
+        fn handshake(server: *TlsPeer, server_io: Io) void {
+            server.handshake(server_io) catch {};
+        }
+    }.handshake;
+    try server_task.concurrent(io, serve, .{ peer, io });
+    const got = node.attach_over(io, &connections, a, TlsPeer.transport);
+    try testing.expectError(error.Disconnected, got);
 }
 
 // std's TLS client is not for a reader and a writer in tasks of their own:
