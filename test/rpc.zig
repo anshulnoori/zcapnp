@@ -12488,6 +12488,60 @@ test "Bootstraps leave a slot for a deferred call's results" {
     for (drivers) |driver| try test_bootstraps_leave_a_slot(driver);
 }
 
+/// With as few slots as `init` allows and none free, a peer reuses the id
+/// of its call still running: that breaks the protocol, as in `rpc.c++`,
+/// though the call would be refused for want of a slot.
+fn test_reused_id_without_a_slot(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 3;
+    options.slots_max = rpc.Vat.slots_min(options);
+    var impl: DeferFoo = .{ .hold = true };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    var others: [2]Raw = undefined;
+    for (&others) |*o| {
+        const a, const b = try loopback(io);
+        rpc.no_delay(a);
+        o.* = .{ .node = undefined, .stream = a, .reader = undefined, .session = undefined };
+        o.reader = a.reader(io, &o.read_buffer);
+        o.session = try raw.node.attach(io, &raw.connections, b);
+    }
+    defer for (&others) |*o| o.stream.close(io);
+    const peers = [3]*Raw{ &raw, &others[0], &others[1] };
+    var ids: [3]u32 = undefined;
+    var frames: u64 = 0;
+    for (peers, 0..) |p, i| {
+        ids[i] = try p.bootstrap_export(io);
+        try p.send_finish(io, 0, false);
+        frames += 2;
+    }
+    try send_foo(peers[2], io, &minter, 100, ids[2]);
+    frames += 1;
+    while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+    // The other peers' calls take the free slots.
+    for (peers[0..2], ids[0..2]) |p, id| for (0..options.calls_max) |q| {
+        try send_foo(p, io, &minter, @intCast(200 + q), id);
+        frames += 1;
+    };
+    while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+    try send_foo(peers[2], io, &minter, 100, ids[2]);
+    var m = (try peers[2].next()) orelse return error.ConnectionClosed;
+    const which = (try m.get_root(rpc.wire.Message)).which();
+    m.deinit();
+    for (impl.held[0..impl.count]) |*d| d.fail(io, .init(.failed, "test over"));
+    try testing.expectEqual(.abort, which);
+}
+
+test "a reused question id is a violation though no slot is free" {
+    for (drivers) |driver| try test_reused_id_without_a_slot(driver);
+}
+
 /// With as few slots as `init` allows, a peer whose every call waits on the
 /// vat's call back to it is not held before its returns are read: they are
 /// what its calls wait on.

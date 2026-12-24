@@ -5777,6 +5777,15 @@ fn reject_overloaded(vat: *Vat, session: u16, id: u32, reason: []const u8) void 
     } });
 }
 
+/// Refuses call `id` for want of a slot, unless its id is in use, which
+/// breaks the protocol, as `answer_start` checks, as in `rpc.c++`.
+fn refuse_for_room(vat: *Vat, session: u16, id: u32, reason: []const u8) Violation!void {
+    if (vat.answers.containsContext(answer_key(session, id), vat.answer_ids())) {
+        return vat.violate("question id already in use");
+    }
+    vat.reject_overloaded(session, id, reason);
+}
+
 fn handle_call(
     vat: *Vat,
     session: u16,
@@ -5802,12 +5811,12 @@ fn handle_call(
     const params = try call.get_params();
     if (vat.answers_full(session)) return vat.park(session, index);
     if (vat.slots[index].reserve_of == session and !vat.reserve_move(session, index)) {
-        return vat.reject_overloaded(session, id, "no slot for the call");
+        return vat.refuse_for_room(session, id, "no slot for the call");
     }
     // A call holds its slot until it returns, and its results need another:
     // with no slot left free, deferred calls could hold them all and no
     // result could be built.
-    if (!vat.slot_any()) return vat.reject_overloaded(session, id, "no slot for the results");
+    if (!vat.slot_any()) return vat.refuse_for_room(session, id, "no slot for the results");
     const p = (try vat.answer_start(session, id, elsewhere)) orelse
         return vat.reject_overloaded(session, id, "too many calls in flight");
     const slot = &vat.slots[index];
