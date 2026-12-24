@@ -2692,6 +2692,7 @@ fn test_metrics(driver: Driver, remote: bool) !void {
     // The bootstrap's answer, an exception, waits for its `Finish`.
     try testing.expectEqual(1, m.answers_held);
     try testing.expect(m.slots_in_use <= 1);
+    try testing.expectEqual((try vat.sync(io)).slots, m.slots_in_use);
     const u = try vat.session_usage(io, raw.session);
     try testing.expectEqual(1, u.messages_in);
     try testing.expectEqual(raw.bytes_sent, u.bytes_in);
@@ -2732,6 +2733,8 @@ fn test_metrics(driver: Driver, remote: bool) !void {
         aborts += n;
     };
     try testing.expectEqual(1, aborts);
+    // The session's slots all went back.
+    try testing.expectEqual(0, after.slots_in_use);
     try testing.expectEqual(3, events.count);
     try events.expect(0, .open, .local);
     try events.expect(1, .abort, side);

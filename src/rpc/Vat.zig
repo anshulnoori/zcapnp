@@ -1504,6 +1504,9 @@ slot_parked: SessionSet = undefined,
 /// the io_uring driver turns it on and takes from it.
 touched: SessionSet = undefined,
 touch_enabled: bool = false,
+/// Slots not free: built in, by any task, or read into, until the actor
+/// frees them. For `metrics`.
+slots_used: std.atomic.Value(u32) = .init(0),
 /// `unwritten_cap`, fixed once the slots are made.
 unwritten_limit: u32 = 0,
 /// Slots freed on the actor, let go by the frame a driver holds one for,
@@ -2387,9 +2390,7 @@ fn count_metrics(vat: *Vat, barrier: *Snapshot(Metrics)) void {
             m.busiest_queued_messages = s.usage.queued_messages;
         }
     }
-    for (vat.slots) |*slot| {
-        if (@atomicLoad(@TypeOf(slot.state), &slot.state, .monotonic) != .free) m.slots_in_use += 1;
-    }
+    m.slots_in_use = vat.slots_used.load(.monotonic);
     barrier.event.set(vat.io);
 }
 
@@ -2587,6 +2588,7 @@ fn slot_build_to(vat: *Vat, index: u32, size: u32) void {
     slot.caps.count = 0;
     // The actor counts slots in use: see `count_usage`.
     @atomicStore(@TypeOf(slot.state), &slot.state, .building, .monotonic);
+    _ = vat.slots_used.fetchAdd(1, .monotonic);
     slot.reader_ready = false;
     slot.refs = 1;
     slot.next = none;
@@ -2662,7 +2664,9 @@ fn slot_free(vat: *Vat, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.refs == 0 and !slot.writing);
     assert(slot.caps.count == 0);
+    assert(slot.state != .free);
     slot.state = .free;
+    _ = vat.slots_used.fetchSub(1, .monotonic);
     vat.slots_freed +%= 1;
     if (vat.slot_reserved(index)) return vat.reserve_put(vat.io, index);
     if (vat.slots_cached == slots_cache_max) vat.slots_spill();
@@ -2727,8 +2731,10 @@ pub fn slot_reclaim(vat: *Vat, index: u32) bool {
     assert(slot.writing);
     if (slot.refs > 0) return false;
     assert(slot.caps.count == 0);
+    assert(slot.state != .free);
     slot.writing = false;
     slot.state = .free;
+    _ = vat.slots_used.fetchSub(1, .monotonic);
     return true;
 }
 
@@ -5667,6 +5673,7 @@ pub fn receive(vat: *Vat, session: u16, index: u32) void {
     const slot = &vat.slots[index];
     assert(slot.state == .free);
     slot.state = .frame;
+    _ = vat.slots_used.fetchAdd(1, .monotonic);
     slot.refs = 1;
     slot.next = none;
     slot.caps.count = 0;
