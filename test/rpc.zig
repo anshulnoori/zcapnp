@@ -17139,6 +17139,9 @@ const TlsPeer = struct {
     /// How much of `certificate` the handshake sends: less is a hostile
     /// server's.
     certificate_len: usize,
+    /// When not 0, the handshake sends `rsa_certificate`, then a
+    /// CertificateVerify of this many zero bytes, as a hostile server would.
+    rsa_signature_len: usize,
     read_buffer: [tls.max_ciphertext_record_len]u8,
     write_buffer: [tls.max_ciphertext_record_len]u8,
     /// The two directions run in tasks of their own: each has its buffers.
@@ -17171,6 +17174,24 @@ const TlsPeer = struct {
             "6f7374300a06082a8648ce3d0403020349003046022100e70c17c7d27922019074e4af6170bbf0a2" ++
             "458239b33469f22f2022c2ebfd1ca9022100fb91cb6215d5d2829d25806c24c08b3af7389a4fe1d2" ++
             "3ead4140cae53a789823",
+    );
+    /// A self-signed certificate for localhost with a 1024-bit RSA key, whose
+    /// private key this end does without: what it signs is garbage.
+    const rsa_certificate = hex(
+        "308202063082016fa00302010202145fbbfd696ddf51bd49a590214aa5a1512c0250cd300d06092a" ++
+            "864886f70d01010b050030143112301006035504030c096c6f63616c686f73743020170d32363132" ++
+            "32343232343631335a180f32313236313133303232343631335a30143112301006035504030c096c" ++
+            "6f63616c686f737430819f300d06092a864886f70d010101050003818d0030818902818100bc2c66" ++
+            "19deb12fe5ddd45501f170b69ff827aaa2b2f9bb7b4ed1ecbe14449dc9fe222faf35e1c3c1850fb7" ++
+            "fd3b41bdc1e0d91d7f37920ca8082ead8bc24beaafa05b27d0d8079c131746694819dbfe0e676bc2" ++
+            "e57463604fb80d81d0fcdd8afc6b9d2281ceaced815ec5ceda3684bfbcc753edc4c47b93838f918a" ++
+            "6689dfbcdd0203010001a3533051301d0603551d0e04160414cc4d811c4e7a0dc83d99c35c28ba54" ++
+            "c0a6816f33301f0603551d23041830168014cc4d811c4e7a0dc83d99c35c28ba54c0a6816f33300f" ++
+            "0603551d130101ff040530030101ff300d06092a864886f70d01010b0500038181005ac6ad80e3c3" ++
+            "90cf3421538ec893b25ef3e525a02fd6ca54f3c42c75d381d38d4ef219eea0c4ae98dadf06387bcc" ++
+            "ec8bcc57165c587b0357c264dceac48b3ef2e509ed7fcf596e9d2f84788dc2bde99728a44b87573b" ++
+            "a19b24c3d6d7d4ad0190c3a6ca0e96aa5b72281f5cefb84b63d0cf111c785fb6ed723d920fc4a4d2" ++
+            "c286",
     );
     const secret_key = hex("05ee7b1c8a010e2bebf5fd780d3495bc882adbfef9e7e8e628adadb3cfbd4cc7");
 
@@ -17220,6 +17241,7 @@ const TlsPeer = struct {
         peer.stream = stream;
         peer.key_updates = 0;
         peer.certificate_len = certificate.len;
+        peer.rsa_signature_len = 0;
         peer.reader = stream.reader(io, &peer.read_buffer);
         peer.writer = stream.writer(io, &peer.write_buffer);
     }
@@ -17300,8 +17322,12 @@ const TlsPeer = struct {
         transcript.update(&extensions_none);
         try peer.write_sealed(&keys, .handshake, &extensions_none);
 
-        const sent = certificate[0..peer.certificate_len];
-        var certificate_bytes: [1 + 3 + 1 + 3 + 3 + certificate.len + 2]u8 = undefined;
+        const sent = if (peer.rsa_signature_len != 0)
+            &rsa_certificate
+        else
+            certificate[0..peer.certificate_len];
+        const certificate_max = @max(certificate.len, rsa_certificate.len);
+        var certificate_bytes: [1 + 3 + 1 + 3 + 3 + certificate_max + 2]u8 = undefined;
         var certificate_message: Io.Writer = .fixed(&certificate_bytes);
         try certificate_message.writeByte(@backingInt(tls.HandshakeType.certificate));
         try certificate_message.writeInt(u24, @intCast(1 + 3 + 3 + sent.len + 2), .big);
@@ -17317,12 +17343,18 @@ const TlsPeer = struct {
         const signed = pad ++ "TLS 1.3, server CertificateVerify\x00".* ++ transcript.peek();
         const key_pair: Ecdsa.KeyPair = try .fromSecretKey(try .fromBytes(secret_key));
         var der: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
-        const signature = (try key_pair.sign(&signed, null)).toDer(&der);
-        var verify_bytes: [8 + der.len]u8 = undefined;
+        const zeroes_max: [512]u8 = @splat(0);
+        const rsa = peer.rsa_signature_len != 0;
+        const signature = if (rsa)
+            zeroes_max[0..peer.rsa_signature_len]
+        else
+            (try key_pair.sign(&signed, null)).toDer(&der);
+        const scheme: tls.SignatureScheme = if (rsa) .rsa_pss_rsae_sha256 else .ecdsa_secp256r1_sha256;
+        var verify_bytes: [8 + zeroes_max.len]u8 = undefined;
         var verify: Io.Writer = .fixed(&verify_bytes);
         try verify.writeByte(@backingInt(tls.HandshakeType.certificate_verify));
         try verify.writeInt(u24, @intCast(4 + signature.len), .big);
-        try verify.writeInt(u16, @backingInt(tls.SignatureScheme.ecdsa_secp256r1_sha256), .big);
+        try verify.writeInt(u16, @backingInt(scheme), .big);
         try verify.writeInt(u16, @intCast(signature.len), .big);
         try verify.writeAll(signature);
         transcript.update(verify.buffered());
@@ -17777,6 +17809,29 @@ test "a TLS server's truncated certificate fails the handshake" {
 }
 
 fn test_tls_truncated_certificate(driver: Driver, certificate_len: usize) !void {
+    return test_tls_hostile_certificate(driver, certificate_len, 0);
+}
+
+// std 0.17.1's RSA signature check copied a server's CertificateVerify
+// signature into a buffer the size of the key's modulus, unchecked: a
+// signature longer than the modulus crashed the client's process. The
+// handshake now fails instead.
+test "a TLS server's signature longer than its RSA key fails the handshake" {
+    const tls_drivers: []const Driver = if (builtin.os.tag == .linux) &.{ .tls, .uring_tls } else &.{.tls};
+    // The key's modulus is 128 bytes; the shorter signature only fails to verify.
+    for (tls_drivers) |driver| for ([_]usize{ 1, 128, 129, 512 }) |len| {
+        try test_tls_hostile_certificate(driver, TlsPeer.certificate.len, len);
+    };
+}
+
+/// The server sends `certificate_len` bytes of its certificate, or its RSA
+/// certificate and a CertificateVerify of `rsa_signature_len` bytes: the
+/// handshake fails.
+fn test_tls_hostile_certificate(
+    driver: Driver,
+    certificate_len: usize,
+    rsa_signature_len: usize,
+) !void {
     const io = testing.io;
     var actors: Io.Group = .init;
     var connections: Io.Group = .init;
@@ -17798,6 +17853,7 @@ fn test_tls_truncated_certificate(driver: Driver, certificate_len: usize) !void 
     }
     peer.init(io, b);
     peer.certificate_len = certificate_len;
+    peer.rsa_signature_len = rsa_signature_len;
     const serve = struct {
         fn handshake(server: *TlsPeer, server_io: Io) void {
             server.handshake(server_io) catch {};

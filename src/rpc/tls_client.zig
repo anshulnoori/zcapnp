@@ -2,11 +2,11 @@
 //! be248cc1fdc3cc654f9ec8ba68514bcb93b204fe), lib/std/crypto/tls/Client.zig.
 //! It differs in the `std` import, in checks and in tests, each marked
 //! "zcapnp:": a server's handshake record shorter than its header, a
-//! KeyUpdate on a TLS 1.2 connection, and a malformed certificate or RSA key,
-//! whose DER std parses unchecked, each panicked in safe builds. It also
-//! answers a KeyUpdate request with a KeyUpdate of its own, which std never
-//! sent. Remove this file, and use `std.crypto.tls.Client` again, once Zig
-//! fixes all of them upstream.
+//! KeyUpdate on a TLS 1.2 connection, a malformed certificate or RSA key,
+//! whose DER std parses unchecked, and an RSA signature longer than its key,
+//! each panicked in safe builds. It also answers a KeyUpdate request with a
+//! KeyUpdate of its own, which std never sent. Remove this file, and use
+//! `std.crypto.tls.Client` again, once Zig fixes all of them upstream.
 
 const builtin = @import("builtin");
 const native_endian = builtin.cpu.arch.endian();
@@ -1615,6 +1615,8 @@ const CertificatePublicKey = struct {
                 switch (modulus.len) {
                     inline 128, 256, 384, 512 => |modulus_len| {
                         const key: PublicKey = try .fromBytes(exponent, modulus);
+                        // zcapnp: std's `fromBytes` copies all of a longer signature.
+                        if (encoded_sig.len > modulus_len) return error.InvalidEncoding;
                         const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
                         try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
                     },
