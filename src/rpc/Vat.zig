@@ -561,6 +561,8 @@ pub const SlotStack = struct {
 
     fn reader_remove(stack: *SlotStack, r: *Reader) void {
         if (!r.queued) return;
+        assert(if (r.prev) |p| p.next == r else stack.readers_head == r);
+        assert(if (r.next) |n| n.prev == r else stack.readers_tail == r);
         r.queued = false;
         if (r.prev) |p| p.next = r.next else stack.readers_head = r.next;
         if (r.next) |n| n.prev = r.prev else stack.readers_tail = r.prev;
@@ -2476,11 +2478,13 @@ fn slot_any(vat: *const Vat) bool {
 
 /// A free slot if one is free now. Actor only.
 pub fn slot_try_take(vat: *Vat) ?u32 {
-    if (vat.slots_cached > 0) {
+    const index = if (vat.slots_cached > 0) blk: {
         vat.slots_cached -= 1;
-        return vat.slots_cache[vat.slots_cached];
-    }
-    return vat.slots_free.try_take();
+        break :blk vat.slots_cache[vat.slots_cached];
+    } else vat.slots_free.try_take() orelse return null;
+    // A session's read slot is never free to all: see `reserve_put`.
+    assert(!vat.slot_reserved(index));
+    return index;
 }
 
 /// A slot for a driver to read a frame of `session` into, if one is free
@@ -2542,10 +2546,13 @@ fn reserve_move(vat: *Vat, session: u16, index: u32) bool {
     assert(vat.slots[index].reserve_of == session);
     assert(s.reserve.load(.monotonic) == index);
     const free = vat.slot_try_take() orelse return false;
+    assert(free != index);
+    assert(vat.slots[free].state == .free and vat.slots[free].refs == 0);
     vat.slots[index].reserve_of = no_owner;
     vat.slots[free].reserve_of = session;
     s.reserve.store(free, .monotonic);
     vat.reserve_put(vat.io, free);
+    assert(!vat.slot_reserved(index));
     return true;
 }
 
