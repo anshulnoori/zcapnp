@@ -847,8 +847,10 @@ fn emit_bytes_field(
     else
         try std.fmt.allocPrint(g.arena, "&{s}", .{try g.bytes_literal(try v.get_data())});
     const kind = if (is_text) "text" else "data";
+    // A builder's data is the message's, which the caller may change.
+    const bytes = if (side == .builder and !is_text) "[]u8" else "[]const u8";
     try g.emit_has(side, cap, off, disc);
-    try g.open("pub fn get_{s}(self: @This()) capnp.Error![]const u8 {{", .{cap});
+    try g.open("pub fn get_{s}(self: @This()) capnp.Error!{s} {{", .{ cap, bytes });
     try g.line("return self.{s}.get_pointer({d}).get_{s}({s});", .{ side.field(), off, kind, lit });
     try g.close("}}", .{});
     if (side == .reader) return;
@@ -857,11 +859,10 @@ fn emit_bytes_field(
     try g.emit_set_discriminant(set_disc);
     try g.line("return self._b.get_pointer({d}).set_{s}(_value);", .{ off, kind });
     try g.close("}}", .{});
-    if (is_text) return;
     try g.line("", .{});
     try g.open("pub fn init_{s}(self: @This(), _len: u32) capnp.Error![]u8 {{", .{cap});
     try g.emit_set_discriminant(set_disc);
-    try g.line("return self._b.get_pointer({d}).init_data(_len);", .{off});
+    try g.line("return self._b.get_pointer({d}).init_{s}(_len);", .{ off, kind });
     try g.close("}}", .{});
 }
 

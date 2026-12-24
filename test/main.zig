@@ -276,6 +276,37 @@ test "init_buffer writes the first segment into the caller's buffer" {
     try testing.expectEqual(bytes.ptr, mb.segment(0).ptr);
 }
 
+test "a builder writes text and data in place, as C++ builders do" {
+    var mb = try capnp.MessageBuilder.init(gpa);
+    defer mb.deinit();
+    const b = try mb.init_root(all.AllTypes);
+    const text = try b.init_text_field(3);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, text);
+    @memcpy(text, "abc");
+    @memcpy(try b.init_data_field(2), &[_]u8{ 1, 2 });
+    (try b.get_data_field())[1] = 7;
+    const bytes = try frame(&mb);
+    defer gpa.free(bytes);
+    var msg = try read_chunked(bytes, 4096, .{});
+    defer msg.deinit();
+    const r = try msg.get_root(all.AllTypes);
+    try testing.expectEqualStrings("abc", try r.get_text_field());
+    try testing.expectEqualSlices(u8, &.{ 1, 7 }, try r.get_data_field());
+
+    // A default copied into the message is the message's to change.
+    var mbd = try capnp.MessageBuilder.init(gpa);
+    defer mbd.deinit();
+    (try (try mbd.init_root(all.Defaults)).get_data_field())[0] = 0;
+    const bytes_d = try frame(&mbd);
+    defer gpa.free(bytes_d);
+    var msg_d = try read_chunked(bytes_d, 4096, .{});
+    defer msg_d.deinit();
+    const rd = try msg_d.get_root(all.Defaults);
+    try testing.expectEqualSlices(u8, &.{ 0, 0xad, 0xbe, 0xef }, try rd.get_data_field());
+    const empty: all.Defaults.Reader = .{ ._r = .{} };
+    try testing.expectEqualSlices(u8, &.{ 0xde, 0xad, 0xbe, 0xef }, try empty.get_data_field());
+}
+
 test "defaults: empty structs read schema defaults, and setting zero is not default" {
     const r: all.Defaults.Reader = .{ ._r = .{} };
     try testing.expect(r.get_bool_field());

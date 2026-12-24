@@ -40,6 +40,10 @@ pub const Node = struct {
             pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
                 return self._b.get_pointer(0).set_text(_value);
             }
+
+            pub fn init_name(self: @This(), _len: u32) capnp.Error![]u8 {
+                return self._b.get_pointer(0).init_text(_len);
+            }
         };
 
         pub const Pipeline = struct {
@@ -81,6 +85,10 @@ pub const Node = struct {
 
             pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
                 return self._b.get_pointer(0).set_text(_value);
+            }
+
+            pub fn init_name(self: @This(), _len: u32) capnp.Error![]u8 {
+                return self._b.get_pointer(0).init_text(_len);
             }
 
             pub fn get_id(self: @This()) u64 {
@@ -132,6 +140,10 @@ pub const Node = struct {
 
                 pub fn set_doc_comment(self: @This(), _value: []const u8) capnp.Error!void {
                     return self._b.get_pointer(0).set_text(_value);
+                }
+
+                pub fn init_doc_comment(self: @This(), _len: u32) capnp.Error![]u8 {
+                    return self._b.get_pointer(0).init_text(_len);
                 }
             };
 
@@ -193,6 +205,10 @@ pub const Node = struct {
 
             pub fn set_doc_comment(self: @This(), _value: []const u8) capnp.Error!void {
                 return self._b.get_pointer(0).set_text(_value);
+            }
+
+            pub fn init_doc_comment(self: @This(), _len: u32) capnp.Error![]u8 {
+                return self._b.get_pointer(0).init_text(_len);
             }
 
             pub fn has_members(self: @This()) bool {
@@ -849,6 +865,10 @@ pub const Node = struct {
             return self._b.get_pointer(0).set_text(_value);
         }
 
+        pub fn init_display_name(self: @This(), _len: u32) capnp.Error![]u8 {
+            return self._b.get_pointer(0).init_text(_len);
+        }
+
         pub fn get_display_name_prefix_length(self: @This()) u32 {
             return self._b.read_data(u32, 8, 0);
         }
@@ -1274,6 +1294,10 @@ pub const Field = struct {
             return self._b.get_pointer(0).set_text(_value);
         }
 
+        pub fn init_name(self: @This(), _len: u32) capnp.Error![]u8 {
+            return self._b.get_pointer(0).init_text(_len);
+        }
+
         pub fn get_code_order(self: @This()) u16 {
             return self._b.read_data(u16, 0, 0);
         }
@@ -1392,6 +1416,10 @@ pub const Enumerant = struct {
 
         pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
             return self._b.get_pointer(0).set_text(_value);
+        }
+
+        pub fn init_name(self: @This(), _len: u32) capnp.Error![]u8 {
+            return self._b.get_pointer(0).init_text(_len);
         }
 
         pub fn get_code_order(self: @This()) u16 {
@@ -1558,6 +1586,10 @@ pub const Method = struct {
 
         pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
             return self._b.get_pointer(0).set_text(_value);
+        }
+
+        pub fn init_name(self: @This(), _len: u32) capnp.Error![]u8 {
+            return self._b.get_pointer(0).init_text(_len);
         }
 
         pub fn get_code_order(self: @This()) u16 {
@@ -2746,12 +2778,17 @@ pub const Value = struct {
             return self._b.get_pointer(0).set_text(_value);
         }
 
+        pub fn init_text(self: @This(), _len: u32) capnp.Error![]u8 {
+            self._b.write_data(u16, 0, 12, 0);
+            return self._b.get_pointer(0).init_text(_len);
+        }
+
         pub fn has_data(self: @This()) bool {
             if (self.which() != .data) return false;
             return !self._b.get_pointer(0).is_null();
         }
 
-        pub fn get_data(self: @This()) capnp.Error![]const u8 {
+        pub fn get_data(self: @This()) capnp.Error![]u8 {
             return self._b.get_pointer(0).get_data("");
         }
 
@@ -3022,6 +3059,10 @@ pub const CodeGeneratorRequest = struct {
                 pub fn set_name(self: @This(), _value: []const u8) capnp.Error!void {
                     return self._b.get_pointer(0).set_text(_value);
                 }
+
+                pub fn init_name(self: @This(), _len: u32) capnp.Error![]u8 {
+                    return self._b.get_pointer(0).init_text(_len);
+                }
             };
 
             pub const Pipeline = struct {
@@ -3250,6 +3291,10 @@ pub const CodeGeneratorRequest = struct {
 
             pub fn set_filename(self: @This(), _value: []const u8) capnp.Error!void {
                 return self._b.get_pointer(0).set_text(_value);
+            }
+
+            pub fn init_filename(self: @This(), _len: u32) capnp.Error![]u8 {
+                return self._b.get_pointer(0).init_text(_len);
             }
 
             pub fn has_imports(self: @This()) bool {

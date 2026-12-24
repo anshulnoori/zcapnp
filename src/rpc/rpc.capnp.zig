@@ -1925,6 +1925,10 @@ pub const Exception = struct {
             return self._b.get_pointer(0).set_text(_value);
         }
 
+        pub fn init_reason(self: @This(), _len: u32) capnp.Error![]u8 {
+            return self._b.get_pointer(0).init_text(_len);
+        }
+
         pub fn get_obsolete_is_callers_fault(self: @This()) bool {
             return self._b.read_bool(0, false);
         }
@@ -1959,6 +1963,10 @@ pub const Exception = struct {
 
         pub fn set_trace(self: @This(), _value: []const u8) capnp.Error!void {
             return self._b.get_pointer(1).set_text(_value);
+        }
+
+        pub fn init_trace(self: @This(), _len: u32) capnp.Error![]u8 {
+            return self._b.get_pointer(1).init_text(_len);
         }
     };
 

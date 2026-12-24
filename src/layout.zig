@@ -1271,8 +1271,15 @@ pub const PointerBuilder = struct {
 
     pub fn set_text(self: PointerBuilder, text: []const u8) Error!void {
         if (text.len >= max_list_elements) return error.MessageTooLarge;
-        const lb = try self.init_list(.byte, @intCast(text.len + 1));
-        @memcpy(lb.bytes()[0..text.len], text);
+        @memcpy(try self.init_text(@intCast(text.len)), text);
+    }
+
+    /// Points at a new text of `n` bytes, zeroed, for the caller to fill.
+    /// The NUL after them is the message's.
+    pub fn init_text(self: PointerBuilder, n: u32) Error![]u8 {
+        if (n >= max_list_elements) return error.MessageTooLarge;
+        const lb = try self.init_list(.byte, n + 1);
+        return lb.bytes()[0..n];
     }
 
     pub fn init_data(self: PointerBuilder, n: u32) Error![]u8 {
@@ -1306,10 +1313,10 @@ pub const PointerBuilder = struct {
     }
 
     /// Returns the data, first copying a non-empty `default` into the
-    /// message when the pointer is null.
-    pub fn get_data(self: PointerBuilder, default: []const u8) Error![]const u8 {
+    /// message when the pointer is null. The caller may change its bytes.
+    pub fn get_data(self: PointerBuilder, default: []const u8) Error![]u8 {
         if (default.len > 0 and self.get() == 0) try self.set_data(default);
-        return (try self.get_bytes()) orelse default;
+        return (try self.get_bytes()) orelse &.{};
     }
 
     /// Sets the pointer to a deep copy of what `src` points to. `src` may be
