@@ -8633,7 +8633,7 @@ fn pool_wait_at_shutdown(driver: Driver, pool: Pool) !void {
         try io.sleep(.fromMilliseconds(50), .awake);
         const usage = try vat.sync(io);
         const now = if (pool == .promises) usage.promises else usage.slots;
-        if (now == used) break;
+        if (now == used and used > 0) break;
         used = now;
     }
     try testing.expect(used > 0 and !done.load(.acquire));
@@ -12586,7 +12586,12 @@ fn test_finishes_read_with_slots_held(driver: Driver) !void {
     for ([_]usize{ 0, 0, 1, 2 }, 1..) |i, n| {
         try send_foo(peers[i], io, &minter, @intCast(100 + n), ids[i]);
         frames += 1;
-        while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+        // A frame is counted before it parks: wait until it is taken.
+        while (true) {
+            const u = try vat.sync(io);
+            if (u.frames_received >= frames and u.parked == 0) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
     }
     var done: std.atomic.Value(bool) = .init(false);
     var finisher = try io.concurrent(finish_all_task, .{ &impl, io, &done });
@@ -12767,7 +12772,12 @@ fn test_reused_id_without_a_slot(driver: Driver) !void {
         try send_foo(p, io, &minter, @intCast(200 + q), id);
         frames += 1;
     };
-    while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+    // A frame is counted before it parks: wait until it is taken.
+    while (true) {
+        const u = try vat.sync(io);
+        if (u.frames_received >= frames and u.parked == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
     try send_foo(peers[2], io, &minter, 100, ids[2]);
     var m = (try peers[2].next()) orelse return error.ConnectionClosed;
     const which = (try m.get_root(rpc.wire.Message)).which();
