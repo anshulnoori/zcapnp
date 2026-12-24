@@ -252,7 +252,8 @@ which all sessions share. Left null, it is
 the most the sessions can hold at once,
 `sessions_max * (7 * calls_max + 2) + calls_max` slots, which never runs
 short but grows with `sessions_max`; the least allowed is
-`sessions_max + 2 * calls_max` (`Vat.slots_min`). Each session keeps one
+`sessions_max + 2 * calls_max` (`Vat.slots_min`); `Vat.options_error(options)`
+names the first rule options break, as `init` would, before it runs. Each session keeps one
 slot to read with, so only its own frames hold its peer back. Past the rest,
 a call that would take the last free slot, or whose results find none, is
 answered `overloaded`, and readers wait: a call holds the slot it was read

@@ -18156,3 +18156,17 @@ fn test_echo_at_the_limit(driver: Driver) !void {
 test "a message the vat does not handle at the size limit is echoed" {
     for (drivers) |driver| try test_echo_at_the_limit(driver);
 }
+
+test "options_error names the rule options break, as init would" {
+    try testing.expectEqual(null, rpc.Vat.options_error(Pair.options));
+    var o = Pair.options;
+    o.slots_max = rpc.Vat.slots_min(o) - 1;
+    try testing.expectEqualStrings("slots_max is below slots_min(options)", rpc.Vat.options_error(o).?);
+    o = Pair.options;
+    o.sessions_max = 60000;
+    o.calls_max = 1000;
+    o.caps_max = 60000;
+    try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
+    var vat: rpc.Vat = undefined;
+    try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, testing.io, o));
+}

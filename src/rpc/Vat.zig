@@ -1708,8 +1708,11 @@ fn slot_size(o: Options) u32 {
     return o.message_bytes_max + echo_room;
 }
 
-/// The first rule of `Options` that `o` breaks, or null.
-fn options_broken(o: Options) ?[]const u8 {
+/// The first rule of `Options` that `o` breaks, or null: `init` panics
+/// with it, save for options too large for `u32` indexes, for which it
+/// fails `OutOfMemory`. A program that reads its limits from a config file
+/// can check them first.
+pub fn options_error(o: Options) ?[]const u8 {
     if (o.message_bytes_max < 16 * 1024 or o.message_bytes_max % word_bytes != 0) {
         return "message_bytes_max must be at least 16 KiB and a multiple of 8";
     }
@@ -1719,8 +1722,11 @@ fn options_broken(o: Options) ?[]const u8 {
     // A bootstrap's results carry one.
     if (o.caps_per_message_max == 0) return "caps_per_message_max must be positive";
     if (slots_count(o) < slots_min(o)) return "slots_max is below slots_min(options)";
+    if (!options_fit(o)) return too_large;
     return null;
 }
+
+const too_large = "the options need tables past u32 indexes";
 
 /// Initializes the vat in place. Everything it will use is allocated here,
 /// from `gpa`, and freed by `deinit`; nothing is allocated later. Fails
@@ -1728,8 +1734,10 @@ fn options_broken(o: Options) ?[]const u8 {
 pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
     // Checked in every build mode: a vat with `calls_max = 0` would accept
     // calls it can never answer.
-    if (options_broken(options)) |rule| std.debug.panic("rpc.Options out of range: {s}", .{rule});
-    if (!options_fit(options)) return error.OutOfMemory;
+    if (options_error(options)) |rule| {
+        if (rule.ptr == too_large.ptr) return error.OutOfMemory;
+        std.debug.panic("rpc.Options out of range: {s}", .{rule});
+    }
     vat.* = .{
         .allocator = gpa,
         .io = io,
