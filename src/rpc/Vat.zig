@@ -5464,7 +5464,19 @@ fn return_failure(vat: *Vat, session: u16, id: u32, failure: Failure) void {
 }
 
 fn write_return(vat: *Vat, session: u16, index: u32, id: u32, no_finish_needed: bool) Error!void {
-    const ret = try (try vat.slots[index].builder.get_root(wire.Message)).get_return();
+    // Every result slot is built from empty, its root first and then the
+    // `Return`: see `return_content`, `copy_results` and `write_bootstrap`.
+    const ret: wire.Return.Builder = .{ ._b = .{
+        .msg = &vat.slots[index].builder,
+        .seg = 0,
+        .data_word = 1 + wire.Message.data_words + wire.Message.ptr_count,
+        .data_words = wire.Return.data_words,
+        .ptr_count = wire.Return.ptr_count,
+    } };
+    if (std.debug.runtime_safety) {
+        const root = vat.slots[index].builder.get_root(wire.Message) catch unreachable;
+        assert(std.meta.eql((root.get_return() catch unreachable)._b, ret._b));
+    }
     ret.set_answer_id(id);
     ret.set_release_param_caps(false);
     ret.set_no_finish_needed(no_finish_needed);
