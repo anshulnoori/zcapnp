@@ -1268,6 +1268,7 @@ const SessionSet = struct {
 
     fn add(set: *SessionSet, session: u16) void {
         if (set.listed[session]) return;
+        assert(set.count < set.items.len);
         set.listed[session] = true;
         set.items[set.count] = session;
         set.count += 1;
@@ -1277,6 +1278,7 @@ const SessionSet = struct {
         if (set.count == 0) return null;
         set.count -= 1;
         const session = set.items[set.count];
+        assert(set.listed[session]);
         set.listed[session] = false;
         return session;
     }
@@ -1877,6 +1879,7 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
 
 /// Empties a session's tables.
 fn reset_session(s: *Session) void {
+    assert(!s.unparking);
     assert(s.answers_count == 0 and s.answers_head == none);
     assert(s.questions_head == none);
     s.answers_pending = 0;
