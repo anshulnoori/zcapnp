@@ -629,8 +629,12 @@ pub const SlotStack = struct {
 
     /// Wakes reader `r`, which waits on its reserve or for its session to
     /// end.
-    pub fn wake(stack: *SlotStack, io: Io, r: *Reader) void {
+    pub inline fn wake(stack: *SlotStack, io: Io, r: *Reader) void {
         if (stack.waiters.load(.seq_cst) == 0) return;
+        stack.wake_slow(io, r);
+    }
+
+    fn wake_slow(stack: *SlotStack, io: Io, r: *Reader) void {
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
         // Off the queue, so a freed slot never wakes it instead of another.
