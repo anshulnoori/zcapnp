@@ -1596,6 +1596,22 @@ pub const StructBuilder = struct {
         write_bit(d, bit_offset, value != default);
     }
 
+    /// Overwrites the struct with a deep copy of `src`, as `set_struct`
+    /// does for a pointer, but in place: for an element of a struct list,
+    /// whose size the list fixes. Fields past this struct's sections are
+    /// dropped, and fields `src` lacks read as their defaults. What the
+    /// struct pointed to before is zeroed, so it never reaches the output.
+    pub fn copy_from(self: StructBuilder, src: StructReader) Error!void {
+        const d = self.data();
+        const n = @min(d.len, src.data.len);
+        @memcpy(d[0..n], src.data[0..n]);
+        @memset(d[n..], 0);
+        for (0..self.ptr_count) |i| {
+            const p: u16 = @intCast(i);
+            if (p < src.ptr_count) try self.get_pointer(p).copy(src.get_pointer(p), false) else self.get_pointer(p).clear();
+        }
+    }
+
     pub fn get_pointer(self: StructBuilder, i: u16) PointerBuilder {
         assert(i < self.ptr_count);
         return .{ .msg = self.msg, .seg = self.seg, .word = self.data_word + self.data_words + i };
