@@ -2435,6 +2435,7 @@ const Raw = struct {
             target.set_imported_cap(call.target);
         }
         if (call.yourself) c.get_send_results_to().set_yourself();
+        if (call.third_party) _ = c.get_send_results_to().get_third_party();
         const params = try c.init_params();
         const content = try params.get_content().init_struct(0, @intCast(call.caps.len));
         for (call.caps, 0..) |_, i| {
@@ -2631,6 +2632,8 @@ const CallSpec = struct {
         receiver_hosted: u32,
     } = &.{},
     yourself: bool = false,
+    /// Results to a third party, which the vat does not support.
+    third_party: bool = false,
     /// Targets this question's results instead of `target`: their pointer
     /// field `promised_field`, or the whole content when that is null.
     promised: ?u32 = null,
@@ -4483,7 +4486,9 @@ fn test_pipeline_cycle_freed_on_disconnect(driver: Driver) !void {
 }
 
 /// A call that targets its own answer would wait on itself forever, and
-/// leak with its pipeline once the connection ends. Found by the fuzzer.
+/// leak with its pipeline once the connection ends. Found by the fuzzer. As
+/// in `rpc.c++`, which reads the target before it records the answer, the
+/// call finds no answer there and fails, and the connection serves on.
 fn test_call_on_its_own_answer(driver: Driver) !void {
     const io = testing.io;
     var r: RawMoreStuff = undefined;
@@ -4496,7 +4501,19 @@ fn test_call_on_its_own_answer(driver: Driver) !void {
         .interface_id = MoreStuff.type_id,
         .method_id = MoreStuff.Methods.echo.id,
     });
-    try r.raw.expect_violation(io, 9);
+    {
+        var reply = try r.raw.next_return(1);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqualStrings(
+            "pipeline on a call that returned no capabilities or was finished",
+            try (try ret.get_exception()).get_reason(),
+        );
+    }
+    try r.raw.send_finish(io, 1, false);
+    try r.raw.send_bootstrap(io, 2);
+    var reply = try r.raw.next_return(2);
+    reply.deinit();
     try expect_freed_on_disconnect(io, &r);
 }
 
@@ -5306,8 +5323,7 @@ fn test_violation_among_held_calls_aborts(driver: Driver) !void {
             .target = cap,
             .interface_id = Streaming.type_id,
             .method_id = StreamI.id,
-            // Targets its own answer.
-            .promised = if (question == violation) violation else null,
+            .third_party = question == violation,
         });
     }
     // The first answer to end lets the held calls go: the violation

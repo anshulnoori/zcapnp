@@ -5974,14 +5974,7 @@ fn handle_call(
         .yourself => true,
         else => return vat.violate("third-party calls are not supported"),
     };
-    // As in `rpc.c++`, which reads the target before it records the
-    // answer: a call cannot wait on its own result.
     const target = try call.get_target();
-    if (target.which() == .promised_answer and
-        (try target.get_promised_answer()).get_question_id() == id)
-    {
-        return vat.violate("call targets its own answer");
-    }
     // Read before the answer starts, so that a bad pointer leaks nothing.
     const params = try call.get_params();
     if (vat.answers_full(session)) return vat.park(session, index);
@@ -6010,7 +6003,9 @@ fn handle_call(
         };
         return vat.reject_call(session, index, e);
     };
-    slot.target = vat.read_target(session, target) catch |err| {
+    // As in `rpc.c++`, which reads the target before it records the
+    // answer: a call that targets its own answer finds none, and fails.
+    slot.target = vat.read_target(session, target, p) catch |err| {
         return vat.reject_call(session, index, err);
     };
     vat.deliver(index);
@@ -6366,10 +6361,16 @@ fn read_descriptor(
     };
 }
 
-fn read_target(vat: *Vat, session: u16, t: wire.MessageTarget.Reader) (Error || Violation)!Client {
+/// `own` is the promise of the call `t` targets for, if any.
+fn read_target(
+    vat: *Vat,
+    session: u16,
+    t: wire.MessageTarget.Reader,
+    own: u32,
+) (Error || Violation)!Client {
     return switch (t.which()) {
         .imported_cap => vat.export_client(session, t.get_imported_cap()),
-        .promised_answer => vat.answer_client(session, try t.get_promised_answer(), none),
+        .promised_answer => vat.answer_client(session, try t.get_promised_answer(), own),
         _ => vat.violate("unknown message target"),
     };
 }
@@ -6874,7 +6875,7 @@ fn handle_disembargo(vat: *Vat, session: u16, d: wire.Disembargo.Reader) (Error 
     const ctx = d.get_context();
     switch (ctx.which()) {
         .sender_loopback => {
-            const c = try vat.read_target(session, try d.get_target());
+            const c = try vat.read_target(session, try d.get_target(), none);
             defer vat.client_unref(c);
             const id = ctx.get_sender_loopback();
             // The reflection must not overtake calls made to the target
