@@ -83,6 +83,8 @@ current: []u16,
 starved: []u16,
 starved_count: u32 = 0,
 slots_freed_seen: u32 = 0,
+/// Safe builds: the next connection `assert_rest_idle` looks at.
+idle_check_next: u32 = 0,
 
 const Connection = struct {
     state: enum { free, open, closing } = .free,
@@ -559,10 +561,15 @@ fn mark_touched_and_starved(driver: *UringDriver) void {
 }
 
 /// Safe builds: a connection the turn did not step, and that waits for no
-/// slot, has nothing to do, or the vat failed to touch it. Steps each to
-/// check: it must change nothing.
+/// slot, has nothing to do, or the vat failed to touch it. Steps a few
+/// each turn, in turn, to check: it must change nothing. Stepping all of
+/// them would make every turn cost every connection.
 fn assert_rest_idle(driver: *UringDriver, ring: *IoUring) !void {
-    for (driver.connections, 0..) |*c, i| {
+    const n: u32 = @intCast(driver.connections.len);
+    for (0..@min(n, idle_checks_per_turn)) |_| {
+        const i = driver.idle_check_next;
+        driver.idle_check_next = if (i + 1 == n) 0 else i + 1;
+        const c = &driver.connections[i];
         if (c.state == .free or c.marked or c.listed_starved) continue;
         const before = idle_view(c);
         const queued = ring.sq_ready();
@@ -572,6 +579,8 @@ fn assert_rest_idle(driver: *UringDriver, ring: *IoUring) !void {
         assert(ring.sq_ready() == queued);
     }
 }
+
+const idle_checks_per_turn = 4;
 
 fn idle_view(c: *const Connection) [14]u32 {
     return .{
