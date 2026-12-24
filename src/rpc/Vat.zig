@@ -2959,7 +2959,9 @@ fn send_due(vat: *Vat) void {
 fn unpark(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state != .open or s.parked.is_empty()) return;
-    if (vat.answers_full(session) or vat.writes_held(s)) {
+    // Not `answers_full`: the first parked frame may be a `Return`, which
+    // ends answers, and a call that finds none parks again in the loop.
+    if (vat.writes_held(s)) {
         // Still waiting for a slot too, retried with the next command.
         if (s.parked_for_slot) vat.slot_parked.add(session);
         return;

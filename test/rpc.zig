@@ -12169,6 +12169,147 @@ test "a peer's calls that wait on calls back to it end with the fewest slots" {
     for (drivers) |driver| try test_callbacks_at_slots_min(driver);
 }
 
+/// The test as a vat's actor and std.Io driver for one session: it reads
+/// the peer's frames into slots, and writes the frames the vat queued when
+/// told, holding back the `.written` reports if asked, as a writer task
+/// that has not posted them yet.
+const HandDriver = struct {
+    vat: *rpc.Vat,
+    session: u16,
+    stream: Io.net.Stream,
+    reader: Io.net.Stream.Reader,
+    read_buffer: [4096]u8 = undefined,
+    held: [64]rpc.Vat.Command = undefined,
+    held_count: usize = 0,
+
+    /// Applies every command posted, as the actor's loop does.
+    fn step(d: *HandDriver, io: Io) void {
+        var batch: [64]rpc.Vat.Command = undefined;
+        while (true) {
+            const n = d.vat.inbox.getUncancelable(io, &batch, 0) catch 0;
+            for (batch[0..n]) |command| d.vat.apply(command);
+            d.vat.apply_later();
+            d.vat.drain_dropped();
+            d.vat.slots_spill();
+            d.vat.flush_wakes();
+            if (n == 0 and d.vat.later_count == 0) return;
+        }
+    }
+
+    /// Reads the peer's next frame into a slot and applies it.
+    fn read(d: *HandDriver, io: Io) !void {
+        const index = d.vat.read_slot_try(d.session) orelse return error.NoSlot;
+        const bytes = d.vat.slot_bytes(index);
+        const r = &d.reader.interface;
+        try r.readSliceAll(bytes[0..8]);
+        const count = std.mem.readInt(u32, bytes[0..4], .little) + 1;
+        const have = std.mem.alignForward(usize, 4 + 4 * @as(usize, count), 8);
+        try r.readSliceAll(bytes[8..have]);
+        const size = (try d.vat.frame_bytes(bytes[0..have])).?;
+        try r.readSliceAll(bytes[have..size]);
+        d.vat.apply(.{ .frame = .{ .session = d.session, .slot = index } });
+        d.step(io);
+    }
+
+    /// Writes every queued frame to the peer.
+    fn write(d: *HandDriver, io: Io, hold: bool) !void {
+        const outbox = &d.vat.sessions[d.session].outbox;
+        var handles: [rpc.Vat.write_batch_max]u32 = undefined;
+        const n = outbox.getUncancelable(io, &handles, 0) catch 0;
+        var record: rpc.Vat.RecordBuffer = .{};
+        var buffer: [4096]u8 = undefined;
+        var w = d.stream.writer(io, &buffer);
+        for (handles[0..n]) |handle| {
+            try w.interface.writeAll(d.vat.handle_frame(d.session, handle, &record));
+        }
+        try w.interface.flush();
+        for (handles[0..n]) |handle| {
+            const slot = d.vat.handle_slot(handle) orelse continue;
+            d.held[d.held_count] = .{ .written = slot };
+            d.held_count += 1;
+        }
+        const returns = d.vat.records_written(d.session, handles[0..n]);
+        if (returns > 0) {
+            d.held[d.held_count] = .{ .returns_written = .{ .session = d.session, .count = returns } };
+            d.held_count += 1;
+        }
+        if (!hold) d.release(io);
+    }
+
+    /// Applies the `.written` reports held back.
+    fn release(d: *HandDriver, io: Io) void {
+        for (d.held[0..d.held_count]) |command| d.vat.apply(command);
+        d.held_count = 0;
+        d.step(io);
+    }
+};
+
+test "returns parked while replies are held go on with answers full" {
+    // With as few slots as `init` allows, a peer's calls fill `calls_max` and
+    // each waits on the vat's call back to it. The peer's returns come before
+    // the writer reports the callbacks written, so they park while the replies
+    // are held. Once written, the returns go on, though answers are still
+    // full: they end answers, and only parked calls need a free one.
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    defer impl.deinit();
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    options.bootstrap = rpc.Server.of(MoreStuff, &impl);
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, options);
+    defer vat.deinit();
+    impl.vat = &vat;
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    defer b.close(io);
+    var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
+    d.reader = b.reader(io, &d.read_buffer);
+    vat.apply(.{ .open = d.session });
+    var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
+    peer.reader = a.reader(io, &peer.read_buffer);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    try peer.send_bootstrap(io, 0);
+    try d.read(io);
+    try d.write(io, false);
+    const target = try peer.return_export(0);
+    try peer.send_finish(io, 0, false);
+    try d.read(io);
+    const calls = options.calls_max;
+    for (1..calls + 1) |question| {
+        try peer.send_call(io, &minter, .{
+            .question = @intCast(question),
+            .target = target,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.call_foo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        try d.read(io);
+        // Each method sends its call back. The last is written, and the
+        // writer has not yet reported it.
+        try d.write(io, question == calls);
+    }
+    const s = &vat.sessions[d.session];
+    try testing.expectEqual(calls, s.questions);
+    var callbacks: [Pair.options.calls_max]u32 = undefined;
+    for (callbacks[0..calls]) |*q| q.* = try peer.next_call();
+    for (callbacks[0..calls]) |q| try peer.send_return_caps(io, &minter, q, &.{});
+    try d.read(io);
+    try testing.expect(s.parked.head != std.math.maxInt(u32));
+    d.release(io);
+    for (1..calls) |_| try d.read(io);
+    // The calls end once their tasks have the returns.
+    for (0..2000) |_| {
+        d.step(io);
+        try d.write(io, false);
+        if (s.answers_pending == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.CallsStalled;
+}
+
 /// A client with many calls waiting for a question, which drops each
 /// response as it comes, so each returned question's `Finish` waits behind
 /// the calls still waiting. Every message here is one a well-behaved peer
