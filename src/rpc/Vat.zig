@@ -1499,9 +1499,14 @@ pub fn answers_shared_max(o: Options) u32 {
 /// share of slots. Each answer holds a slot, for its results or its params,
 /// and a running call may hold both; with its `read_ahead_max` frames and
 /// two more, a session holds at most 7C + 2 slots, so no peer takes the
-/// slots other sessions read and answer with.
+/// slots other sessions read and answer with. Fewer slots than
+/// `slots_count` gives hold fewer answers: half the shared slots, as
+/// `unwritten_cap` holds a session's replies, and at least its `calls_max`.
 pub fn answers_per_session_max(o: Options) u32 {
-    const share = 5 * @as(u64, o.calls_max);
+    var share = 5 * @as(u64, o.calls_max);
+    if (o.slots_max) |count| {
+        share = @min(share, @max(o.calls_max, (count - o.sessions_max) / 2));
+    }
     return index_count(@min(share, @as(u64, o.calls_max) + answers_shared_max(o)));
 }
 

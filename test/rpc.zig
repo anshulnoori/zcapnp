@@ -12189,6 +12189,36 @@ test "a peer that never reads leaves an honest peer its results" {
     for (drivers) |driver| try test_non_reading_peer_leaves_honest_one_its_results(driver);
 }
 
+/// With as few slots as `init` allows, a peer that reads every response but
+/// never sends `Finish` keeps answers only up to its share of the slots, so
+/// an honest peer beside it still gets results.
+fn test_unfinished_answers_leave_honest_peer_slots(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    var impl: DeferFoo = .{ .hold = false };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const attacker = raw.stream;
+    defer if (raw.stream.socket.handle != attacker.socket.handle) attacker.close(io);
+    for (0..3 * @as(u32, options.calls_max)) |question| {
+        try raw.send_bootstrap(io, @intCast(question));
+        var reply = try raw.next_return(@intCast(question));
+        reply.deinit();
+    }
+    try raw.connect(io);
+    try raw.send_bootstrap(io, 0);
+    var reply = try raw.next_return(0);
+    defer reply.deinit();
+    const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+}
+
+test "a peer that never finishes leaves an honest peer slots for results" {
+    for (drivers) |driver| try test_unfinished_answers_leave_honest_peer_slots(driver);
+}
+
 /// With as few slots as `init` allows, a peer whose every call waits on the
 /// vat's call back to it is not held before its returns are read: they are
 /// what its calls wait on.
