@@ -98,10 +98,20 @@ pub const Side = enum { local, remote };
 /// once its driver is done.
 pub const SessionEvent = struct {
     session: u16,
+    /// Which time this session index opened: see `SessionRef`.
+    generation: u32 = 0,
     event: enum { open, abort, close },
     side: Side = .local,
     /// The `Abort`'s exception.
     reason: ?*const Failure = null,
+};
+
+/// One opening of a session. Session indexes are reused once a session
+/// closes; the generation tells the openings apart, so `abort` cannot end
+/// a later peer on the same index.
+pub const SessionRef = struct {
+    index: u16,
+    generation: u32,
 };
 
 pub const SessionHook = struct {
@@ -955,6 +965,8 @@ const Export = struct {
 
 const Session = struct {
     state: enum { free, open, closed } = .free,
+    /// Times this index has opened: see `SessionRef`. Kept across resets.
+    generation: u32 = 0,
     /// The first of the nodes its messages made (`ClientEntry.owner`), of
     /// those waiting for its peer to reflect a disembargo
     /// (`ClientEntry.embargo`), and of the probes reflecting its peer's
@@ -1258,6 +1270,8 @@ pub const Command = union(enum) {
     shutdown,
     /// Fill in the usage and wake its task: see `sync`.
     sync: *Sync,
+    /// End a session from outside the actor: see `abort`.
+    abort: struct { session: SessionRef, kind: wire.Exception.Type, reason: []const u8 },
     /// Fill in the metrics and wake its task: see `metrics`.
     metrics: *Snapshot(Metrics),
     /// Fill in a session's usage and wake its task: see `session_usage`.
@@ -2055,6 +2069,12 @@ pub fn apply(vat: *Vat, command: Command) void {
         .closed => |session| vat.free_session(session),
         .shutdown => vat.shutdown(),
         .sync => |barrier| vat.count_usage(barrier),
+        .abort => |a| {
+            const s = &vat.sessions[a.session.index];
+            // Closed since, and maybe opened again for another peer.
+            if (s.state != .open or s.generation != a.session.generation) return;
+            vat.end_session(a.session.index, .init(a.kind, a.reason));
+        },
         .metrics => |barrier| vat.count_metrics(barrier),
         .session_usage => |barrier| vat.count_session_usage(barrier),
         .resolve => |r| vat.resolve_local(r.node, r.to),
@@ -2205,6 +2225,14 @@ pub fn sync(vat: *Vat, io: Io) Error!Usage {
 pub fn metrics(vat: *Vat, io: Io) Error!Metrics {
     var s: Snapshot(Metrics) = .{};
     return vat.snapshot(io, Metrics, &s, .{ .metrics = &s });
+}
+
+/// Sends `Abort` with `kind` and `reason` to the peer of `session`, if it
+/// is still that opening, and ends the session, as a protocol violation
+/// would. `reason` must outlive the call: pass a literal. Not from a
+/// server method or `on_session`: it may wait for room in the inbox.
+pub fn abort(vat: *Vat, io: Io, session: SessionRef, kind: wire.Exception.Type, reason: []const u8) Error!void {
+    return vat.post(io, .{ .abort = .{ .session = session, .kind = kind, .reason = reason } });
 }
 
 /// What `session` has read and queued, read through a barrier like
@@ -4289,6 +4317,13 @@ pub const CallContext = struct {
     pub fn is_canceled(self: *CallContext) bool {
         return @atomicLoad(bool, &self.vat.promises[self.promise.index].canceled, .monotonic);
     }
+
+    /// The session whose peer made the call, or null for a call from this
+    /// vat. Read it in the method, on the actor.
+    pub fn session(self: *const CallContext) ?SessionRef {
+        const a = self.vat.promises[self.promise.index].answer orelse return null;
+        return .{ .index = a.session, .generation = self.vat.sessions[a.session].generation };
+    }
 };
 
 pub const RawDeferred = struct {
@@ -5440,6 +5475,7 @@ fn handle(vat: *Vat, session: u16, index: u32) (Error || Violation)!void {
             vat.counted.count_abort(.remote, f.kind);
             vat.session_event(.{
                 .session = session,
+                .generation = vat.sessions[session].generation,
                 .event = .abort,
                 .side = .remote,
                 .reason = &f,
@@ -6622,8 +6658,9 @@ fn open_session(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     assert(s.state == .free);
     s.state = .open;
+    s.generation +%= 1;
     vat.counted.sessions_accepted += 1;
-    vat.session_event(.{ .session = session, .event = .open });
+    vat.session_event(.{ .session = session, .generation = s.generation, .event = .open });
     // Attached as the vat shut down: its bootstrap and calls fail now, as
     // nothing would end the session later. `shutdown` closed its outbox,
     // so its driver ends the connection, and may have closed the stream.
@@ -6635,7 +6672,7 @@ fn abort_session(vat: *Vat, session: u16, failure: Failure) void {
     const s = &vat.sessions[session];
     if (s.state != .open) return;
     vat.counted.count_abort(.local, failure.kind);
-    vat.session_event(.{ .session = session, .event = .abort, .reason = &failure });
+    vat.session_event(.{ .session = session, .generation = s.generation, .event = .abort, .reason = &failure });
     // Admitted always: `records` and `outbox_count` keep room for it.
     _ = vat.outbox_put(s, .{ .record = .{ .abort = vat.record_failure(session, failure) } });
     vat.teardown(session, .init(.disconnected, failure.reason()));
@@ -6733,7 +6770,7 @@ fn free_session(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state == .open) vat.teardown(session, .init(.disconnected, "connection closed"));
     assert(s.state == .closed);
-    vat.session_event(.{ .session = session, .event = .close });
+    vat.session_event(.{ .session = session, .generation = s.generation, .event = .close });
     reset_session(s);
     // Closed at shutdown.
     vat.session_free.putOneUncancelable(vat.io, session) catch {};

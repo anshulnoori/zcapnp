@@ -2744,6 +2744,40 @@ test "metrics and the session hook follow a session" {
     }
 }
 
+/// `Vat.abort` ends the session it names with an `Abort`, and does nothing
+/// to a later opening of the same index.
+fn test_vat_abort(driver: Driver) !void {
+    const io = testing.io;
+    var events: SessionEvents = .{};
+    var options = Pair.options;
+    options.on_session = .{ .context = &events, .call = SessionEvents.record };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    try raw.send_bootstrap(io, 0);
+    var reply = try raw.next_return(0);
+    reply.deinit();
+    _ = try vat.sync(io);
+    try events.expect(0, .open, .local);
+    const opened = events.events[0];
+    try testing.expectEqual(raw.session, opened.session);
+    // A stale opening of this index: nothing happens.
+    try vat.abort(io, .{ .index = opened.session, .generation = opened.generation -% 1 }, .failed, "stale");
+    _ = try vat.sync(io);
+    try testing.expectEqual(1, (try vat.metrics(io)).sessions_open);
+    try vat.abort(io, .{ .index = opened.session, .generation = opened.generation }, .failed, "credential expired");
+    try expect_abort(&raw);
+    while (events.count < 3) try io.sleep(.fromMilliseconds(1), .awake);
+    try events.expect(1, .abort, .local);
+    try testing.expectEqual(rpc.wire.Exception.Type.failed, events.kinds[1].?);
+    try testing.expectEqual(opened.generation, events.events[2].generation);
+}
+
+test "abort ends the session it names, not a later one" {
+    for (drivers) |driver| try test_vat_abort(driver);
+}
+
 /// Sends a stream call from `Options.on_session` once a session closes.
 const StreamingHook = struct {
     io: Io,
