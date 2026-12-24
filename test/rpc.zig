@@ -18281,6 +18281,38 @@ test "a message the vat does not handle at the size limit is echoed" {
     for (drivers) |driver| try test_echo_at_the_limit(driver);
 }
 
+/// A session's exception reasons are indexed in u16: options with
+/// `calls_max + caps_max` near or past 65535 still start, and an exception
+/// keeps its reason.
+fn test_reasons_fill_u16(driver: Driver) !void {
+    const io = testing.io;
+    for ([_]u16{ 65535 - 16, 65535 }) |caps| {
+        var options = Pair.options;
+        options.sessions_max = 1;
+        options.calls_max = 16;
+        options.caps_max = caps;
+        try testing.expectEqual(null, rpc.Vat.options_error(options));
+        var r: RawMoreStuff = undefined;
+        try r.init(io, driver, options);
+        defer r.deinit(io);
+        try r.call(io, .{
+            .question = 1,
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = 999,
+        });
+        var reply = try r.raw.next_return(1);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        const e = try ret.get_exception();
+        try testing.expectEqualStrings("method not implemented", try e.get_reason());
+    }
+}
+
+test "options whose reasons fill u16 start, and exceptions keep their reasons" {
+    for (drivers) |driver| try test_reasons_fill_u16(driver);
+}
+
 test "options_error names the rule options break, as init would" {
     try testing.expectEqual(null, rpc.Vat.options_error(Pair.options));
     var o = Pair.options;
@@ -18293,6 +18325,13 @@ test "options_error names the rule options break, as init would" {
     try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
     var vat: rpc.Vat = undefined;
     try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, testing.io, o));
+    // A session's records ring is a power of two past its records.
+    o = Pair.options;
+    o.sessions_max = 1;
+    o.calls_max = 65535;
+    o.caps_max = 1;
+    o.caps_per_message_max = 16384;
+    try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
     // A slot holds `message_bytes_max` and the echo's 16 bytes.
     for ([_]u32{ 0xFFFF_FFF0, 0xFFFF_FFF8 }) |bytes| {
         o = Pair.options;

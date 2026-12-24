@@ -1669,6 +1669,7 @@ fn options_fit(o: Options) bool {
         answers_per_session_max(o),
         slots + 2 * @as(u64, probes_count(o)),
         slots + records + 1,
+        std.math.ceilPowerOfTwoAssert(u64, records + 1), // `records_order`
         slots + 2 * promises + 2 * clients,
     };
     for (largest) |count| if (count >= none) return false;
@@ -1693,8 +1694,9 @@ fn records_per_session(o: Options) u32 {
 /// Reasons a session's records may carry at once: a `Return` per call in
 /// flight, a `Resolve` per capability exported to it, and an `Abort`. A
 /// record that finds none free sends its exception's kind as the reason.
+/// Indexed in u16, below `reason_none`.
 fn reasons_per_session(o: Options) u32 {
-    return @as(u32, o.calls_max) + o.caps_max + 1;
+    return @min(reason_none, @as(u32, o.calls_max) + o.caps_max + 1);
 }
 
 /// Most handles a driver takes from an outbox before it is done with them.
