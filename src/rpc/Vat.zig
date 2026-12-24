@@ -5839,6 +5839,8 @@ const refused_max = 8;
 const Refused = struct {
     id: u32 = 0,
     reason: ?Refusal = null,
+    /// A tail call (`sendResultsTo.yourself`), which a `Return` may name.
+    elsewhere: bool = false,
 };
 
 const Refusal = enum {
@@ -5864,7 +5866,7 @@ const Refusal = enum {
 /// connection.
 fn reject_overloaded(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Refusal) void {
     const s = &vat.sessions[session];
-    s.refused[s.refused_next] = .{ .id = id, .reason = why };
+    s.refused[s.refused_next] = .{ .id = id, .reason = why, .elsewhere = elsewhere };
     s.refused_next = (s.refused_next + 1) % refused_max;
     vat.queue_record(session, .{ .@"return" = .{
         .id = id,
@@ -5877,9 +5879,9 @@ fn reject_overloaded(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Ref
 }
 
 /// The refusal of the peer's call `id`, if the session remembers one.
-fn refusal(vat: *const Vat, session: u16, id: u32) ?Refusal {
+fn refusal(vat: *const Vat, session: u16, id: u32) ?Refused {
     for (&vat.sessions[session].refused) |r| {
-        if (r.reason != null and r.id == id) return r.reason;
+        if (r.reason != null and r.id == id) return r;
     }
     return null;
 }
@@ -6037,11 +6039,14 @@ fn return_take_from_other(
 ) Violation!void {
     const other = vat.answer_get(session, other_id) orelse {
         // A tail call refused for room: its question fails as it did.
-        const why = vat.refusal(session, other_id) orelse
+        const r = vat.refusal(session, other_id) orelse
             return vat.violate("takeFromOtherQuestion names no answer");
+        if (!r.elsewhere) {
+            return vat.violate("takeFromOtherQuestion names a call not redirected here");
+        }
         vat.refusal_forget(session, other_id);
         vat.question_returned(q, no_finish_needed);
-        if (wanted) vat.complete(q, none, why.failure());
+        if (wanted) vat.complete(q, none, r.reason.?.failure());
         return;
     };
     const o = &vat.promises[other];
@@ -6315,7 +6320,7 @@ fn answer_client(
     const answer = if (found != null and found.? != own) found.? else {
         // As `rpc.c++` fails one on a call that failed, until its `Finish`.
         const refused = if (found == null) vat.refusal(session, pa.get_question_id()) else null;
-        const failure: Failure = if (refused) |why| why.failure() else .init(
+        const failure: Failure = if (refused) |r| r.reason.?.failure() else .init(
             .failed,
             "pipeline on a call that returned no capabilities or was finished",
         );

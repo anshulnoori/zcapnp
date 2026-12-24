@@ -3296,8 +3296,10 @@ fn test_take_from_other_question_names_an_untaken_redirect(driver: Driver) !void
 /// call that failed keeps its exception for what was pipelined on it: a
 /// call pipelined on a refused one fails `overloaded` too, and a refused
 /// tail call is answered `resultsSentElsewhere`, so the question that
-/// takes its results fails instead of the connection.
-fn test_refused_calls_fail_what_depends_on_them(driver: Driver) !void {
+/// takes its results fails instead of the connection. A `Return` that
+/// names the refused call not redirected (`name_caller`) breaks the
+/// protocol, as in `rpc.c++`.
+fn test_refused_calls_fail_what_depends_on_them(driver: Driver, name_caller: bool) !void {
     const io = testing.io;
     var options = Pair.options;
     options.answers_shared_max = 3;
@@ -3355,8 +3357,9 @@ fn test_refused_calls_fail_what_depends_on_them(driver: Driver) !void {
     defer msg.deinit();
     const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
     ret.set_answer_id(question);
-    ret.set_take_from_other_question(tail);
+    ret.set_take_from_other_question(if (name_caller) refused else tail);
     try r.raw.send_message(io, &msg);
+    if (name_caller) return r.raw.expect_violation(io, 50);
     try r.raw.send_bootstrap(io, 50);
     var reply = try r.raw.next_return(50);
     reply.deinit();
@@ -6134,7 +6137,11 @@ test "takeFromOtherQuestion names an untaken redirect" {
 }
 
 test "calls refused overloaded fail what depends on them, as calls that failed" {
-    for (drivers) |driver| try test_refused_calls_fail_what_depends_on_them(driver);
+    for (drivers) |driver| try test_refused_calls_fail_what_depends_on_them(driver, false);
+}
+
+test "takeFromOtherQuestion naming a refused call not redirected breaks the protocol" {
+    for (drivers) |driver| try test_refused_calls_fail_what_depends_on_them(driver, true);
 }
 
 test "tail call to its own pipeline" {
