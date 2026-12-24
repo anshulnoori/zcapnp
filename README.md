@@ -246,47 +246,46 @@ which needs only a `std.Io` and serves the same peers, at about half the
 call rate. `run` ends only once `shutdown` is posted and every connection
 closed; canceling its task does not end it.
 
-Message buffers come from one pool of `slots_max` slots of
-`message_bytes_max` bytes each, and 16 more for an `unimplemented` echo,
-which all sessions share. Left null, it is
-the most the sessions can hold at once,
-`sessions_max * (7 * calls_max + 2) + calls_max` slots, which never runs
-short but grows with `sessions_max`; the least allowed is
+Message buffers come from one pool of `slots_max` slots of `message_bytes_max`
+bytes each, and 16 more for an `unimplemented` echo, which all sessions share.
+Left null, it is the most the sessions can hold at once,
+`sessions_max * (7 * calls_max + 2) + calls_max` slots, which never runs short
+but grows with `sessions_max`; the least allowed is
 `sessions_max + 2 * calls_max` (`Vat.slots_min`); `Vat.options_error(options)`
 names the first rule options break, as `init` would, before it runs. About
 `sessions_max * (calls_max + 2)` slots serve that many peers with `calls_max`
 calls each in flight; with `slots_max` set, the `std.Io` driver reads fewer
 frames ahead the more sessions are open, down to 2, so its frames do not take
-the slots results need. Each session keeps one
-slot to read with, so only its own frames hold its peer back. Past the rest,
-a call that would take the last free slot, or whose results find none, is
-answered `overloaded`, and readers wait: a call holds the slot it was read
-into until it returns, so deferred calls could otherwise hold every slot
-their results need. A peer that half-closes or hangs up while its reader
-waits for a slot is aborted, since other peers may hold the slots for good:
-it gets no reply to what it sent and the vat did not read. `slots_min` is a
-floor that keeps sessions from stalling each other, not a size to run at: at
-the floor, `2 * calls_max` peers that each keep one answer waiting for its
-`Finish` hold every shared slot, and every other caller gets `overloaded`;
-and deferred calls get `overloaded` once their params hold all but one
-shared slot, which at the floor is fewer than `2 * calls_max` calls. Give a
-server headroom: with `2 * sessions_max + 2 * calls_max` slots at 10,000
-sessions, a peer that never read or never sent `Finish` cost io_uring
-nothing measurable and std.Io 11 to 19% of its call rate.
-On Linux the pool is mapped with `MAP_NORESERVE`, so only the pages messages
-touch become resident, but it reserves `slots_max * (message_bytes_max + 16)`
-bytes of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,
-`calls_max` 32, and 1 MiB messages. A host with strict overcommit
-(`vm.overcommit_memory=2`) counts all of it, and `init` fails with
-`error.OutOfMemory` when the mapping is refused. If hosts refuse it, the plan
-is slots the size of a segment, with a few full-size ones for large
-messages, which needs about 1/28 of that address space.
+the slots results need. Each session keeps one slot to read with, so only its
+own frames hold its peer back. Past the rest, a call that would take the last
+free slot, or whose results find none, is answered `overloaded`, and readers
+wait: a call holds the slot it was read into until it returns, so deferred
+calls could otherwise hold every slot their results need. A peer that
+half-closes or hangs up while its reader waits for a slot is aborted, since
+other peers may hold the slots for good: it gets no reply to what it sent and
+the vat did not read. `slots_min` is a floor that keeps sessions from stalling
+each other, not a size to run at: at the floor, `2 * calls_max` peers that
+each keep one answer waiting for its `Finish` hold every shared slot, and
+every other caller gets `overloaded`; and deferred calls get `overloaded` once
+their params hold all but one shared slot, which at the floor is fewer than
+`2 * calls_max` calls. Give a server headroom: with
+`2 * sessions_max + 2 * calls_max` slots at 10,000 sessions, a peer that never
+read or never sent `Finish` cost io_uring nothing measurable and std.Io 11 to
+19% of its call rate. On Linux the pool is mapped with `MAP_NORESERVE`, so
+only the pages messages touch become resident, but it reserves
+`slots_max * (message_bytes_max + 16)` bytes of address space: 9.8 GiB at the
+least `slots_max` for 10,000 sessions, `calls_max` 32, and 1 MiB messages. A
+host with strict overcommit (`vm.overcommit_memory=2`) counts all of it, and
+`init` fails with `error.OutOfMemory` when the mapping is refused. If hosts
+refuse it, the plan is slots the size of a segment, with a few full-size ones
+for large messages, which needs about 1/28 of that address space.
 
 `vat.metrics(io)` returns counters and gauges for an exporter, read through
 a barrier on the actor: sessions accepted and refused, aborts by side and
 kind, calls answered `overloaded`, and the slots, sessions, questions,
-answers, and queued bytes in use, in all and for the busiest session. `vat.session_usage(io, session)` gives one
-session's bytes and messages in and out, and what waits to be written.
+answers, and queued bytes in use, in all and for the busiest session.
+`vat.session_usage(io, session)` gives one session's bytes and messages in
+and out, and what waits to be written.
 `Options.on_session` is told on the actor when a session opens, aborts, and
 closes. A session opens before its transport's handshake, so a failed one
 opens, aborts and closes too. Each event carries the `Transport.context`

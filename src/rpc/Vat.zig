@@ -68,8 +68,9 @@ pub const Options = struct {
     /// connections share, as a client that holds many responses at once
     /// needs. One connection takes at most `4 * calls_max` of them, and
     /// with `slots_max` set, fewer (see `answers_per_session_max`), so to
-    /// let one hold more, raise `calls_max`. Null is `sessions_max * calls_max`. A vat with many
-    /// sessions that each hold few responses can set it far lower.
+    /// let one hold more, raise `calls_max`. Null is
+    /// `sessions_max * calls_max`. A vat with many sessions that each hold
+    /// few responses can set it far lower.
     answers_shared_max: ?u32 = null,
     /// Capabilities on one connection, in each direction: given by the
     /// peer, and given to it.
@@ -77,21 +78,20 @@ pub const Options = struct {
     /// Capabilities in one message.
     caps_per_message_max: u16 = 64,
     /// Message slots of the whole vat, each of `message_bytes_max` and the
-    /// echo's 16 bytes, which
-    /// sessions share: at least `slots_min`. Each session
-    /// keeps one slot of them to read with, so its reader never waits on
-    /// another peer while its own frames hold none. Past the rest, a call
-    /// that would take the last free slot, or whose results find none, is
-    /// answered `overloaded`, and readers and tasks wait: a call holds its
-    /// slot until it returns, so deferred calls could otherwise hold every
-    /// slot their results need. Null is the most the sessions can hold at once, and
-    /// `calls_max` more for local calls, which peers never run short of:
-    /// see `slots_count`. Local requests, results and pipelines take from
+    /// echo's 16 bytes, which sessions share: at least `slots_min`. Each
+    /// session keeps one slot of them to read with, so its reader never
+    /// waits on another peer while its own frames hold none. Past the rest,
+    /// a call that would take the last free slot, or whose results find
+    /// none, is answered `overloaded`, and readers and tasks wait: a call
+    /// holds its slot until it returns, so deferred calls could otherwise
+    /// hold every slot their results need. Null is the most the sessions can
+    /// hold at once, and `calls_max` more for local calls, which peers never
+    /// run short of: see `slots_count`. Local requests, results and pipelines take from
     /// the same slots, so local code that holds more than that can make a
     /// peer's calls fail `overloaded`. About `sessions_max * (calls_max + 2)`
     /// slots serve that many peers with `calls_max` calls each in flight: a
-    /// std.Io reader reads fewer frames ahead the more sessions are open,
-    /// down to 2 (see `live_window`).
+    /// std.Io reader reads fewer frames ahead the more sessions are open:
+    /// `(slots_max - sessions_max) / open - calls_max`, at least 2.
     /// The buffer reserves `slots_max * (message_bytes_max + 16)` bytes of
     /// address space.
     slots_max: ?u32 = null,
@@ -1571,7 +1571,9 @@ pub fn slots_min(o: Options) u32 {
     return o.sessions_max + 2 * @as(u32, o.calls_max);
 }
 
-/// Frames a std.Io reader reads ahead of the actor: see `ReadGate`.
+/// Frames a driver hands the actor ahead of its replies: io_uring's budget
+/// for each turn, and the most a std.Io reader reads ahead, which reads
+/// fewer with `slots_max` set and many sessions open.
 pub fn read_ahead_max(o: Options) u32 {
     return o.calls_max;
 }
@@ -1747,8 +1749,8 @@ fn slot_size(o: Options) u32 {
 }
 
 /// The first rule of `Options` that `o` breaks, or null: `init` panics
-/// with it, save for options too large for `u32` indexes, for which it
-/// fails `OutOfMemory`. A program that reads its limits from a config file
+/// with it, save for options whose tables or slots `u32` cannot size, for
+/// which it fails `OutOfMemory`. A program that reads its limits from a config file
 /// can check them first.
 pub fn options_error(o: Options) ?[]const u8 {
     if (o.message_bytes_max < 16 * 1024 or o.message_bytes_max % word_bytes != 0) {
@@ -1764,11 +1766,11 @@ pub fn options_error(o: Options) ?[]const u8 {
     return null;
 }
 
-const too_large = "the options need tables past u32 indexes";
+const too_large = "the options need tables or slots past u32 sizes";
 
 /// Initializes the vat in place. Everything it will use is allocated here,
 /// from `gpa`, and freed by `deinit`; nothing is allocated later. Fails
-/// with `OutOfMemory` for options that need more than `u32` indexes name.
+/// with `OutOfMemory` for options whose tables or slots `u32` cannot size.
 pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
     // Checked in every build mode: a vat with `calls_max = 0` would accept
     // calls it can never answer.
@@ -2391,7 +2393,7 @@ pub fn sync(vat: *Vat, io: Io) Error!Usage {
 }
 
 /// The vat's counters and gauges, read through a barrier like `sync`'s.
-/// The actor counts the slots in use, in time linear in `slots_max`.
+/// The actor walks every session and its questions.
 pub fn metrics(vat: *Vat, io: Io) Error!Metrics {
     var s: Snapshot(Metrics) = .{};
     return vat.snapshot(io, Metrics, &s, .{ .metrics = &s });

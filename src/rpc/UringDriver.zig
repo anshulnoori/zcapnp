@@ -97,9 +97,9 @@ const Connection = struct {
     tail_start: u32 = 0,
     tail_bytes: u32 = 0,
     reading: bool = false,
-    /// Frames the vat may still take this turn, as many as a std.Io reader
-    /// reads ahead: the replies to them need slots, which come back only
-    /// once written, so writes go out between such batches.
+    /// Frames the vat may still take this turn, `Vat.read_ahead_max`: the
+    /// replies to them need slots, which come back only once written, so
+    /// writes go out between such batches.
     budget: u32 = 0,
     /// Frames were left for the next turn, which must not sleep.
     held_back: bool = false,

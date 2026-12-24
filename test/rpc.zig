@@ -3912,7 +3912,7 @@ test "fuzz: a call_held on its own answer after its peer left" {
 }
 
 /// With `hog`, a second peer holds the results of bootstraps it never
-/// finishes, in slots as few as `init` allows.
+/// finishes, with `slots_max` within 3 of the fewest `init` allows.
 fn fuzz(driver: Driver, seed_first: u64, runs: u64, hog: bool) !void {
     const io = testing.io;
     const steps_per_run = 64;
@@ -18478,7 +18478,7 @@ test "options_error names the rule options break, as init would" {
     o.sessions_max = 60000;
     o.calls_max = 1000;
     o.caps_max = 60000;
-    try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
+    try testing.expectEqualStrings("the options need tables or slots past u32 sizes", rpc.Vat.options_error(o).?);
     var vat: rpc.Vat = undefined;
     try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, testing.io, o));
     // A session's records ring is a power of two past its records.
@@ -18487,12 +18487,12 @@ test "options_error names the rule options break, as init would" {
     o.calls_max = 65535;
     o.caps_max = 1;
     o.caps_per_message_max = 16384;
-    try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
+    try testing.expectEqualStrings("the options need tables or slots past u32 sizes", rpc.Vat.options_error(o).?);
     // A slot holds `message_bytes_max` and the echo's 16 bytes.
     for ([_]u32{ 0xFFFF_FFF0, 0xFFFF_FFF8 }) |bytes| {
         o = Pair.options;
         o.message_bytes_max = bytes;
-        try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
+        try testing.expectEqualStrings("the options need tables or slots past u32 sizes", rpc.Vat.options_error(o).?);
         try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, testing.io, o));
     }
 }
