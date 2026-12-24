@@ -287,8 +287,9 @@ answers, and queued bytes in use, in all and for the busiest session.
 `vat.session_usage(io, session)` gives one session's bytes and messages in
 and out, and what waits to be written.
 `Options.on_session` is told on the actor when a session opens, aborts, and
-closes. A session opens before its transport's handshake, so a failed one
-opens, aborts and closes too. Each event carries the `Transport.context`
+closes. On `std.Io` a session opens before its transport's handshake, so a
+failed one opens, aborts and closes too; on io_uring it opens once the
+handshake succeeds. Each event carries the `Transport.context`
 the session was attached with, as the `open` may come before `attach_over`
 returns the session. It may call what a server method may, and must not
 wait for the vat.

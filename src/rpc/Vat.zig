@@ -97,12 +97,14 @@ pub const Options = struct {
     slots_max: ?u32 = null,
     /// The capability a peer's `Bootstrap` gets.
     bootstrap: ?Server = null,
-    /// Told on the actor when a session opens, aborts, and closes. A
-    /// session opens before its transport's handshake: one whose handshake
-    /// fails, as a port scanner's does, opens, aborts `disconnected`, and
-    /// closes, counted in `sessions_accepted`. It runs
-    /// as a server method does, and may call what a method may: make and
-    /// drop capabilities, and send calls, which go once it returns. Waiting
+    /// Told on the actor when a session opens, aborts, and closes. On
+    /// std.Io a session opens before its transport's handshake: one whose
+    /// handshake fails, as a port scanner's does, opens, aborts
+    /// `disconnected`, and closes, counted in `sessions_accepted`. On
+    /// io_uring it opens once the handshake succeeds, so a failed one is
+    /// neither told nor counted. It runs as a server method does, and may
+    /// call what a method may: make and drop capabilities, and send calls,
+    /// which go once it returns. Waiting
     /// for the vat, in `sync`, `metrics`, `session_usage`, or on a promise,
     /// panics, as only the actor running the hook could end the wait.
     on_session: ?SessionHook = null,
