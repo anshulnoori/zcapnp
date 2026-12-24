@@ -3863,6 +3863,8 @@ fn promise_routed(vat: *Vat, index: u32) void {
 
 /// Delivers again every call in `list`, which is emptied first.
 fn redeliver(vat: *Vat, list: *List) void {
+    // The outermost redelivery left `ready` empty.
+    if (list.is_empty()) return assert(vat.redelivering > 0 or vat.ready.is_empty());
     vat.redeliver_list(list, false);
 }
 
@@ -5384,7 +5386,7 @@ fn complete_one(vat: *Vat, index: u32, result: u32, failure: ?Failure) void {
     vat.wake_later(index);
     vat.redeliver(&p.queued);
     if (p.answer) |a| if (a.finished) vat.answer_end(index);
-    vat.stream_ended(index);
+    if (p.stream.role != .none) vat.stream_ended(index);
 }
 
 /// The peer finished an answer and has its `Return`: frees the id.
