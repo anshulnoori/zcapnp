@@ -8,6 +8,7 @@
 //! its stack.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
 
@@ -209,8 +210,14 @@ fn connection(
     writer.await(io);
     vat.stream_forget(session);
     stream.close(io);
+    if (builtin.is_test) if (test_before_closed) |hook| hook(io);
     vat.post_uncancelable(io, .{ .closed = session });
 }
+
+/// Tests only: runs in a connection's task right before it posts the
+/// session's `.closed`, so a test can order that post after the shutdown.
+pub var test_before_closed: if (builtin.is_test) ?*const fn (Io) void else void =
+    if (builtin.is_test) null else {};
 
 fn read_loop(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!void {
     while (true) {

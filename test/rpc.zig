@@ -2750,11 +2750,19 @@ test "metrics and the session hook follow a session" {
     }
 }
 
+/// Holds back a std.Io connection's `.closed` until the shutdown closed
+/// the inbox, which it otherwise often reaches first.
+fn delay_closed(io: Io) void {
+    io.sleep(.fromMilliseconds(20), .awake) catch {};
+}
+
 /// A vat shuts down with a peer still connected: the session hook is told
 /// the session closed, on every driver, as a hook that frees what it made
 /// at `open` needs.
 fn test_hook_close_at_shutdown(driver: Driver) !void {
     const io = testing.io;
+    rpc.IoDriver.test_before_closed = delay_closed;
+    defer rpc.IoDriver.test_before_closed = null;
     var events: SessionEvents = .{};
     var options = Pair.options;
     options.on_session = .{ .context = &events, .call = SessionEvents.record };
