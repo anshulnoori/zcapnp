@@ -4332,9 +4332,9 @@ pub const RawPromise = struct {
         if (!p.event.isSet()) try wait_slow(vat, io, &p.event);
         assert(p.state == .done);
         if (p.failed) return p.failure.to_error();
-        if (p.result == none) return .{ .reader = null };
+        if (p.result == none) return .{ .reader = null, .vat = vat, .handle = self.handle };
         p.reader = vat.slots[p.result].reader;
-        return .{ .reader = &p.reader };
+        return .{ .reader = &p.reader, .vat = vat, .handle = self.handle };
     }
 
     /// Waits for a result that is not done yet. A result often lands within
@@ -4380,8 +4380,13 @@ pub const RawResponse = struct {
     /// A copy of the result slot's reader, with its own traversal budget,
     /// kept in the promise's entry so the response can move.
     reader: ?*layout.MessageReader,
+    /// The promise it came from, checked on each read: its entry, which
+    /// holds `reader`, goes to another call after the promise's `deinit`.
+    vat: *Vat,
+    handle: Handle,
 
     pub fn content(self: RawResponse) Error!layout.PointerReader {
+        self.vat.check_promise(self.handle);
         const r = self.reader orelse return .{};
         const ret = try (try r.get_root(wire.Message)).get_return();
         return (try ret.get_results()).get_content();
