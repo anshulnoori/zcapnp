@@ -2276,13 +2276,16 @@ const Raw = struct {
         var o = options;
         o.bootstrap = bootstrap;
         try raw.node.start(io, driver, o, &raw.actors);
-        errdefer {
-            raw.node.stop(io);
-            raw.connections.cancel(io);
-            raw.actors.cancel(io);
-            raw.node.deinit();
-        }
+        errdefer raw.stop(io);
         try raw.connect(io);
+    }
+
+    /// Undoes `node.start`, for a test that starts the node itself.
+    fn stop(raw: *Raw, io: Io) void {
+        raw.node.stop(io);
+        raw.connections.cancel(io);
+        raw.actors.cancel(io);
+        raw.node.deinit();
     }
 
     /// Opens a connection to the vat, as the hand-driven peer.
@@ -2298,10 +2301,7 @@ const Raw = struct {
 
     fn deinit(raw: *Raw, io: Io) void {
         raw.stream.close(io);
-        raw.node.stop(io);
-        raw.connections.cancel(io);
-        raw.actors.cancel(io);
-        raw.node.deinit();
+        raw.stop(io);
     }
 
     /// Sends raw bytes, which `sync` does not count: they need not be one
@@ -13514,9 +13514,22 @@ fn test_reader_woken_when_window_grows(driver: Driver) !void {
     options.slots_max = rpc.Vat.slots_min(options);
     options.on_session = .{ .context = &hold, .call = HoldActor.call };
     var raw: Raw = undefined;
-    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &foo), options);
-    defer raw.deinit(io);
+    raw.actors = .init;
+    raw.connections = .init;
+    raw.frames_sent = 0;
+    raw.bytes_sent = 0;
+    options.bootstrap = rpc.Server.of(TestInterface, &foo);
+    try raw.node.start(io, driver, options, &raw.actors);
     const vat = &raw.node.vat;
+    // At `slots_min` the vat reads ahead 2 frames, too few to tell a reader
+    // that looks at its window again from one that does not: the window it
+    // reads ahead without `slots_max` is set before any reader starts.
+    vat.window_max = rpc.Vat.read_ahead_max(options);
+    raw.connect(io) catch |err| {
+        raw.stop(io);
+        return err;
+    };
+    defer raw.deinit(io);
     const s = &vat.sessions[raw.session];
     var minter: Minter = undefined;
     try minter.init(io);
@@ -13560,6 +13573,52 @@ fn test_reader_woken_when_window_grows(driver: Driver) !void {
 test "a std.Io reader waiting on a small read window is woken once it grows" {
     for (drivers) |driver| switch (driver) {
         .io => try test_reader_woken_when_window_grows(driver),
+        else => {},
+    };
+}
+
+/// With `slots_max` set, a std.Io reader reads ahead only the frames the
+/// slots leave once each session holds its read slot and `calls_max`
+/// results: frames read ahead, each in a slot, do not take the slots the
+/// results of calls already read need.
+fn test_read_ahead_fits_the_slots(driver: Driver) !void {
+    const io = testing.io;
+    var foo: HoldFoo = .{};
+    var hold: HoldActor = .{ .io = io, .foo = &foo };
+    var options = Pair.options;
+    // 3 slots for each session past its read slot and its results.
+    options.slots_max = options.sessions_max * (options.calls_max + 1 + 3);
+    options.on_session = .{ .context = &hold, .call = HoldActor.call };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &foo), options);
+    defer raw.deinit(io);
+    const s = &raw.node.vat.sessions[raw.session];
+    _ = try raw.bootstrap_export(io);
+    // The actor waits in another session's `open` while the reader reads.
+    defer hold.go.store(true, .release);
+    hold.armed.store(true, .release);
+    const other, const vat_end = try loopback(io);
+    defer other.close(io);
+    _ = try raw.node.attach(io, &raw.connections, vat_end);
+    while (!hold.entered.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    var release: capnp.MessageBuilder = try .init(testing.allocator);
+    defer release.deinit();
+    (try (try release.init_root(rpc.wire.Message)).init_release()).set_id(5);
+    for (0..options.calls_max) |_| try raw.send_message(io, &release);
+    while (!s.gate.waiting.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expectEqual(3, s.gate.posted.load(.acquire) -% s.gate.taken.load(.acquire));
+    hold.go.store(true, .release);
+    try raw.send_bootstrap(io, 1);
+    const frames: u64 = 1 + options.calls_max + 1;
+    for (0..2000) |_| {
+        if ((try raw.node.vat.session_usage(io, raw.session)).messages_in == frames) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.ReaderNotWoken;
+}
+
+test "with slots_max set, a std.Io reader reads ahead only what the slots leave" {
+    for (drivers) |driver| switch (driver) {
+        .io => try test_read_ahead_fits_the_slots(driver),
         else => {},
     };
 }
