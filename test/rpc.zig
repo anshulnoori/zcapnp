@@ -3298,7 +3298,8 @@ fn test_take_from_other_question_names_an_untaken_redirect(driver: Driver) !void
 /// tail call is answered `resultsSentElsewhere`, so the question that
 /// takes its results fails instead of the connection. A `Return` that
 /// names the refused call not redirected (`name_caller`) breaks the
-/// protocol, as in `rpc.c++`.
+/// protocol, as in `rpc.c++`. The tail call reuses the id of a call refused
+/// just before it, as a C++ peer may: only the latest refusal counts.
 fn test_refused_calls_fail_what_depends_on_them(driver: Driver, name_caller: bool) !void {
     const io = testing.io;
     var options = Pair.options;
@@ -3314,6 +3315,14 @@ fn test_refused_calls_fail_what_depends_on_them(driver: Driver, name_caller: boo
         reply.deinit();
     }
     const tail = kept;
+    try echo_call(io, &r, tail, null, null);
+    {
+        var reply = try r.raw.next_return(tail);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.exception, ret.which());
+        try testing.expect(ret.get_no_finish_needed());
+    }
     try r.call(io, .{
         .question = tail,
         .target = 0,

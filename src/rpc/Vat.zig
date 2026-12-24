@@ -5892,6 +5892,9 @@ const Refusal = enum {
 /// question that takes its results fails: an exception would end the
 /// connection.
 fn reject_overloaded(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Refusal) void {
+    // A refused call needs no `Finish`, so the peer may reuse its id at
+    // once, as `rpc.c++` does: only the id's latest call counts.
+    vat.refusal_forget(session, id);
     const s = &vat.sessions[session];
     s.refused[s.refused_next] = .{ .id = id, .reason = why, .elsewhere = elsewhere };
     s.refused_next = (s.refused_next + 1) % refused_max;
