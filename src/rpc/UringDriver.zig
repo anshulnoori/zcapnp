@@ -491,7 +491,9 @@ const ops_needed = [_]linux.IORING_OP{ .READ, .SENDMSG, .POLL_ADD };
 /// Makes the ring, disabled. Its completion queue holds a completion for
 /// every operation that can be in flight, the wake's too, so none waits
 /// in the kernel for room.
-fn init_ring(sessions_max: u16) error{ IoUringDenied, IoUringUnsupported, SystemResources }!IoUring {
+fn init_ring(
+    sessions_max: u16,
+) error{ IoUringDenied, IoUringUnsupported, SystemResources }!IoUring {
     const ops_max = connection_ops_max * @as(u32, sessions_max) + 1;
     // The kernel clamps it to its most, 64Ki: past 21,845 sessions, a
     // full queue holds the rest, as IORING_FEAT_NODROP does, until reaped.
