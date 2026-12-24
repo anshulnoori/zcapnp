@@ -3398,6 +3398,15 @@ fn test_refused_calls_fail_what_depends_on_them(driver: Driver, name_caller: boo
     ret.set_take_from_other_question(if (name_caller) refused else tail);
     try r.raw.send_message(io, &msg);
     if (name_caller) return r.raw.expect_violation(io, 50);
+    // A call pipelined on the taken tail call still fails as it did.
+    try echo_call(io, &r, refused + 2, tail, null);
+    {
+        var reply = try r.raw.next_return(refused + 2);
+        defer reply.deinit();
+        const e = try (try (try reply.get_root(rpc.wire.Message)).get_return()).get_exception();
+        try testing.expectEqual(.overloaded, e.get_type());
+    }
+    try r.raw.send_finish(io, refused + 2, false);
     try r.raw.send_bootstrap(io, 50);
     var reply = try r.raw.next_return(50);
     reply.deinit();

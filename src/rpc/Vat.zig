@@ -5896,6 +5896,9 @@ const Refused = struct {
     reason: ?Refusal = null,
     /// A tail call (`sendResultsTo.yourself`), which a `Return` may name.
     elsewhere: bool = false,
+    /// A `Return` took its results, once. Calls pipelined on it still fail
+    /// as it did, as `rpc.c++` keeps the answer until its `Finish`.
+    taken: bool = false,
 };
 
 const Refusal = enum {
@@ -5937,8 +5940,8 @@ fn reject_overloaded(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Ref
 }
 
 /// The refusal of the peer's call `id`, if the session remembers one.
-fn refusal(vat: *const Vat, session: u16, id: u32) ?Refused {
-    for (&vat.sessions[session].refused) |r| {
+fn refusal(vat: *Vat, session: u16, id: u32) ?*Refused {
+    for (&vat.sessions[session].refused) |*r| {
         if (r.reason != null and r.id == id) return r;
     }
     return null;
@@ -6094,10 +6097,10 @@ fn return_take_from_other(
         // A tail call refused for room: its question fails as it did.
         const r = vat.refusal(session, other_id) orelse
             return vat.violate("takeFromOtherQuestion names no answer");
-        if (!r.elsewhere) {
+        if (!r.elsewhere or r.taken) {
             return vat.violate("takeFromOtherQuestion names a call not redirected here");
         }
-        vat.refusal_forget(session, other_id);
+        r.taken = true;
         vat.question_returned(q, no_finish_needed);
         if (wanted) vat.complete(q, none, r.reason.?.failure());
         return;
