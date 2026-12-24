@@ -81,8 +81,10 @@ pub const Options = struct {
     /// sessions share: at least `slots_min`. Each session
     /// keeps one slot of them to read with, so its reader never waits on
     /// another peer while its own frames hold none. Past the rest, a call
-    /// whose results find no slot is answered `overloaded`, and readers
-    /// and tasks wait. Null is the most the sessions can hold at once, and
+    /// that would take the last free slot, or whose results find none, is
+    /// answered `overloaded`, and readers and tasks wait: a call holds its
+    /// slot until it returns, so deferred calls could otherwise hold every
+    /// slot their results need. Null is the most the sessions can hold at once, and
     /// `calls_max` more for local calls, which peers never run short of:
     /// see `slots_count`. Local requests, results and pipelines take from
     /// the same slots, so local code that holds more than that can make a
@@ -2451,6 +2453,12 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
 // ---------------------------------------------------------------------------
 // Slots
 
+/// Whether a slot is free now, in the actor's cache or to every task: a
+/// hint, as a task may take or put one. Actor only.
+fn slot_any(vat: *const Vat) bool {
+    return vat.slots_cached > 0 or vat.slots_free.any();
+}
+
 /// A free slot if one is free now. Actor only.
 pub fn slot_try_take(vat: *Vat) ?u32 {
     if (vat.slots_cached > 0) {
@@ -3014,7 +3022,7 @@ fn run_tails_and_unparks(vat: *Vat) void {
     // A slot may have freed, here or in a task that gave one back. Those
     // that find none park again, so with none free, none is retried: each
     // would cost every command a parse of its frame.
-    if (vat.slots_cached > 0 or vat.slots_free.any()) {
+    if (vat.slot_any()) {
         while (vat.slot_parked.pop()) |session| vat.unparks.add(session);
     }
     // Each turn after the first is due to an answer that ended, a question
@@ -5796,6 +5804,10 @@ fn handle_call(
     if (vat.slots[index].reserve_of == session and !vat.reserve_move(session, index)) {
         return vat.reject_overloaded(session, id, "no slot for the call");
     }
+    // A call holds its slot until it returns, and its results need another:
+    // with no slot left free, deferred calls could hold them all and no
+    // result could be built.
+    if (!vat.slot_any()) return vat.reject_overloaded(session, id, "no slot for the results");
     const p = (try vat.answer_start(session, id, elsewhere)) orelse
         return vat.reject_overloaded(session, id, "too many calls in flight");
     const slot = &vat.slots[index];

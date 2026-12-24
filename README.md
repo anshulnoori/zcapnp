@@ -247,20 +247,25 @@ closed; canceling its task does not end it.
 
 Message buffers come from one pool of `slots_max` slots of
 `message_bytes_max` bytes each, which all sessions share. Left null, it is
-the most the sessions can hold at once, `sessions_max * (7 * calls_max + 2)
-+ calls_max` slots, which never runs short but grows with `sessions_max`;
-the least allowed is `sessions_max + 2 * calls_max` (`Vat.slots_min`). Each
-session keeps one slot to read with, so only its own frames hold its peer
-back. Past the rest, a call whose results find no slot is answered
-`overloaded`, and readers wait. A peer that half-closes or hangs up while
-its reader waits for a slot is aborted, since other peers may hold the slots
-for good: it gets no reply to what it sent and the vat did not read.
-`slots_min` is a floor that keeps sessions from stalling each other, not a
-size to run at: at the floor, `2 * calls_max` peers that each keep one answer
-waiting for its `Finish` hold every shared slot, and every other caller gets
-`overloaded`. Give a server headroom: with `2 * sessions_max + 2 * calls_max`
-slots at 10,000 sessions, a peer that never read or never sent `Finish` cost
-io_uring nothing measurable and std.Io 11 to 19% of its call rate.
+the most the sessions can hold at once,
+`sessions_max * (7 * calls_max + 2) + calls_max` slots, which never runs
+short but grows with `sessions_max`; the least allowed is
+`sessions_max + 2 * calls_max` (`Vat.slots_min`). Each session keeps one
+slot to read with, so only its own frames hold its peer back. Past the rest,
+a call that would take the last free slot, or whose results find none, is
+answered `overloaded`, and readers wait: a call holds the slot it was read
+into until it returns, so deferred calls could otherwise hold every slot
+their results need. A peer that half-closes or hangs up while its reader
+waits for a slot is aborted, since other peers may hold the slots for good:
+it gets no reply to what it sent and the vat did not read. `slots_min` is a
+floor that keeps sessions from stalling each other, not a size to run at: at
+the floor, `2 * calls_max` peers that each keep one answer waiting for its
+`Finish` hold every shared slot, and every other caller gets `overloaded`;
+and deferred calls get `overloaded` once their params hold all but one
+shared slot, which at the floor is fewer than `2 * calls_max` calls. Give a
+server headroom: with `2 * sessions_max + 2 * calls_max` slots at 10,000
+sessions, a peer that never read or never sent `Finish` cost io_uring
+nothing measurable and std.Io 11 to 19% of its call rate.
 On Linux the pool is mapped with `MAP_NORESERVE`, so only the pages messages
 touch become resident, but it reserves `slots_max * message_bytes_max` bytes
 of address space: 9.8 GiB at the least `slots_max` for 10,000 sessions,

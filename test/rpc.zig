@@ -12359,6 +12359,75 @@ test "peers' Finishes are read while their calls hold every slot" {
     for (drivers) |driver| try test_finishes_read_with_slots_held(driver);
 }
 
+/// With as few slots as `init` allows, three peers make more calls than the
+/// server can hold, and the server defers each: the calls must leave a slot
+/// for their results, or the server's task waits for one for good. Each
+/// call is answered with results or `overloaded`.
+fn test_deferred_calls_leave_a_slot(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 3;
+    options.slots_max = rpc.Vat.slots_min(options);
+    var impl: DeferFoo = .{ .hold = true };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    var others: [2]Raw = undefined;
+    for (&others) |*o| {
+        const a, const b = try loopback(io);
+        rpc.no_delay(a);
+        o.* = .{ .node = undefined, .stream = a, .reader = undefined, .session = undefined };
+        o.reader = a.reader(io, &o.read_buffer);
+        o.session = try raw.node.attach(io, &raw.connections, b);
+    }
+    defer for (&others) |*o| o.stream.close(io);
+    const peers = [3]*Raw{ &raw, &others[0], &others[1] };
+    const calls = [3]u32{ options.calls_max, options.calls_max, 1 };
+    var ids: [3]u32 = undefined;
+    var frames: u64 = 0;
+    for (peers, 0..) |p, i| {
+        ids[i] = try p.bootstrap_export(io);
+        try p.send_finish(io, 0, false);
+        frames += 2;
+    }
+    for (peers, calls, ids) |p, n, id| for (0..n) |q| {
+        try send_foo(p, io, &minter, @intCast(100 + q), id);
+        frames += 1;
+    };
+    while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+    var done: std.atomic.Value(bool) = .init(false);
+    var finisher = try io.concurrent(finish_all_task, .{ &impl, io, &done });
+    // Without a slot, the finisher waits for good: cancel it.
+    defer if (done.load(.acquire)) finisher.await(io) else finisher.cancel(io);
+    for (0..2000) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.ResultsFoundNoSlot;
+    // A refusal may come before the results of earlier calls.
+    for (peers, calls) |p, n| for (0..n) |_| {
+        var reply = while (true) {
+            var m = (try p.next()) orelse return error.ConnectionClosed;
+            const root = try m.get_root(rpc.wire.Message);
+            if (root.which() == .@"return") break m;
+            m.deinit();
+        };
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expect(ret.get_answer_id() >= 100);
+        if (ret.which() == .results) continue;
+        try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+        try testing.expectEqual(.overloaded, (try ret.get_exception()).get_type());
+    };
+}
+
+test "deferred calls leave a slot for their results" {
+    for (drivers) |driver| try test_deferred_calls_leave_a_slot(driver);
+}
+
 /// With as few slots as `init` allows, a peer whose every call waits on the
 /// vat's call back to it is not held before its returns are read: they are
 /// what its calls wait on.
