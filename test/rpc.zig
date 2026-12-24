@@ -13118,6 +13118,58 @@ test "refused imports' Releases fit a session's records" {
     for (drivers) |driver| try test_refused_imports_fit_the_records(driver);
 }
 
+/// A session's record counters wrap after 2^32 records, about 12 hours of
+/// 100,000 calls a second. Across the wrap, records still go back to the
+/// pool in the order they were put, each once: the test starts the counters
+/// just short of it, then queues a burst of refused imports' Releases.
+fn test_records_wrap(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 1;
+    options.calls_max = 5;
+    options.caps_max = 9;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    const vat = &r.raw.node.vat;
+    const s = &vat.sessions[r.raw.session];
+    _ = try r.raw.sync(io, 0);
+    _ = try vat.metrics(io);
+    try testing.expectEqual(s.records_put, s.records_reclaimed);
+    const start = std.math.maxInt(u32) - 2;
+    s.records_put = start;
+    s.records_reclaimed = start;
+    s.records_done.store(start, .release);
+    var caps: [64]@typeInfo(@FieldType(CallSpec, "caps")).pointer.child = undefined;
+    for (0..4) |k| {
+        for (&caps, 0..) |*c, i| c.* = .{ .sender_hosted = @intCast(1000 * (k + 1) + i) };
+        try r.call(io, .{
+            .question = @intCast(10 + k),
+            .target = 0,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &caps,
+        });
+    }
+    try r.raw.send_bootstrap(io, 999);
+    var reply = try r.raw.next_return(999);
+    reply.deinit();
+    _ = try r.raw.sync(io, 0);
+    while ((try vat.metrics(io)).queued_messages > 0) try io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expectEqual(s.records_free.len, s.records_free_count);
+    const seen = try testing.allocator.alloc(bool, s.records_free.len);
+    defer testing.allocator.free(seen);
+    @memset(seen, false);
+    for (s.records_free[0..s.records_free_count]) |at| {
+        try testing.expect(!seen[at]);
+        seen[at] = true;
+    }
+}
+
+test "a session's records go back once each across their counters' wrap" {
+    for (drivers) |driver| try test_records_wrap(driver);
+}
+
 // Options whose tables would need more entries than `u32` indexes name
 // fail `init`, where they tripped an assertion, undefined in fast builds.
 test "options too large for the vat's indexes fail init" {

@@ -1789,7 +1789,8 @@ fn init_session(vat: *Vat, a: Allocator, s: *Session) Allocator.Error!void {
         .outbox_buffer = try a.alloc(u32, vat.outbox_count()),
         .records = try a.alloc(Record, records),
         .records_free = try a.alloc(u32, records),
-        .records_order = try a.alloc(u32, records),
+        // A power of two, so the wrapping counters index it in order.
+        .records_order = try a.alloc(u32, std.math.ceilPowerOfTwoAssert(u32, records)),
         .reasons = try a.alloc(Failure, reasons_per_session(o)),
         .reasons_free = try a.alloc(u16, reasons_per_session(o)),
     };
