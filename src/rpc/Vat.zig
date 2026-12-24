@@ -5469,6 +5469,7 @@ fn write_return(vat: *Vat, session: u16, index: u32, id: u32, no_finish_needed: 
     ret.set_release_param_caps(false);
     ret.set_no_finish_needed(no_finish_needed);
     // The results stay for pipelined calls, so the slot keeps its caps.
+    if (vat.slots[index].caps.count == 0) return;
     try vat.write_cap_table(session, try ret.get_results(), index);
 }
 
