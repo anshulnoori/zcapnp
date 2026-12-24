@@ -2693,6 +2693,8 @@ fn test_metrics(driver: Driver, remote: bool) !void {
     try testing.expectEqual(0, m.queued_bytes);
     try testing.expectEqual(0, m.questions_in_flight);
     try testing.expectEqual(0, m.answers_in_flight);
+    // The bootstrap's answer, an exception, waits for its `Finish`.
+    try testing.expectEqual(1, m.answers_held);
     try testing.expect(m.slots_in_use <= 1);
     const u = try vat.session_usage(io, raw.session);
     try testing.expectEqual(1, u.messages_in);
@@ -2701,6 +2703,10 @@ fn test_metrics(driver: Driver, remote: bool) !void {
     try testing.expect(u.bytes_out > 0);
     try testing.expectEqual(0, u.queued_messages);
     try testing.expectEqual(0, u.queued_bytes);
+    // A question to the peer, which it never answers.
+    const peer = try vat.bootstrap(io, raw.session);
+    try testing.expectEqual(1, (try vat.metrics(io)).questions_in_flight);
+    peer.release(io);
     if (remote) {
         var msg: capnp.MessageBuilder = try .init(testing.allocator);
         defer msg.deinit();
