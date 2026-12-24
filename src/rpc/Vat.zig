@@ -1153,6 +1153,10 @@ const Session = struct {
     peer_hung_up: bool = false,
     /// The driver reads no more: see `Vat.input_ended`.
     input_ended: bool = false,
+    /// The peer's calls answered `overloaded` most recently, oldest
+    /// overwritten first: see `reject_overloaded`.
+    refused: [refused_max]Refused = @splat(.{}),
+    refused_next: u8 = 0,
     /// The first parked frame waits for a free slot, not an answer: see
     /// `send_unimplemented`.
     parked_for_slot: bool = false,
@@ -1925,6 +1929,8 @@ fn reset_session(s: *Session) void {
     s.slot_wait_ended.store(false, .monotonic);
     s.usage = .{};
     s.input_ended = false;
+    s.refused = @splat(.{});
+    s.refused_next = 0;
     assert(s.parked.is_empty());
     assert(!s.parked_for_slot);
     assert(!s.gate.paused.load(.monotonic));
@@ -5721,6 +5727,7 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
     };
     entry.value_ptr.* = p;
     if (shared) vat.answers_shared += 1;
+    vat.refusal_forget(session, id);
     vat.promises[p].answer = .{
         .session = session,
         .id = id,
@@ -5764,26 +5771,73 @@ fn answer_ids(vat: *const Vat) AnswerContext {
     return .{ .seed = vat.ids.seed };
 }
 
-/// Answers call `id` `overloaded` and keeps no answer for it. A call the
-/// peer pipelined on it then fails `failed`, where C++, which refuses no
-/// call for want of room, would fail it as the call failed.
-fn reject_overloaded(vat: *Vat, session: u16, id: u32, reason: []const u8) void {
-    const failure: Failure = .init(.overloaded, reason);
+/// Refused calls a session remembers.
+const refused_max = 8;
+
+/// A call answered `overloaded`, and why.
+const Refused = struct {
+    id: u32 = 0,
+    reason: ?Refusal = null,
+};
+
+const Refusal = enum {
+    no_slot_for_call,
+    no_slot_for_results,
+    too_many_answers,
+
+    fn failure(r: Refusal) Failure {
+        return .init(.overloaded, switch (r) {
+            .no_slot_for_call => "no slot for the call",
+            .no_slot_for_results => "no slot for the results",
+            .too_many_answers => "too many answers kept",
+        });
+    }
+};
+
+/// Answers call `id` `overloaded` and keeps no answer for it, only its id
+/// among the session's last `refused_max` refusals. A call the peer
+/// pipelined on it fails as it did, as `rpc.c++` fails one pipelined on a
+/// call that failed. A tail call (`elsewhere`) is answered
+/// `resultsSentElsewhere`, as `rpc.c++` answers one that failed, and the
+/// question that takes its results fails: an exception would end the
+/// connection.
+fn reject_overloaded(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Refusal) void {
+    const s = &vat.sessions[session];
+    s.refused[s.refused_next] = .{ .id = id, .reason = why };
+    s.refused_next = (s.refused_next + 1) % refused_max;
     vat.queue_record(session, .{ .@"return" = .{
         .id = id,
-        .result = .{ .failure = vat.record_failure(session, failure) },
+        .result = if (elsewhere) .sent_elsewhere else .{
+            .failure = vat.record_failure(session, why.failure()),
+        },
         .no_finish_needed = true,
         .release_param_caps = true,
     } });
 }
 
+/// The refusal of the peer's call `id`, if the session remembers one.
+fn refusal(vat: *const Vat, session: u16, id: u32) ?Refusal {
+    for (&vat.sessions[session].refused) |r| {
+        if (r.reason != null and r.id == id) return r.reason;
+    }
+    return null;
+}
+
+/// Forgets the refusal of the peer's call `id`, whose id is in use again
+/// or was finished.
+fn refusal_forget(vat: *Vat, session: u16, id: u32) void {
+    for (&vat.sessions[session].refused) |*r| {
+        if (r.reason != null and r.id == id) r.* = .{};
+    }
+}
+
 /// Refuses call `id` for want of a slot, unless its id is in use, which
 /// breaks the protocol, as `answer_start` checks, as in `rpc.c++`.
-fn refuse_for_room(vat: *Vat, session: u16, id: u32, reason: []const u8) Violation!void {
+fn refuse_for_room(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Refusal) Violation!void {
     if (vat.answers.containsContext(answer_key(session, id), vat.answer_ids())) {
         return vat.violate("question id already in use");
     }
-    vat.reject_overloaded(session, id, reason);
+    vat.reject_overloaded(session, id, elsewhere, why);
 }
 
 fn handle_call(
@@ -5811,14 +5865,16 @@ fn handle_call(
     const params = try call.get_params();
     if (vat.answers_full(session)) return vat.park(session, index);
     if (vat.slots[index].reserve_of == session and !vat.reserve_move(session, index)) {
-        return vat.refuse_for_room(session, id, "no slot for the call");
+        return vat.refuse_for_room(session, id, elsewhere, .no_slot_for_call);
     }
     // A call holds its slot until it returns, and its results need another:
     // with no slot left free, deferred calls could hold them all and no
     // result could be built.
-    if (!vat.slot_any()) return vat.refuse_for_room(session, id, "no slot for the results");
+    if (!vat.slot_any()) {
+        return vat.refuse_for_room(session, id, elsewhere, .no_slot_for_results);
+    }
     const p = (try vat.answer_start(session, id, elsewhere)) orelse
-        return vat.reject_overloaded(session, id, "too many calls in flight");
+        return vat.reject_overloaded(session, id, elsewhere, .too_many_answers);
     const slot = &vat.slots[index];
     // The answer holds one reference and the call another, until routed.
     vat.promise_ref(p);
@@ -5918,8 +5974,15 @@ fn return_take_from_other(
     no_finish_needed: bool,
     other_id: u32,
 ) Violation!void {
-    const other = vat.answer_get(session, other_id) orelse
-        return vat.violate("takeFromOtherQuestion names no answer");
+    const other = vat.answer_get(session, other_id) orelse {
+        // A tail call refused for room: its question fails as it did.
+        const why = vat.refusal(session, other_id) orelse
+            return vat.violate("takeFromOtherQuestion names no answer");
+        vat.refusal_forget(session, other_id);
+        vat.question_returned(q, no_finish_needed);
+        if (wanted) vat.complete(q, none, why.failure());
+        return;
+    };
     const o = &vat.promises[other];
     const a = &o.answer.?;
     if (!a.sent_elsewhere or a.taken) {
@@ -5942,7 +6005,8 @@ fn return_take_from_other(
 fn handle_finish(vat: *Vat, session: u16, finish: wire.Finish.Reader) Violation!void {
     // As in `rpc.c++`, a `Finish` for an answer that ended with a
     // `Return` marked `noFinishNeeded` is ignored, so any unknown one is.
-    const index = vat.answer_get(session, finish.get_question_id()) orelse return;
+    const index = vat.answer_get(session, finish.get_question_id()) orelse
+        return vat.refusal_forget(session, finish.get_question_id());
     const p = &vat.promises[index];
     // `rpc.c++` runs a second one for a call still running, to no effect.
     if (p.answer.?.finished) return;
@@ -6044,7 +6108,7 @@ fn handle_bootstrap(
     if (vat.answers_full(session)) return vat.park(session, frame);
     const id = b.get_question_id();
     const p = (try vat.answer_start(session, id, false)) orelse
-        return vat.reject_overloaded(session, id, "too many calls in flight");
+        return vat.reject_overloaded(session, id, false, .too_many_answers);
     vat.promises[p].route = .local;
     // One client for the vat's life, as in C++, so every peer's bootstrap
     // shares one export.
@@ -6188,10 +6252,14 @@ fn answer_client(
     // answer finds none.
     const found = vat.answer_get(session, pa.get_question_id());
     const answer = if (found != null and found.? != own) found.? else {
-        const c = vat.client_new_for(session, .{ .broken = .init(
+        // As `rpc.c++` fails one on a call that failed, until its `Finish`.
+        const refused = if (found == null) vat.refusal(session, pa.get_question_id()) else null;
+        const failure: Failure = if (refused) |why| why.failure() else .init(
             .failed,
             "pipeline on a call that returned no capabilities or was finished",
-        ) }) orelse return error.Overloaded;
+        );
+        const c = vat.client_new_for(session, .{ .broken = failure }) orelse
+            return error.Overloaded;
         return vat.client_handle(c);
     };
     // `rpc.c++` follows a transform of any length into the results; this

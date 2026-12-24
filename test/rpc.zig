@@ -3291,6 +3291,77 @@ fn test_take_from_other_question_names_an_untaken_redirect(driver: Driver) !void
     }
 }
 
+/// Calls refused `overloaded` keep no answer, but as in `rpc.c++`, where a
+/// call that failed keeps its exception for what was pipelined on it: a
+/// call pipelined on a refused one fails `overloaded` too, and a refused
+/// tail call is answered `resultsSentElsewhere`, so the question that
+/// takes its results fails instead of the connection.
+fn test_refused_calls_fail_what_depends_on_them(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.answers_shared_max = 3;
+    var r: RawMoreStuff = undefined;
+    try r.init(io, driver, options);
+    defer r.deinit(io);
+    // The bootstrap's answer and these fill the session's answers.
+    const kept = rpc.Vat.answers_per_session_max(options);
+    for (1..kept) |q| try echo_call(io, &r, @intCast(q), null, 7);
+    for (1..kept) |q| {
+        var reply = try r.raw.next_return(@intCast(q));
+        reply.deinit();
+    }
+    const tail = kept;
+    try r.call(io, .{
+        .question = tail,
+        .target = 0,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.echo.id,
+        .caps = &.{.{ .sender_hosted = 7 }},
+        .yourself = true,
+    });
+    {
+        var reply = try r.raw.next_return(tail);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.results_sent_elsewhere, ret.which());
+    }
+    const refused = kept + 1;
+    try echo_call(io, &r, refused, null, 7);
+    {
+        var reply = try r.raw.next_return(refused);
+        reply.deinit();
+    }
+    // Room for one more, pipelined on the refused call.
+    try r.raw.send_finish(io, 1, true);
+    try echo_call(io, &r, refused + 1, refused, null);
+    {
+        var reply = try r.raw.next_return(refused + 1);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(.exception, ret.which());
+        try testing.expect(!ret.get_no_finish_needed());
+        const e = try ret.get_exception();
+        try testing.expectEqual(.overloaded, e.get_type());
+        try testing.expectEqualStrings("too many answers kept", try e.get_reason());
+    }
+    try r.raw.send_finish(io, refused + 1, false);
+    // The vat's own question takes the refused tail call's results.
+    const vat = &r.raw.node.vat;
+    const client = try vat.bootstrap(io, r.raw.session);
+    defer client.release(io);
+    const question = try r.raw.next_bootstrap();
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const ret = try (try msg.init_root(rpc.wire.Message)).init_return();
+    ret.set_answer_id(question);
+    ret.set_take_from_other_question(tail);
+    try r.raw.send_message(io, &msg);
+    try r.raw.send_bootstrap(io, 50);
+    var reply = try r.raw.next_return(50);
+    reply.deinit();
+    try testing.expectEqual(1, (try vat.sync(io)).sessions);
+}
+
 /// A peer passes `echo` a capability in that call's own answer, to which
 /// it tail-calls. The capability is broken, as in `rpc.c++`, so the tail
 /// call fails and nothing is left held, where it once queued on itself.
@@ -6059,6 +6130,10 @@ test "Resolve to itself or of a non-promise" {
 
 test "takeFromOtherQuestion names an untaken redirect" {
     for (drivers) |driver| try test_take_from_other_question_names_an_untaken_redirect(driver);
+}
+
+test "calls refused overloaded fail what depends on them, as calls that failed" {
+    for (drivers) |driver| try test_refused_calls_fail_what_depends_on_them(driver);
 }
 
 test "tail call to its own pipeline" {
