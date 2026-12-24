@@ -3630,6 +3630,7 @@ pub fn set_bootstrap(vat: *Vat, c: Client) void {
 
 /// A client for the bootstrap capability of the peer on `session`. Any task.
 pub fn bootstrap(vat: *Vat, io: Io, session: u16) Error!Client {
+    assert(session < vat.sessions.len);
     const p = try vat.promise_new_user(io);
     const index = vat.client_take() orelse {
         vat.post_uncancelable(io, .{ .drop_promise = vat.promise_handle(p) });
