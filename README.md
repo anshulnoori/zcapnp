@@ -282,8 +282,10 @@ answers, and queued bytes in use, in all and for the busiest session. `vat.sessi
 session's bytes and messages in and out, and what waits to be written.
 `Options.on_session` is told on the actor when a session opens, aborts, and
 closes. A session opens before its transport's handshake, so a failed one
-opens, aborts and closes too. It may call what a server method may, and must
-not wait for the vat.
+opens, aborts and closes too. Each event carries the `Transport.context`
+the session was attached with, as the `open` may come before `attach_over`
+returns the session. It may call what a server method may, and must not
+wait for the vat.
 Per call, this costs two byte counts.
 
 `attach_over`, on either driver, runs a connection over the transports the

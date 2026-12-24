@@ -123,7 +123,7 @@ fn attach_session(
     rpc.no_delay(stream);
     vat.stream_keep(session, stream);
     // Fails at once once the vat is closed.
-    vat.post(io, .{ .open = session }) catch |err| {
+    vat.post(io, .{ .open = .{ .session = session, .context = transport.context } }) catch |err| {
         vat.stream_forget(session);
         vat.session_free.putOneUncancelable(io, session) catch {};
         return err;

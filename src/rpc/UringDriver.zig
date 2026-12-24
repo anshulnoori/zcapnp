@@ -325,7 +325,7 @@ fn attach_with(
     assert(c.state == .free);
     c.fd = stream.socket.handle;
     c.layer = layer;
-    vat.post(io, .{ .open = session }) catch |err| {
+    vat.post(io, .{ .open = .{ .session = session, .context = transport.context } }) catch |err| {
         c.layer = null;
         return err;
     };
@@ -604,10 +604,10 @@ fn apply_commands(driver: *UringDriver) void {
     };
     for (batch[0..n]) |command| {
         if (command == .open) {
-            const c = &driver.connections[command.open];
+            const c = &driver.connections[command.open.session];
             assert(c.state == .free);
             c.state = .open;
-            driver.mark(command.open);
+            driver.mark(command.open.session);
         }
         vat.apply(command);
     }

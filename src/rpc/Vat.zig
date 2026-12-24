@@ -111,6 +111,8 @@ pub const Side = enum { local, remote };
 /// once its driver is done.
 pub const SessionEvent = struct {
     session: u16,
+    /// The `Transport.context` the session was attached with.
+    context: ?*anyopaque = null,
     event: enum { open, abort, close },
     side: Side = .local,
     /// The `Abort`'s exception, on `abort`.
@@ -1021,6 +1023,8 @@ const Export = struct {
 
 const Session = struct {
     state: enum { free, open, closed } = .free,
+    /// See `SessionEvent.context`.
+    context: ?*anyopaque = null,
     /// The first of the nodes its messages made (`ClientEntry.owner`), of
     /// those waiting for its peer to reflect a disembargo
     /// (`ClientEntry.embargo`), and of the probes reflecting its peer's
@@ -1318,8 +1322,9 @@ pub const Command = union(enum) {
     written: u32,
     /// A driver wrote `count` of the session's `Return` records.
     returns_written: struct { session: u16, count: u32 },
-    /// A driver took the session from the free list.
-    open: u16,
+    /// A driver took the session from the free list, to attach with
+    /// `context`: see `Transport.context`.
+    open: struct { session: u16, context: ?*anyopaque = null },
     /// The connection failed or ended. The driver stops writing.
     disconnected: u16,
     /// A driver held back from reading saw the peer hang up, and may still
@@ -2163,7 +2168,7 @@ pub fn apply(vat: *Vat, command: Command) void {
         .frame => |f| vat.receive(f.session, f.slot),
         .written => |slot| vat.slot_written(slot),
         .returns_written => |r| vat.returns_written(r.session, r.count),
-        .open => |session| vat.open_session(session),
+        .open => |open| vat.open_session(open.session, open.context),
         .disconnected => |session| vat.end_session(session, .init(.disconnected, "disconnected")),
         .hung_up => |session| vat.hung_up(session),
         .read_ended => |session| vat.input_ended(session),
@@ -2393,7 +2398,9 @@ fn session_event(vat: *Vat, event: SessionEvent) void {
     const hook = vat.options.on_session orelse return;
     const outer = method_vat;
     method_vat = vat;
-    hook.call(hook.context, event);
+    var told = event;
+    told.context = vat.sessions[event.session].context;
+    hook.call(hook.context, told);
     method_vat = outer;
 }
 
@@ -6978,10 +6985,11 @@ pub fn session_try_take(vat: *Vat, io: Io) Error!u16 {
     return error.Overloaded;
 }
 
-fn open_session(vat: *Vat, session: u16) void {
+fn open_session(vat: *Vat, session: u16, context: ?*anyopaque) void {
     const s = &vat.sessions[session];
     assert(s.state == .free);
     s.state = .open;
+    s.context = context;
     vat.counted.sessions_accepted += 1;
     vat.session_event(.{ .session = session, .event = .open });
     // Attached as the vat shut down: its bootstrap and calls fail now, as

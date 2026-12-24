@@ -25,8 +25,11 @@ const net_out_bytes = 64 * 1024;
 /// `WebSocketMessageStream` frames messages. Both may be set, for
 /// WebSocket over TLS. Each layer's handshake runs in `attach_over`,
 /// before it returns, on either driver: what `Transport` points to must
-/// stay valid only until then.
+/// stay valid only until then, save `context`.
 pub const Transport = struct {
+    /// What `Options.on_session` is told with each event of the
+    /// connection's session, as `SessionEvent.context`.
+    context: ?*anyopaque = null,
     /// TLS 1.2 or 1.3, as its client (`std.crypto.tls.Client`, with a
     /// fix: see tls_client.zig). The std library has no TLS server.
     tls: ?Tls = null,

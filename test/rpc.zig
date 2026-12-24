@@ -2800,7 +2800,7 @@ test "metrics count no answers of a session torn down while its call runs" {
     defer b.close(io);
     var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
     d.reader = b.reader(io, &d.read_buffer);
-    vat.apply(.{ .open = d.session });
+    vat.apply(.{ .open = .{ .session = d.session } });
     var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
     peer.reader = a.reader(io, &peer.read_buffer);
     var minter: Minter = undefined;
@@ -6879,7 +6879,7 @@ test "a bootstrap client released before the actor applies its bootstrap" {
     try vat.init(testing.allocator, io, Pair.options);
     defer vat.deinit();
     const session = try vat.session_take(io);
-    vat.apply(.{ .open = session });
+    vat.apply(.{ .open = .{ .session = session } });
     const client = try vat.bootstrap(io, session);
     client.release(io);
     // The actor's batch, which the bootstrap came after, ends: it frees
@@ -12805,7 +12805,7 @@ test "returns parked while replies are held go on with answers full" {
     defer b.close(io);
     var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
     d.reader = b.reader(io, &d.read_buffer);
-    vat.apply(.{ .open = d.session });
+    vat.apply(.{ .open = .{ .session = d.session } });
     var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
     peer.reader = a.reader(io, &peer.read_buffer);
     var minter: Minter = undefined;
@@ -12870,7 +12870,7 @@ test "a half-closed peer ends once its parked frames are handled" {
     defer b.close(io);
     var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
     d.reader = b.reader(io, &d.read_buffer);
-    vat.apply(.{ .open = d.session });
+    vat.apply(.{ .open = .{ .session = d.session } });
     var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
     peer.reader = a.reader(io, &peer.read_buffer);
     var minter: Minter = undefined;
@@ -17681,7 +17681,7 @@ test "a slot an unparked Finish frees retries a session parked for one" {
     defer b.close(io);
     var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
     d.reader = b.reader(io, &d.read_buffer);
-    vat.apply(.{ .open = d.session });
+    vat.apply(.{ .open = .{ .session = d.session } });
     var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
     peer.reader = a.reader(io, &peer.read_buffer);
     var minter: Minter = undefined;
@@ -17725,7 +17725,7 @@ test "a slot an unparked Finish frees retries a session parked for one" {
     defer b2.close(io);
     var d2: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b2, .reader = undefined };
     d2.reader = b2.reader(io, &d2.read_buffer);
-    vat.apply(.{ .open = d2.session });
+    vat.apply(.{ .open = .{ .session = d2.session } });
     var peer2: Raw = .{ .node = undefined, .stream = a2, .reader = undefined, .session = d2.session };
     peer2.reader = a2.reader(io, &peer2.read_buffer);
     try send_provide(&peer2, io, 1, 0);
@@ -17986,7 +17986,7 @@ test "frames behind a call that parks again stay parked behind it" {
     defer b.close(io);
     var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
     d.reader = b.reader(io, &d.read_buffer);
-    vat.apply(.{ .open = d.session });
+    vat.apply(.{ .open = .{ .session = d.session } });
     var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
     peer.reader = a.reader(io, &peer.read_buffer);
     var minter: Minter = undefined;
@@ -18052,4 +18052,51 @@ test "frames behind a call that parks again stay parked behind it" {
         if (unread == 0 and s.answers_pending == 0 and s.parked.head == std.math.maxInt(u32)) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.CallsStalled;
+}
+
+/// Each event of a session carries the context it was attached with, the
+/// `open` too, which can come before `attach_over` returns the session.
+fn test_session_context(driver: Driver) !void {
+    const io = testing.io;
+    var events: SessionEvents = .{};
+    var options = Pair.options;
+    options.on_session = .{ .context = &events, .call = SessionEvents.record };
+    var node: Node = undefined;
+    var actors: Io.Group = .init;
+    var connections: Io.Group = .init;
+    try node.start(io, driver, options, &actors);
+    defer {
+        node.stop(io);
+        connections.cancel(io);
+        actors.cancel(io);
+        node.deinit();
+    }
+    var names = [2]u8{ 'a', 'b' };
+    var sessions: [2]u16 = undefined;
+    var peers: [2]Io.net.Stream = undefined;
+    for (&names, &sessions, &peers) |*name, *session, *peer| {
+        const a, const b = try loopback(io);
+        peer.* = a;
+        const transport: rpc.Transport = .{ .context = name };
+        session.* = switch (driver) {
+            .io => try rpc.IoDriver.attach_over(&node.vat, io, &connections, b, transport),
+            .uring => if (builtin.os.tag == .linux) try node.uring.attach_over(io, b, transport) else unreachable,
+            else => unreachable,
+        };
+    }
+    defer peers[1].close(io);
+    // The first peer goes: its session aborts and closes.
+    peers[0].close(io);
+    while ((try node.vat.metrics(io)).sessions_open > 1 or events.count < 4) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    for (events.events[0..events.count]) |e| {
+        const i: usize = if (e.session == sessions[0]) 0 else 1;
+        try testing.expectEqual(sessions[i], e.session);
+        try testing.expectEqual(@as(?*anyopaque, &names[i]), e.context);
+    }
+}
+
+test "a session's events carry the context it was attached with" {
+    for (drivers) |driver| try test_session_context(driver);
 }
