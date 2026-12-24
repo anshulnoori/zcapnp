@@ -772,19 +772,20 @@ fn queue_batch(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u1
     const outbox = &vat.sessions[session].outbox;
     while (c.write_count < Vat.write_batch_max) {
         if (c.outbox_closed) break;
-        var buffer: [1]u32 = undefined;
-        const n = outbox.getUncancelable(vat.io, &buffer, 0) catch {
+        // Takes all it can at once: each take locks the outbox.
+        const taken = c.write_entries[c.write_count..];
+        const n = outbox.getUncancelable(vat.io, taken, 0) catch {
             c.outbox_closed = true;
             break;
         };
         if (n == 0) break;
-        const entry = buffer[0];
-        const at = c.write_count;
-        c.write_entries[at] = entry;
         const records = driver.records[@as(usize, session) * Vat.write_batch_max ..];
-        const frame = vat.handle_frame(session, entry, &records[at]);
-        c.iovecs[at] = .{ .base = frame.ptr, .len = frame.len };
-        c.write_count += 1;
+        for (taken[0..n]) |entry| {
+            const at = c.write_count;
+            const frame = vat.handle_frame(session, entry, &records[at]);
+            c.iovecs[at] = .{ .base = frame.ptr, .len = frame.len };
+            c.write_count += 1;
+        }
     }
     if (c.write_failed) {
         if (c.layer) |layer| {
