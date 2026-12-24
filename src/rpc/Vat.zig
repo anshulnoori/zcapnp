@@ -624,6 +624,11 @@ pub const SlotStack = struct {
         stack.freed.broadcast(io);
     }
 
+    /// Whether a slot is free now: a hint, as a task may take or put one.
+    fn any(stack: *const SlotStack) bool {
+        return @as(u32, @truncate(stack.head.load(.acquire))) != none;
+    }
+
     fn pop(stack: *SlotStack) ?u32 {
         var head = stack.head.load(.seq_cst);
         while (true) {
@@ -2929,8 +2934,11 @@ fn run_tails_and_unparks(vat: *Vat) void {
     vat.send_due();
     vat.run_tails();
     // A slot may have freed, here or in a task that gave one back. Those
-    // that find none park again.
-    while (vat.slot_parked.pop()) |session| vat.unparks.add(session);
+    // that find none park again, so with none free, none is retried: each
+    // would cost every command a parse of its frame.
+    if (vat.slots_cached > 0 or vat.slots_free.any()) {
+        while (vat.slot_parked.pop()) |session| vat.unparks.add(session);
+    }
     // Each turn after the first is due to an answer that ended, a question
     // that settled or a stream call that ended in the turn before: each
     // ends a promise or frees a slot.
