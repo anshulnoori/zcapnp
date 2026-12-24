@@ -1656,7 +1656,8 @@ fn index_count(count: u64) u32 {
     return if (count < none) @intCast(count) else none;
 }
 
-/// Whether every table the options size has fewer entries than `none`.
+/// Whether every table the options size has fewer entries than `none`,
+/// and a slot fewer bytes.
 /// Each count is at most the largest sums here, which `init` sizes.
 fn options_fit(o: Options) bool {
     const slots: u64 = slots_count(o);
@@ -1664,6 +1665,7 @@ fn options_fit(o: Options) bool {
     const clients: u64 = clients_count(o);
     const records: u64 = records_limit(o);
     const largest = [_]u64{
+        @as(u64, o.message_bytes_max) + echo_room,
         answers_per_session_max(o),
         slots + 2 * @as(u64, probes_count(o)),
         slots + records + 1,

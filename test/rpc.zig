@@ -18262,4 +18262,11 @@ test "options_error names the rule options break, as init would" {
     try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
     var vat: rpc.Vat = undefined;
     try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, testing.io, o));
+    // A slot holds `message_bytes_max` and the echo's 16 bytes.
+    for ([_]u32{ 0xFFFF_FFF0, 0xFFFF_FFF8 }) |bytes| {
+        o = Pair.options;
+        o.message_bytes_max = bytes;
+        try testing.expectEqualStrings("the options need tables past u32 indexes", rpc.Vat.options_error(o).?);
+        try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, testing.io, o));
+    }
 }
