@@ -119,7 +119,10 @@ const CapabilityPointer = packed struct(u64) {
 /// The word before the elements of an `.inline_composite` list.
 const CompositeTag = packed struct(u64) {
     kind: PointerKind = .@"struct",
-    element_count: u30,
+    /// 29 bits, as C++'s `inlineCompositeListElementCount` reads it: it
+    /// ignores the bit above.
+    element_count: u29,
+    reserved: u1 = 0,
     data_words: u16,
     ptr_count: u16,
 };

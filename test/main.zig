@@ -1066,6 +1066,20 @@ test "canonicalize keeps data only an early list element has" {
     try testing.expectEqual(0xaa, std.mem.readInt(u64, rl.get_struct(0).data[8..16], .little));
 }
 
+// an inline-composite tag's element count is 29 bits, as C++ reads it: the
+// bit above is ignored.
+test "a composite tag's count ignores its top bit, as in C++" {
+    // Count 1 with bit 29 of the count field set, and one data word.
+    const tag = struct_ptr(0x2000_0001, 1, 0);
+    var words = [_]u64{ struct_ptr(0, 0, 1), list_ptr(0, 7, 1), tag, 42 };
+    const segs = [_][]const u8{std.mem.sliceAsBytes(&words)};
+    var mr = try capnp.MessageReader.init(&segs, .{});
+    const root = try mr.root().get_struct(null);
+    const list = try root.get_pointer(0).get_list(.inline_composite, null);
+    try testing.expectEqual(1, list.len);
+    try testing.expectEqual(42, std.mem.readInt(u64, list.get_struct(0).data[0..8], .little));
+}
+
 // a message holding a capability has no canonical form, as in C++.
 test "canonicalize refuses a capability" {
     var words = [_]u64{ struct_ptr(0, 0, 1), 3 };
