@@ -3879,6 +3879,9 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         try r.init(io, driver, options);
         defer r.deinit(io);
         r.impl.echo_mode = random.enumValue(@TypeOf(r.impl.echo_mode));
+        // The actor reads it after a peer's frame, which orders nothing
+        // for the thread sanitizer: the sync does.
+        _ = try r.raw.node.vat.sync(io);
         var f: Fuzzer = .{ .r = &r, .io = io, .random = random, .options = options };
         for (0..steps_per_run) |_| {
             f.step() catch break;
@@ -4444,20 +4447,21 @@ fn expect_freed_on_disconnect(io: Io, r: *RawMoreStuff) !void {
     while ((try vat.sync(io)).sessions > 0) try io.sleep(.fromMilliseconds(1), .awake);
     // A method the sync runs after starts no task the cancel below misses.
     r.impl.stopping.store(true, .release);
-    // Nothing waits on the gone peer any more: its questions failed.
+    _ = try vat.sync(io);
+    // The peer may have left a method's task waiting in a cycle of local
+    // calls, as `call_held` on its own answer, which C++ leaves running
+    // too: canceling ends it, as C++ drops a canceled call's promises.
+    r.impl.tasks.cancel(io);
+    // Nothing waits on the gone peer any more: its questions failed. Read
+    // once no task can drop a promise meanwhile.
     _ = try vat.sync(io);
     for (vat.promises) |*p| {
         const state = @atomicLoad(@TypeOf(p.state), &p.state, .acquire);
         if (state == .pending) try testing.expect(p.route != .question);
     }
-    // The peer may have left a method's task waiting in a cycle of local
-    // calls, as `call_held` on its own answer, which C++ leaves running
-    // too: canceling ends it, as C++ drops a canceled call's promises.
-    r.impl.tasks.cancel(io);
     // Only its bootstrap may stay, once the server lets go of what `hold`
     // gave it: last, since a `hold` that waited on a deferred call runs
     // once that call finishes.
-    _ = try vat.sync(io);
     r.impl.held.release(io);
     r.impl.held = .{};
     const u = try vat.sync(io);
