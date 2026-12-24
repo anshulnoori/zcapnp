@@ -6237,12 +6237,14 @@ fn test_idle_reader_holds_no_shared_slot(driver: Driver) !void {
     try io.sleep(.fromMilliseconds(20), .awake);
     // Shared slots: those in use hold messages, and none is a reader's.
     _ = try vat.sync(io);
-    const shared = vat.slots[0 .. vat.slots.len - vat.options.sessions_max];
+    const shared = vat.slots.len - vat.options.sessions_max;
     var in_use: usize = 0;
-    for (shared) |*slot| in_use += @intFromBool(slot.state != .free);
+    for (vat.slots) |*slot| {
+        in_use += @intFromBool(slot.reserve_of == std.math.maxInt(u16) and slot.state != .free);
+    }
     var reserves: usize = 0;
     for (vat.sessions) |*s| reserves += @intFromBool(s.reserve_free.load(.acquire));
-    try testing.expectEqual(shared.len - in_use, try free_slots(io, vat) - reserves);
+    try testing.expectEqual(shared - in_use, try free_slots(io, vat) - reserves);
     impl.hold = false;
     _ = try impl.finish_all(io);
     var reply = try raw.next_return(1);
@@ -12217,6 +12219,78 @@ fn test_unfinished_answers_leave_honest_peer_slots(driver: Driver) !void {
 
 test "a peer that never finishes leaves an honest peer slots for results" {
     for (drivers) |driver| try test_unfinished_answers_leave_honest_peer_slots(driver);
+}
+
+fn finish_all_task(impl: *DeferFoo, io: Io, done: *std.atomic.Value(bool)) void {
+    _ = impl.finish_all(io) catch {};
+    done.store(true, .release);
+}
+
+/// With as few slots as `init` allows, three peers each keep a few
+/// responses and make calls the server defers, which together hold every
+/// slot. The server's task then waits for a slot to write the results in,
+/// and the peers' `Finish`es free some: each session's reader must still
+/// have a slot to read them into, so a call does not keep the session's own.
+fn test_finishes_read_with_slots_held(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.sessions_max = 3;
+    options.slots_max = rpc.Vat.slots_min(options);
+    var impl: DeferFoo = .{ .hold = true };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    var others: [2]Raw = undefined;
+    for (&others) |*o| {
+        const a, const b = try loopback(io);
+        rpc.no_delay(a);
+        o.* = .{ .node = undefined, .stream = a, .reader = undefined, .session = undefined };
+        o.reader = a.reader(io, &o.read_buffer);
+        o.session = try raw.node.attach(io, &raw.connections, b);
+    }
+    defer for (&others) |*o| o.stream.close(io);
+    const peers = [3]*Raw{ &raw, &others[0], &others[1] };
+    var ids: [3]u32 = undefined;
+    var kept: [3][5]bool = @splat(@splat(false));
+    var frames: u64 = 0;
+    for (peers, 0..) |p, i| {
+        ids[i] = try p.bootstrap_export(io);
+        frames += 1;
+        for (1..5) |q| {
+            try p.send_bootstrap(io, @intCast(q));
+            frames += 1;
+            var reply = try p.next_return(@intCast(q));
+            defer reply.deinit();
+            const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+            kept[i][q] = ret.which() == .results;
+        }
+    }
+    for ([_]usize{ 0, 0, 1, 2 }, 1..) |i, n| {
+        try send_foo(peers[i], io, &minter, @intCast(100 + n), ids[i]);
+        frames += 1;
+        while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var done: std.atomic.Value(bool) = .init(false);
+    var finisher = try io.concurrent(finish_all_task, .{ &impl, io, &done });
+    defer finisher.await(io);
+    defer if (!done.load(.acquire)) for (peers) |p| p.stream.shutdown(io, .both) catch {};
+    for (peers, 0..) |p, i| for (1..5) |q| if (kept[i][q]) {
+        try p.send_finish(io, @intCast(q), true);
+        frames += 1;
+    };
+    for (0..2000) |_| {
+        const u = try vat.sync(io);
+        if (done.load(.acquire) and u.frames_received == frames) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.FinishesUnread;
+}
+
+test "peers' Finishes are read while their calls hold every slot" {
+    for (drivers) |driver| try test_finishes_read_with_slots_held(driver);
 }
 
 /// With as few slots as `init` allows, a peer whose every call waits on the

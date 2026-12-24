@@ -545,10 +545,10 @@ pub const SlotStack = struct {
         stack: *SlotStack,
         io: Io,
         reserve: *std.atomic.Value(bool),
-        index: u32,
+        index: *const std.atomic.Value(u32),
         ended: *const std.atomic.Value(bool),
     ) Io.Cancelable!?u32 {
-        if (reserve.swap(false, .acquire)) return index;
+        if (reserve.swap(false, .acquire)) return index.load(.monotonic);
         if (stack.pop()) |i| return i;
         try stack.mutex.lock(io);
         defer stack.mutex.unlock(io);
@@ -557,7 +557,7 @@ pub const SlotStack = struct {
         _ = stack.waiters.fetchAdd(1, .seq_cst);
         defer _ = stack.waiters.fetchSub(1, .monotonic);
         while (true) {
-            if (reserve.swap(false, .seq_cst)) return index;
+            if (reserve.swap(false, .seq_cst)) return index.load(.monotonic);
             if (stack.pop()) |i| return i;
             if (ended.load(.seq_cst)) return null;
             if (stack.closed) return null;
@@ -732,6 +732,8 @@ pub const Slot = struct {
     out_session: u16 = no_owner,
     /// It is a `Return` in `out_session`'s outbox: see `returns_unwritten`.
     out_return: bool = false,
+    /// The session whose own read slot it is, or none: see `reserve_move`.
+    reserve_of: u16 = no_owner,
 };
 
 /// Something that waits for a capability to resolve, routed like a call:
@@ -1064,6 +1066,9 @@ const Session = struct {
     /// It stays the session's while held, past a close, so a later session
     /// here gets it back once it is freed.
     reserve_free: std.atomic.Value(bool) = .init(true),
+    /// The index of that slot: see `reserve_move`. Read by a reader once it
+    /// cleared `reserve_free`.
+    reserve: std.atomic.Value(u32) = .init(none),
     /// See `Vat.session_usage`. Actor only.
     usage: SessionUsage = .{},
     /// The peer hung up while its reader waited for a slot: the reader
@@ -1687,7 +1692,12 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     vat.dropped = .init(try a.alloc(u32, clients_max));
     try vat.answers.ensureTotalCapacityContext(a, answers_max(options), vat.answer_ids());
     vat.sessions = try a.alloc(Session, options.sessions_max);
-    for (vat.sessions) |*s| try vat.init_session(a, s);
+    for (vat.sessions, 0..) |*s, i| {
+        try vat.init_session(a, s);
+        const reserve: u32 = @intCast(vat.slots.len - options.sessions_max + i);
+        s.reserve.store(reserve, .monotonic);
+        vat.slots[reserve].reserve_of = @intCast(i);
+    }
     vat.session_free = try free_list(u16, a, io, 0, options.sessions_max);
     vat.touched = try .init(a, options.sessions_max);
     vat.unparks = try .init(a, options.sessions_max);
@@ -1753,7 +1763,7 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     }
     vat.slots_free = .{ .below = try a.alloc(u32, count) };
     // Taken from the top, so slot 0 first. The last `sessions_max` are the
-    // sessions' read slots: see `read_slot_try`.
+    // sessions' first read slots: see `read_slot_try`.
     var i = count - o.sessions_max;
     while (i > 0) {
         i -= 1;
@@ -2389,8 +2399,7 @@ pub fn read_slot_free(vat: *Vat, io: Io, session: u16) ?u32 {
 /// peer hung up meanwhile: see `hung_up_starved`. Any task.
 pub fn read_slot_take(vat: *Vat, io: Io, session: u16) Io.Cancelable!?u32 {
     const s = &vat.sessions[session];
-    const reserve = vat.reserve_slot(session);
-    return vat.slots_free.take_or(io, &s.reserve_free, reserve, &s.slot_wait_ended);
+    return vat.slots_free.take_or(io, &s.reserve_free, &s.reserve, &s.slot_wait_ended);
 }
 
 /// A driver gives back a free slot it took to read into and did not use.
@@ -2399,27 +2408,41 @@ pub fn slot_give(vat: *Vat, io: Io, index: u32) void {
     vat.slots_free.put(io, index);
 }
 
-fn reserve_slot(vat: *const Vat, session: u16) u32 {
-    return @intCast(vat.slots.len - vat.options.sessions_max + session);
-}
-
 fn slot_reserved(vat: *const Vat, index: u32) bool {
-    return index >= vat.slots.len - vat.options.sessions_max;
+    return vat.slots[index].reserve_of != no_owner;
 }
 
 /// The session's own read slot, if it is free now. Any task.
 pub fn reserve_take(vat: *Vat, session: u16) ?u32 {
     const s = &vat.sessions[session];
     if (!s.reserve_free.swap(false, .acquire)) return null;
-    return vat.reserve_slot(session);
+    return s.reserve.load(.monotonic);
 }
 
 /// A session's read slot is free again: a reader waiting on it goes on.
 fn reserve_put(vat: *Vat, io: Io, index: u32) void {
-    const session: u16 = @intCast(index - (vat.slots.len - vat.options.sessions_max));
+    const session = vat.slots[index].reserve_of;
+    assert(vat.sessions[session].reserve.load(.monotonic) == index);
     const before = vat.sessions[session].reserve_free.swap(true, .seq_cst);
     assert(!before);
     vat.slots_free.wake(io);
+}
+
+/// A call read into `session`'s own read slot, `index`, holds it until it
+/// returns, while the session's reader may need a slot to read the frames
+/// that free others, such as `Finish`es, when every shared one is held:
+/// a free shared slot becomes the session's own instead, and `index` a
+/// shared one. False when none is free. Actor only.
+fn reserve_move(vat: *Vat, session: u16, index: u32) bool {
+    const s = &vat.sessions[session];
+    assert(vat.slots[index].reserve_of == session);
+    assert(s.reserve.load(.monotonic) == index);
+    const free = vat.try_take_big() orelse return false;
+    vat.slots[index].reserve_of = no_owner;
+    vat.slots[free].reserve_of = session;
+    s.reserve.store(free, .monotonic);
+    vat.reserve_put(vat.io, free);
+    return true;
 }
 
 /// Hands the slots the actor holds free to every task. Actor only, after
@@ -5650,8 +5673,8 @@ fn answer_ids(vat: *const Vat) AnswerContext {
     return .{ .seed = vat.ids.seed };
 }
 
-fn reject_overloaded(vat: *Vat, session: u16, id: u32) void {
-    const failure: Failure = .init(.overloaded, "too many calls in flight");
+fn reject_overloaded(vat: *Vat, session: u16, id: u32, reason: []const u8) void {
+    const failure: Failure = .init(.overloaded, reason);
     vat.queue_record(session, .{ .@"return" = .{
         .id = id,
         .result = .{ .failure = vat.record_failure(session, failure) },
@@ -5684,8 +5707,11 @@ fn handle_call(
     // Read before the answer starts, so that a bad pointer leaks nothing.
     const params = try call.get_params();
     if (vat.answers_full(session)) return vat.park(session, index);
+    if (vat.slots[index].reserve_of == session and !vat.reserve_move(session, index)) {
+        return vat.reject_overloaded(session, id, "no slot for the call");
+    }
     const p = (try vat.answer_start(session, id, elsewhere)) orelse
-        return vat.reject_overloaded(session, id);
+        return vat.reject_overloaded(session, id, "too many calls in flight");
     const slot = &vat.slots[index];
     // The answer holds one reference and the call another, until routed.
     vat.promise_ref(p);
@@ -5911,7 +5937,7 @@ fn handle_bootstrap(
     if (vat.answers_full(session)) return vat.park(session, frame);
     const id = b.get_question_id();
     const p = (try vat.answer_start(session, id, false)) orelse
-        return vat.reject_overloaded(session, id);
+        return vat.reject_overloaded(session, id, "too many calls in flight");
     vat.promises[p].route = .local;
     // One client for the vat's life, as in C++, so every peer's bootstrap
     // shares one export.
