@@ -271,6 +271,8 @@ fn emit_pipeline(g: *Generator, fields: capnp.List(Field).Reader) Error!void {
     try g.line("raw: capnp.rpc.Pipeline,", .{});
     for (0..fields.len()) |i| {
         const f = fields.get(@intCast(i));
+        // As C++: a union member may not be the one the results hold.
+        if (f.get_discriminant_value() != no_discriminant) continue;
         const cap = try g.snake_case(try f.get_name());
         if (f.which() == .group) {
             const path = try g.type_path(f.get_group().get_type_id());

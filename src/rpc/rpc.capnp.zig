@@ -430,54 +430,6 @@ pub const Message = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_unimplemented(self: @This()) _root.Message.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_abort(self: @This()) _root.Exception.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_call(self: @This()) _root.Call.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_return(self: @This()) _root.Return.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_finish(self: @This()) _root.Finish.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_resolve(self: @This()) _root.Resolve.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_release(self: @This()) _root.Release.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_bootstrap(self: @This()) _root.Bootstrap.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_provide(self: @This()) _root.Provide.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_accept(self: @This()) _root.Accept.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_join(self: @This()) _root.Join.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_disembargo(self: @This()) _root.Disembargo.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
     };
 };
 pub const Bootstrap = struct {
@@ -926,14 +878,6 @@ pub const Return = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_results(self: @This()) _root.Payload.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_exception(self: @This()) _root.Exception.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
     };
 };
 pub const Finish = struct {
@@ -1089,14 +1033,6 @@ pub const Resolve = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_cap(self: @This()) _root.CapDescriptor.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_exception(self: @This()) _root.Exception.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
     };
 };
 pub const Release = struct {
@@ -1565,10 +1501,6 @@ pub const MessageTarget = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_promised_answer(self: @This()) _root.PromisedAnswer.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
     };
 };
 pub const Payload = struct {
@@ -1778,14 +1710,6 @@ pub const CapDescriptor = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_receiver_answer(self: @This()) _root.PromisedAnswer.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
-
-        pub fn get_third_party_hosted(self: @This()) _root.ThirdPartyCapDescriptor.Pipeline {
-            return .{ .raw = self.raw.field(0) };
-        }
     };
 };
 pub const PromisedAnswer = struct {

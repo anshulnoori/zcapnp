@@ -1017,26 +1017,6 @@ pub const Node = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_struct(self: @This()) _root.Node.Struct.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_enum(self: @This()) _root.Node.Enum.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_interface(self: @This()) _root.Node.Interface.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_const(self: @This()) _root.Node.Const.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_annotation(self: @This()) _root.Node.Annotation.Pipeline {
-            return .{ .raw = self.raw };
-        }
     };
 };
 pub const Field = struct {
@@ -1363,14 +1343,6 @@ pub const Field = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_slot(self: @This()) _root.Field.Slot.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_group(self: @This()) _root.Field.Group.Pipeline {
-            return .{ .raw = self.raw };
-        }
 
         pub fn get_ordinal(self: @This()) _root.Field.Ordinal.Pipeline {
             return .{ .raw = self.raw };
@@ -2124,18 +2096,6 @@ pub const Type = struct {
 
         pub const Pipeline = struct {
             raw: capnp.rpc.Pipeline,
-
-            pub fn get_unconstrained(self: @This()) _root.Type.AnyPointer.Unconstrained.Pipeline {
-                return .{ .raw = self.raw };
-            }
-
-            pub fn get_parameter(self: @This()) _root.Type.AnyPointer.Parameter.Pipeline {
-                return .{ .raw = self.raw };
-            }
-
-            pub fn get_implicit_method_parameter(self: @This()) _root.Type.AnyPointer.ImplicitMethodParameter.Pipeline {
-                return .{ .raw = self.raw };
-            }
         };
     };
     pub const Which = enum(u16) {
@@ -2340,26 +2300,6 @@ pub const Type = struct {
 
     pub const Pipeline = struct {
         raw: capnp.rpc.Pipeline,
-
-        pub fn get_list(self: @This()) _root.Type.List.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_enum(self: @This()) _root.Type.Enum.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_struct(self: @This()) _root.Type.Struct.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_interface(self: @This()) _root.Type.Interface.Pipeline {
-            return .{ .raw = self.raw };
-        }
-
-        pub fn get_any_pointer(self: @This()) _root.Type.AnyPointer.Pipeline {
-            return .{ .raw = self.raw };
-        }
     };
 };
 pub const Brand = struct {
@@ -2509,10 +2449,6 @@ pub const Brand = struct {
 
         pub const Pipeline = struct {
             raw: capnp.rpc.Pipeline,
-
-            pub fn get_type(self: @This()) _root.Type.Pipeline {
-                return .{ .raw = self.raw.field(0) };
-            }
         };
     };
 
@@ -3220,10 +3156,6 @@ pub const CodeGeneratorRequest = struct {
 
                 pub const Pipeline = struct {
                     raw: capnp.rpc.Pipeline,
-
-                    pub fn get_member(self: @This()) _root.CodeGeneratorRequest.RequestedFile.FileSourceInfo.Identifier.Member.Pipeline {
-                        return .{ .raw = self.raw };
-                    }
                 };
             };
 

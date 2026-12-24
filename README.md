@@ -102,10 +102,12 @@ them; a missing method is a compile error unless `impl` declares
 `Server.of` does not see the others. The RPC API is `capnp.rpc`.
 Capability fields read and write as clients: a getter lends the message's
 reference, and a setter takes one of its own, so the caller still releases
-the client it set. `vat.local_client(io, server)` makes a client for a
-server in this program. Every results struct has a `Pipeline` for calls on
-capabilities it will hold. A call that fails ends `wait` with
-`error.Failed`, and `promise.failure().?.reason()` gives the peer's reason.
+the client it set. `rpc.local(Interface, vat, io, impl)` makes a client for
+a server in this program, as `vat.local_client(io, server)` does untyped.
+Every results struct has a `Pipeline` for calls on capabilities it will
+hold; as in C++, it has none for union members. A call that fails ends
+`wait` with `error.Failed`, and `promise.failure().?.reason()` gives the
+peer's reason.
 A method sets its own with `return call.fail(.init(.failed, "no such key"))`.
 
 ```zig
