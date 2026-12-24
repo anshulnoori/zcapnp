@@ -13492,13 +13492,17 @@ const HoldFoo = struct {
     held: [16]rpc.Deferred(TestInterface.Methods.foo) = undefined,
     count: u32 = 0,
     mutex: Io.Mutex = .init,
+    /// The next call holds the actor until `unstall`, and sets `stalled`.
     stall: std.atomic.Value(bool) = .init(false),
+    stalled: std.atomic.Value(bool) = .init(false),
+    unstall: std.atomic.Value(bool) = .init(false),
 
     pub const partial = true;
 
     pub fn foo(self: *HoldFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         if (self.stall.swap(false, .acq_rel)) {
-            testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            self.stalled.store(true, .release);
+            while (!self.unstall.load(.acquire)) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
             return;
         }
         self.mutex.lockUncancelable(testing.io);
@@ -13538,8 +13542,8 @@ const HoldActor = struct {
 /// A std.Io reader that waits on a small read window is woken once the
 /// window grows: its frames are not left unread for want of the wake at
 /// the end of a half the actor counts against the larger window. The first
-/// frame it read holds the actor, so a reader woken only by that take
-/// looks again before the actor takes the rest.
+/// frame it read holds the actor, and that take ends no half, so only the
+/// wake when the window grows lets the reader read the rest meanwhile.
 fn test_reader_woken_when_window_grows(driver: Driver) !void {
     const io = testing.io;
     var foo: HoldFoo = .{};
@@ -13580,8 +13584,19 @@ fn test_reader_woken_when_window_grows(driver: Driver) !void {
     while ((try vat.sync(io)).deferred > calls - 2) try io.sleep(.fromMilliseconds(1), .awake);
     while ((try vat.metrics(io)).queued_messages > 0) try io.sleep(.fromMilliseconds(1), .awake);
     try testing.expectEqual(4, s.window.load(.acquire));
+    // One more frame taken ends the half: the next is 2.
+    var release: capnp.MessageBuilder = try .init(testing.allocator);
+    defer release.deinit();
+    (try (try release.init_root(rpc.wire.Message)).init_release()).set_id(5);
+    try raw.send_message(io, &release);
+    const before: u64 = 2 + calls + 1;
+    while ((try vat.session_usage(io, raw.session)).messages_in < before) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(2, s.gate.half_left);
     // The actor waits in another session's `open` while the reader reads
     // a window of frames and waits.
+    defer foo.unstall.store(true, .release);
     hold.armed.store(true, .release);
     const other, const vat_end = try loopback(io);
     defer other.close(io);
@@ -13589,15 +13604,22 @@ fn test_reader_woken_when_window_grows(driver: Driver) !void {
     while (!hold.entered.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
     foo.stall.store(true, .release);
     try send_foo(&raw, io, &minter, calls + 1, target);
-    var release: capnp.MessageBuilder = try .init(testing.allocator);
-    defer release.deinit();
-    (try (try release.init_root(rpc.wire.Message)).init_release()).set_id(5);
     for (0..7) |_| try raw.send_message(io, &release);
     while (!s.gate.waiting.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
-    try testing.expectEqual(4, s.gate.posted.load(.acquire) -% s.gate.taken.load(.acquire));
+    const posted = s.gate.posted.load(.acquire);
+    try testing.expectEqual(4, posted -% s.gate.taken.load(.acquire));
+    // The hook ends the calls left, so the window grows, then the actor
+    // takes the stalling call: the reader reads on while it waits. Their
+    // `Return`s, unwritten a while, may keep the window below 8 then.
     hold.go.store(true, .release);
+    while (!foo.stalled.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    for (0..2000) |_| {
+        if (s.gate.posted.load(.acquire) != posted) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.ReaderNotWoken;
+    foo.unstall.store(true, .release);
     try raw.send_bootstrap(io, calls + 2);
-    const frames: u64 = 2 + calls + 8 + 1;
+    const frames: u64 = before + 8 + 1;
     for (0..2000) |_| {
         if ((try vat.session_usage(io, raw.session)).messages_in == frames) break;
         try io.sleep(.fromMilliseconds(1), .awake);
