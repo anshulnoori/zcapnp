@@ -1151,6 +1151,8 @@ const Session = struct {
     /// overwritten first: see `reject_overloaded`.
     refused: [refused_max]Refused = @splat(.{}),
     refused_next: u8 = 0,
+    /// Entries of `refused` that name a call.
+    refused_count: u8 = 0,
     /// The first parked frame waits for a free slot, not an answer: see
     /// `send_unimplemented`.
     parked_for_slot: bool = false,
@@ -1991,6 +1993,7 @@ fn reset_session(s: *Session) void {
     s.input_ended = false;
     s.refused = @splat(.{});
     s.refused_next = 0;
+    s.refused_count = 0;
     assert(s.parked.is_empty());
     assert(!s.parked_for_slot);
     assert(!s.gate.paused.load(.monotonic));
@@ -2123,17 +2126,20 @@ fn writes_held(vat: *const Vat, s: *const Session) bool {
 /// room left under `unwritten_cap`, and none once that is gone: frames read
 /// before it stopped wait in `parked`. Once there is room again, they go
 /// first.
-fn writes_changed(vat: *Vat, s: *Session) void {
+inline fn writes_changed(vat: *Vat, s: *Session) void {
     // A driver that reads on the actor has no window, and asks
-    // `read_allowed`: only a session held, let go or parked needs a look.
-    if (vat.touch_enabled and s.slots_unwritten + s.answers_pending < vat.unwritten_limit and
-        !s.gate.paused.load(.monotonic) and s.parked.is_empty()) return;
+    // `read_allowed`: only a session held, let go or parked needs a look,
+    // and for a std.Io reader, one whose window moved.
+    const used = s.slots_unwritten + s.answers_pending;
+    if (used < vat.unwritten_limit and !s.gate.paused.load(.monotonic) and
+        s.parked.is_empty() and (vat.touch_enabled or s.window.load(.monotonic) ==
+        @min(vat.window_max.load(.monotonic), vat.unwritten_limit - used))) return;
     vat.writes_moved(s);
 }
 
 /// What `writes_changed` describes, for a session that may be held, let go
 /// or parked.
-fn writes_moved(vat: *Vat, s: *Session) void {
+noinline fn writes_moved(vat: *Vat, s: *Session) void {
     if (s.state != .open) return;
     const used = s.slots_unwritten + s.answers_pending;
     const cap = vat.unwritten_limit;
@@ -5749,7 +5755,7 @@ pub fn receive(vat: *Vat, session: u16, index: u32) void {
 }
 
 /// Handles the frame in slot `index`, which holds a reference.
-fn receive_frame(vat: *Vat, session: u16, index: u32) void {
+inline fn receive_frame(vat: *Vat, session: u16, index: u32) void {
     const slot = &vat.slots[index];
     const frame = framing.parse_frame(slot.bytes, slot.segments, vat.options.reader) catch {
         return vat.abort_session(session, .init(.failed, "malformed message frame"));
@@ -5927,6 +5933,7 @@ fn reject_overloaded(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Ref
     // once, as `rpc.c++` does: only the id's latest call counts.
     vat.refusal_forget(session, id);
     const s = &vat.sessions[session];
+    if (s.refused[s.refused_next].reason == null) s.refused_count += 1;
     s.refused[s.refused_next] = .{ .id = id, .reason = why, .elsewhere = elsewhere };
     s.refused_next = (s.refused_next + 1) % refused_max;
     vat.queue_record(session, .{ .@"return" = .{
@@ -5941,6 +5948,7 @@ fn reject_overloaded(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Ref
 
 /// The refusal of the peer's call `id`, if the session remembers one.
 fn refusal(vat: *Vat, session: u16, id: u32) ?*Refused {
+    if (vat.sessions[session].refused_count == 0) return null;
     for (&vat.sessions[session].refused) |*r| {
         if (r.reason != null and r.id == id) return r;
     }
@@ -5949,10 +5957,16 @@ fn refusal(vat: *Vat, session: u16, id: u32) ?*Refused {
 
 /// Forgets the refusal of the peer's call `id`, whose id is in use again
 /// or was finished.
-fn refusal_forget(vat: *Vat, session: u16, id: u32) void {
-    for (&vat.sessions[session].refused) |*r| {
-        if (r.reason != null and r.id == id) r.* = .{};
+inline fn refusal_forget(vat: *Vat, session: u16, id: u32) void {
+    const s = &vat.sessions[session];
+    if (s.refused_count == 0) return;
+    for (&s.refused) |*r| {
+        if (r.reason != null and r.id == id) {
+            r.* = .{};
+            s.refused_count -= 1;
+        }
     }
+    assert(s.refused_count <= refused_max);
 }
 
 /// Refuses call `id` for want of a slot, unless its id is in use, which

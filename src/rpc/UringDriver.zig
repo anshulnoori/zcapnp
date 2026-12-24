@@ -547,7 +547,7 @@ fn mark(driver: *UringDriver, session: u16) void {
 
 /// Marks the connections the vat touched, and the starved ones once a slot
 /// may be free.
-fn mark_touched_and_starved(driver: *UringDriver) void {
+inline fn mark_touched_and_starved(driver: *UringDriver) void {
     const vat = driver.vat;
     while (vat.touched_pop()) |session| driver.mark(session);
     if (driver.starved_count == 0) return;
