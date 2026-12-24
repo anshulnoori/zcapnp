@@ -6362,7 +6362,7 @@ fn test_idle_reader_holds_no_shared_slot(driver: Driver) !void {
         in_use += @intFromBool(slot.reserve_of == std.math.maxInt(u16) and slot.state != .free);
     }
     var reserves: usize = 0;
-    for (vat.sessions) |*s| reserves += @intFromBool(s.reserve_free.load(.acquire));
+    for (vat.sessions) |*s| reserves += @intFromBool(s.reserve.load(.acquire) != std.math.maxInt(u32));
     try testing.expectEqual(shared - in_use, try free_slots(io, vat) - reserves);
     impl.hold = false;
     _ = try impl.finish_all(io);
@@ -7366,7 +7366,7 @@ fn free_slots(io: Io, vat: *rpc.Vat) !usize {
     while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     var free = taken.items.len + vat.slots_cached;
     for (taken.items) |s| vat.slots_free.put(io, s);
-    for (vat.sessions) |*s| free += @intFromBool(s.reserve_free.load(.acquire));
+    for (vat.sessions) |*s| free += @intFromBool(s.reserve.load(.acquire) != std.math.maxInt(u32));
     return free;
 }
 
@@ -17867,8 +17867,7 @@ const DeferEchoes = struct {
 /// A reader of `SlotStack.take_or` in a task of its own, with its own
 /// reserve, as a std.Io session's reader waits for a slot.
 const SlotReader = struct {
-    reserve: std.atomic.Value(bool) = .init(false),
-    index: std.atomic.Value(u32) = .init(100),
+    reserve: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
     ended: std.atomic.Value(bool) = .init(false),
     r: rpc.Vat.SlotStack.Reader = .{},
     /// The slot it took, `null_got` for none, or `waiting`.
@@ -17878,7 +17877,7 @@ const SlotReader = struct {
     const null_got = std.math.maxInt(u32) - 2;
 
     fn run(p: *SlotReader, st: *rpc.Vat.SlotStack, io: Io) void {
-        const got = st.take_or(io, &p.reserve, &p.index, &p.ended, &p.r) catch return;
+        const got = st.take_or(io, &p.reserve, &p.ended, &p.r) catch return;
         p.got.store(got orelse null_got, .release);
     }
 
@@ -17927,7 +17926,7 @@ test "a reader woken for a slot that leaves with its own passes the wake on" {
     try second.wait_queued(&st, io);
     // The first reader's own slot frees with no wake of its own yet: the
     // put wakes it, and it takes its own, leaving slot 5 to the second.
-    first.reserve.store(true, .seq_cst);
+    first.reserve.store(100, .seq_cst);
     st.put(io, 5);
     try testing.expectEqual(100, try first.wait_got(io));
     try testing.expectEqual(5, try second.wait_got(io));
@@ -17960,7 +17959,7 @@ test "a session's own slot wakes its reader, not the first waiting" {
     defer b.cancel(io);
     try second.wait_queued(&st, io);
     // As `reserve_put` frees the second reader's own slot.
-    second.reserve.store(true, .seq_cst);
+    second.reserve.store(100, .seq_cst);
     st.wake(io, &second.r);
     try testing.expectEqual(100, try second.wait_got(io));
     try testing.expectEqual(SlotReader.waiting, first.got.load(.acquire));
