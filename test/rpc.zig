@@ -12246,6 +12246,47 @@ test "a peer that never finishes leaves an honest peer slots for results" {
     for (drivers) |driver| try test_unfinished_answers_leave_honest_peer_slots(driver);
 }
 
+/// Two peers keep responses without `Finish`ing them: past each one's own
+/// `calls_max` they share `answers_shared_max`, and once the first took
+/// the pool, the second's call past its own is answered `overloaded`.
+fn test_shared_answers_across_sessions(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.calls_max = 2;
+    options.answers_shared_max = 3;
+    var impl: DeferFoo = .{ .hold = false };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const first = raw.stream;
+    defer if (raw.stream.socket.handle != first.socket.handle) first.close(io);
+    // Its own two, and the pool's three.
+    for (0..5) |question| {
+        try raw.send_bootstrap(io, @intCast(question));
+        var reply = try raw.next_return(@intCast(question));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+    }
+    try raw.connect(io);
+    for (0..3) |question| {
+        try raw.send_bootstrap(io, @intCast(question));
+        var reply = try raw.next_return(@intCast(question));
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        if (question < 2) {
+            try testing.expectEqual(rpc.wire.Return.Which.results, ret.which());
+        } else {
+            try testing.expectEqual(rpc.wire.Return.Which.exception, ret.which());
+            try testing.expectEqual(.overloaded, (try ret.get_exception()).get_type());
+        }
+    }
+}
+
+test "sessions share the answers past their own" {
+    for (drivers) |driver| try test_shared_answers_across_sessions(driver);
+}
+
 fn finish_all_task(impl: *DeferFoo, io: Io, done: *std.atomic.Value(bool)) void {
     _ = impl.finish_all(io) catch {};
     done.store(true, .release);
