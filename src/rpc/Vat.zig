@@ -2991,10 +2991,11 @@ fn unpark(vat: *Vat, session: u16) void {
         vat.slot_unref(index);
     }
     vat.touch(s);
-    if (s.state == .open and s.parked.is_empty() and !vat.writes_held(s)) {
-        s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
-        if (s.input_ended) vat.end_session(session, .init(.disconnected, "disconnected"));
-    }
+    if (s.state != .open or !s.parked.is_empty()) return;
+    // Nothing is left to read: the abort waits behind the replies. Their
+    // writes would only resume a reader that has ended.
+    if (s.input_ended) return vat.end_session(session, .init(.disconnected, "disconnected"));
+    if (!vat.writes_held(s)) s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
 }
 
 /// The first parked frame of `session` no longer waits for a slot.

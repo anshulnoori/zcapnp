@@ -12211,11 +12211,11 @@ const HandDriver = struct {
         d.step(io);
     }
 
-    /// Writes every queued frame to the peer.
-    fn write(d: *HandDriver, io: Io, hold: bool) !void {
+    /// Writes up to `max` queued frames to the peer.
+    fn write(d: *HandDriver, io: Io, hold: bool, max: usize) !void {
         const outbox = &d.vat.sessions[d.session].outbox;
         var handles: [rpc.Vat.write_batch_max]u32 = undefined;
-        const n = outbox.getUncancelable(io, &handles, 0) catch 0;
+        const n = outbox.getUncancelable(io, handles[0..@min(max, handles.len)], 0) catch 0;
         var record: rpc.Vat.RecordBuffer = .{};
         var buffer: [4096]u8 = undefined;
         var w = d.stream.writer(io, &buffer);
@@ -12274,7 +12274,7 @@ test "returns parked while replies are held go on with answers full" {
     defer minter.deinit();
     try peer.send_bootstrap(io, 0);
     try d.read(io);
-    try d.write(io, false);
+    try d.write(io, false, 64);
     const target = try peer.return_export(0);
     try peer.send_finish(io, 0, false);
     try d.read(io);
@@ -12290,7 +12290,7 @@ test "returns parked while replies are held go on with answers full" {
         try d.read(io);
         // Each method sends its call back. The last is written, and the
         // writer has not yet reported it.
-        try d.write(io, question == calls);
+        try d.write(io, question == calls, 64);
     }
     const s = &vat.sessions[d.session];
     try testing.expectEqual(calls, s.questions);
@@ -12304,10 +12304,70 @@ test "returns parked while replies are held go on with answers full" {
     // The calls end once their tasks have the returns.
     for (0..2000) |_| {
         d.step(io);
-        try d.write(io, false);
+        try d.write(io, false, 64);
         if (s.answers_pending == 0) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.CallsStalled;
+}
+
+// A peer half-closes while a call waits behind replies held unwritten, here
+// unimplemented echoes, and none of its calls is in flight. Its call goes
+// once a reply is written, and its own reply fills the replies again: the
+// session ends then, as nothing is left to read.
+test "a half-closed peer ends once its parked frames are handled" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    defer impl.deinit();
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    options.bootstrap = rpc.Server.of(MoreStuff, &impl);
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, options);
+    defer vat.deinit();
+    impl.vat = &vat;
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    defer b.close(io);
+    var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
+    d.reader = b.reader(io, &d.read_buffer);
+    vat.apply(.{ .open = d.session });
+    var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
+    peer.reader = a.reader(io, &peer.read_buffer);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    try peer.send_bootstrap(io, 0);
+    try d.read(io);
+    try d.write(io, false, 64);
+    const target = try peer.return_export(0);
+    try peer.send_finish(io, 0, false);
+    try d.read(io);
+    const s = &vat.sessions[d.session];
+    var echoes: u32 = 0;
+    while (s.parked.head == std.math.maxInt(u32)) : (echoes += 1) {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
+        provide.set_question_id(echoes + 1);
+        (try provide.init_target()).set_imported_cap(target);
+        try peer.send_message(io, &msg);
+        try d.read(io);
+    }
+    // The last provide parked; a call parks behind it.
+    try peer.send_call(io, &minter, .{
+        .question = 1,
+        .target = target,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_null.id,
+    });
+    try d.read(io);
+    vat.apply(.{ .read_ended = d.session });
+    d.step(io);
+    try testing.expectEqual(0, s.answers_pending);
+    // One reply at a time, as a peer that reads slowly takes them.
+    for (0..echoes + 2) |_| try d.write(io, false, 1);
+    try testing.expect(s.state != .open);
 }
 
 /// A client with many calls waiting for a question, which drops each
