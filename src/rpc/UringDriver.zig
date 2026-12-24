@@ -725,7 +725,7 @@ fn queue_read(driver: *UringDriver, ring: *IoUring, c: *Connection, session: u16
                 c.watching = true;
                 return;
             }
-            break :slot vat.try_take_big() orelse {
+            break :slot vat.slot_try_take() orelse {
                 c.starved = true; // Retried next turn.
                 return;
             };

@@ -6153,7 +6153,7 @@ fn test_starved_peer_reads_and_is_refused(driver: Driver) !void {
     }
     var taken: std.ArrayList(u32) = .empty;
     defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     defer for (taken.items) |s| vat.slots_free.put(io, s);
     const b = try r.second(io);
     defer r.second_end(io, b);
@@ -6191,7 +6191,7 @@ fn test_frames_after_one_read_with_no_slot(driver: Driver) !void {
     }
     var taken: std.ArrayList(u32) = .empty;
     defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     defer for (taken.items) |s| vat.slots_free.put(io, s);
     const b = try r.second(io);
     defer r.second_end(io, b);
@@ -7244,7 +7244,7 @@ test "a peer cannot lift another peer's embargo" {
 fn free_slots(io: Io, vat: *rpc.Vat) !usize {
     var taken: std.ArrayList(u32) = .empty;
     defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     var free = taken.items.len + vat.slots_cached;
     for (taken.items) |s| vat.slots_free.put(io, s);
     for (vat.sessions) |*s| free += @intFromBool(s.reserve_free.load(.acquire));
@@ -7318,7 +7318,7 @@ fn test_unimplemented_waits_for_slot(driver: Driver) !void {
     }
     var taken: std.ArrayList(u32) = .empty;
     defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     var msg: capnp.MessageBuilder = try .init(testing.allocator);
     defer msg.deinit();
     const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
@@ -9053,7 +9053,7 @@ test "a failed io_uring write ends its session with every slot held" {
         held.deinit(testing.allocator);
     }
     // Requests not sent hold their slots: the driver can arm no read.
-    while (vat.slots_free.try_take(io)) |slot| {
+    while (vat.slots_free.try_take()) |slot| {
         vat.slots_free.put(io, slot);
         try held.append(testing.allocator, try vat.request_start(io, local, 0, 0));
     }
@@ -9356,7 +9356,7 @@ fn test_hang_up_while_starved(driver: Driver) !void {
     }
     var taken: std.ArrayList(u32) = .empty;
     defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     // At most one slot is left, the session's own: the reader waits for one
     // to read the second of these into, or both.
     try send_foo(&raw, io, &minter, 3, target);
@@ -9405,7 +9405,7 @@ fn test_shutdown_while_starved(driver: Driver) !void {
     }
     var taken: std.ArrayList(u32) = .empty;
     defer taken.deinit(testing.allocator);
-    while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+    while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     const own = vat.reserve_take(raw.session);
     try testing.expect(own != null);
     try send_foo(&raw, io, &minter, 1, target);
@@ -10279,7 +10279,7 @@ test "a request started outside a server method waits for a slot" {
     // The actor spills the slots it holds at the end of each batch.
     for (0..2) |_| {
         _ = try vat.sync(io);
-        while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+        while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     }
     var started = try io.concurrent(start_foo, .{ io, client });
     try io.sleep(.fromMilliseconds(20), .awake);
@@ -15922,7 +15922,7 @@ fn test_ws_waits_for_a_slot(driver: Driver) !void {
     // The actor spills the slots it holds at the end of each turn.
     for (0..2) |_| {
         _ = try vat.sync(io);
-        while (vat.slots_free.try_take(io)) |s| try taken.append(testing.allocator, s);
+        while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
     }
     try peer.send(io, true, .binary, bytes.written());
     // The vat reads the message and finds no slot for it.

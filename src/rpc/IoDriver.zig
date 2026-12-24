@@ -271,7 +271,7 @@ fn read_held(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!bool {
 /// watches the connection as `read_held` does: a peer that hangs up then
 /// ends the session, and null comes back (see `Vat.slot_wait_end`).
 fn read_slot(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!?u32 {
-    if (vat.read_slot_free(io, session)) |slot| return slot;
+    if (vat.read_slot_poll(session)) |slot| return slot;
     var watch = io.concurrent(watch_end, .{ vat, io, session, link, true }) catch {
         return vat.read_slot_take(io, session);
     };

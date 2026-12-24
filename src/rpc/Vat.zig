@@ -625,8 +625,7 @@ pub const SlotStack = struct {
     }
 
     /// A free slot if one is free now.
-    pub fn try_take(stack: *SlotStack, io: Io) ?u32 {
-        _ = io;
+    pub fn try_take(stack: *SlotStack) ?u32 {
         return stack.pop();
     }
 
@@ -2344,7 +2343,7 @@ fn count_metrics(vat: *Vat, barrier: *Snapshot(Metrics)) void {
         while (at != none) : (at = vat.promises[at].route.question.next) {
             m.questions_in_flight += @intFromBool(!vat.promises[at].route.question.returned);
         }
-        vat.records_reclaim(s);
+        records_reclaim(s);
         m.queued_bytes += s.usage.queued_bytes;
         m.queued_messages += s.usage.queued_messages;
         if (s.usage.queued_bytes > m.busiest_queued_bytes) {
@@ -2360,7 +2359,7 @@ fn count_metrics(vat: *Vat, barrier: *Snapshot(Metrics)) void {
 
 fn count_session_usage(vat: *Vat, barrier: *Snapshot(SessionUsage)) void {
     const s = &vat.sessions[barrier.session];
-    vat.records_reclaim(s);
+    records_reclaim(s);
     barrier.value = s.usage;
     barrier.event.set(vat.io);
 }
@@ -2436,17 +2435,13 @@ fn count_usage(vat: *Vat, barrier: *Sync) void {
 // ---------------------------------------------------------------------------
 // Slots
 
-fn take_big(vat: *Vat, io: Io) Error!u32 {
-    return vat.slots_free.take(io);
-}
-
-/// A free big slot if one is free now. Actor only.
-pub fn try_take_big(vat: *Vat) ?u32 {
+/// A free slot if one is free now. Actor only.
+pub fn slot_try_take(vat: *Vat) ?u32 {
     if (vat.slots_cached > 0) {
         vat.slots_cached -= 1;
         return vat.slots_cache[vat.slots_cached];
     }
-    return vat.slots_free.try_take(vat.io);
+    return vat.slots_free.try_take();
 }
 
 /// A slot for a driver to read a frame of `session` into, if one is free
@@ -2454,13 +2449,13 @@ pub fn try_take_big(vat: *Vat) ?u32 {
 /// none the vat's other sessions could send from, else the vat's free
 /// slots. Actor only.
 pub fn read_slot_try(vat: *Vat, session: u16) ?u32 {
-    return vat.reserve_take(session) orelse vat.try_take_big();
+    return vat.reserve_take(session) orelse vat.slot_try_take();
 }
 
 /// A slot to read a frame of `session` into, if one is free now, as
 /// `read_slot_take` takes. Any task.
-pub fn read_slot_free(vat: *Vat, io: Io, session: u16) ?u32 {
-    return vat.reserve_take(session) orelse vat.slots_free.try_take(io);
+pub fn read_slot_poll(vat: *Vat, session: u16) ?u32 {
+    return vat.reserve_take(session) orelse vat.slots_free.try_take();
 }
 
 /// Waits for a slot to read a frame of `session` into: the session's own
@@ -2507,7 +2502,7 @@ fn reserve_move(vat: *Vat, session: u16, index: u32) bool {
     const s = &vat.sessions[session];
     assert(vat.slots[index].reserve_of == session);
     assert(s.reserve.load(.monotonic) == index);
-    const free = vat.try_take_big() orelse return false;
+    const free = vat.slot_try_take() orelse return false;
     vat.slots[index].reserve_of = no_owner;
     vat.slots[free].reserve_of = session;
     s.reserve.store(free, .monotonic);
@@ -2515,8 +2510,8 @@ fn reserve_move(vat: *Vat, session: u16, index: u32) bool {
     return true;
 }
 
-/// Hands the slots the actor holds free to every task. Actor only, after
-/// each batch of commands.
+/// Hands the slots and promises the actor holds free (`promises_spill`)
+/// to every task. Actor only, after each batch of commands.
 pub fn slots_spill(vat: *Vat) void {
     vat.promises_spill();
     if (vat.slots_cached == 0) return;
@@ -2750,7 +2745,7 @@ fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
         .record => |record| blk: {
             // Records put and not yet done with fit the pool.
             assert(s.records_put -% s.records_done.load(.acquire) < s.records.len);
-            const at = vat.record_take(s, record);
+            const at = record_take(s, record);
             s.records_order[s.records_put % s.records_order.len] = at;
             s.records_put +%= 1;
             break :blk @intCast(vat.slots.len + at);
@@ -2818,7 +2813,7 @@ pub fn records_written(vat: *Vat, session: u16, handles: []const u32) u32 {
 /// what it is doing, so no handler sees its session end midway.
 fn queue_record(vat: *Vat, session: u16, record: Record) void {
     const s = &vat.sessions[session];
-    if (!vat.record_admitted(session)) return vat.reason_free(s, record.failure());
+    if (!vat.record_admitted(session)) return reason_free(s, record.failure());
     _ = vat.outbox_put(s, .{ .record = record });
 }
 
@@ -2834,15 +2829,15 @@ fn queue_record_ordered(vat: *Vat, session: u16, record: Record) void {
 /// Queues an admitted record at the end of a session's `waiting`.
 fn waiting_record_push(vat: *Vat, s: *Session, record: Record) void {
     assert(record.failure() == null);
-    const at = vat.record_take(s, record);
+    const at = record_take(s, record);
     s.waiting_next[at] = none;
     s.waiting_records_count += 1;
     vat.waiting_push(s, @intCast(vat.slots.len + at));
 }
 
 /// A free place in the session's record pool, holding `record`.
-fn record_take(vat: *Vat, s: *Session, record: Record) u32 {
-    vat.records_reclaim(s);
+fn record_take(s: *Session, record: Record) u32 {
+    records_reclaim(s);
     assert(s.records_free_count > 0);
     s.records_free_count -= 1;
     const at = s.records_free[s.records_free_count];
@@ -2857,12 +2852,12 @@ fn record_give_back(s: *Session, at: u32) void {
 }
 
 /// Takes back the records the driver is done with, and their reasons.
-fn records_reclaim(vat: *Vat, s: *Session) void {
+fn records_reclaim(s: *Session) void {
     const done = s.records_done.load(.acquire);
     while (s.records_reclaimed != done) {
         const at = s.records_order[s.records_reclaimed % s.records_order.len];
         unqueue(s, s.records[at].frame_bytes(s.reasons));
-        vat.reason_free(s, s.records[at].failure());
+        reason_free(s, s.records[at].failure());
         record_give_back(s, at);
         s.records_reclaimed +%= 1;
     }
@@ -2872,7 +2867,7 @@ fn records_reclaim(vat: *Vat, s: *Session) void {
 /// in a free place of the session's `reasons` if there is one.
 fn record_failure(vat: *Vat, session: u16, failure: Failure) RecordFailure {
     const s = &vat.sessions[session];
-    vat.records_reclaim(s);
+    records_reclaim(s);
     if (s.reasons_free_count == 0) return .{ .kind = failure.kind };
     s.reasons_free_count -= 1;
     const at = s.reasons_free[s.reasons_free_count];
@@ -2880,8 +2875,7 @@ fn record_failure(vat: *Vat, session: u16, failure: Failure) RecordFailure {
     return .{ .kind = failure.kind, .reason = at };
 }
 
-fn reason_free(vat: *Vat, s: *Session, failure: ?RecordFailure) void {
-    _ = vat;
+fn reason_free(s: *Session, failure: ?RecordFailure) void {
     const f = failure orelse return;
     if (f.reason == reason_none) return;
     assert(s.reasons_free_count < s.reasons_free.len);
@@ -4260,9 +4254,9 @@ pub fn request_start(
     if (vat.closed.load(.acquire)) return error.Closed;
     // Only the actor running the method frees slots.
     const slot = if (vat.in_method())
-        vat.try_take_big() orelse return error.Overloaded
+        vat.slot_try_take() orelse return error.Overloaded
     else
-        try vat.take_big(io);
+        try vat.slots_free.take(io);
     const request: RawRequest = .{ .vat = vat, .slot = slot };
     try request_init(request, io, target, interface_id, method_id);
     return request;
@@ -4432,7 +4426,7 @@ pub const CallContext = struct {
         if (target.is_null()) return error.NullCapability;
         // A client of another vat names none of this vat's nodes.
         if (target.vat != vat) return error.InvalidCapability;
-        const index = vat.try_take_big() orelse return error.Overloaded;
+        const index = vat.slot_try_take() orelse return error.Overloaded;
         const request: RawRequest = .{ .vat = vat, .slot = index, .actor = true };
         try request_init(request, vat.io, target, interface_id, method_id);
         return request;
@@ -4585,7 +4579,7 @@ pub const RawDeferred = struct {
 /// waiting. Returns the results' content pointer.
 fn return_content(vat: *Vat, slot: *u32, io: ?Io) Error!layout.PointerBuilder {
     if (slot.* == none) {
-        const index = if (io) |i| try vat.take_big(i) else vat.try_take_big() orelse
+        const index = if (io) |i| try vat.slots_free.take(i) else vat.slot_try_take() orelse
             return error.Overloaded;
         vat.slot_build(index);
         slot.* = index;
@@ -5237,7 +5231,7 @@ fn write_target(b: wire.MessageTarget.Builder, target: WireTarget) layout.Error!
 /// Copies a call read from one peer into a new message for another. The
 /// caller releases the old one.
 fn reencode_call(vat: *Vat, index: u32) ?u32 {
-    const fresh = vat.try_take_big() orelse {
+    const fresh = vat.slot_try_take() orelse {
         vat.fail_call(index, .init(.overloaded, "no message slot to forward a call"));
         return null;
     };
@@ -5434,7 +5428,7 @@ fn write_return(vat: *Vat, session: u16, index: u32, id: u32, no_finish_needed: 
 /// from one peer go to another in a message built here.
 fn reencode_result(vat: *Vat, index: u32) bool {
     const p = &vat.promises[index];
-    const fresh = vat.try_take_big() orelse return false;
+    const fresh = vat.slot_try_take() orelse return false;
     vat.slot_build(fresh);
     vat.copy_results(p.result, fresh) catch {
         vat.slot_unref(fresh);
@@ -5661,7 +5655,7 @@ fn handle(vat: *Vat, session: u16, index: u32) (Error || Violation)!void {
 /// until one frees, and the frames after it wait behind it.
 fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reader) void {
     const s = &vat.sessions[session];
-    const fresh = vat.try_take_big() orelse {
+    const fresh = vat.slot_try_take() orelse {
         assert(s.parked.is_empty());
         assert(!s.parked_for_slot);
         s.parked_for_slot = true;
@@ -6020,7 +6014,7 @@ fn handle_bootstrap(
         vat.bootstrap_client = vat.client_new(.{ .local = server }) orelse
             return vat.complete(p, none, .init(.overloaded, "no client for bootstrap"));
     }
-    const index = vat.try_take_big() orelse
+    const index = vat.slot_try_take() orelse
         return vat.complete(p, none, .init(.overloaded, "no slot for bootstrap"));
     vat.slot_build(index);
     vat.write_bootstrap(index) catch |err| {
