@@ -3833,35 +3833,40 @@ fn test_pipelines_resolved_to_each_other(driver: Driver) !void {
 /// the peer reads nothing, so the vat's tight tables run out mid-message
 /// and its unwritten messages pile up. The vat must never panic or hang: after each run it
 /// still answers a `Bootstrap`, or it aborted, and once the connection
-/// ends it holds nothing for it.
+/// ends it holds nothing for it. Some runs share the vat's slots and
+/// answers with a second peer that holds them.
 fn test_fuzz(driver: Driver) !void {
-    try fuzz(driver, 0, fuzz_runs);
+    try fuzz(driver, 0, fuzz_runs, false);
+    try fuzz(driver, 0, fuzz_hog_runs, true);
 }
 
 const fuzz_runs = 200;
+const fuzz_hog_runs = 50;
 
 // A peer's `Finish` for a forwarded question that took its results from a
 // tail call: sending the calls waiting for a question failed that tail
 // call, which completed the question before `handle_finish` did.
 test "fuzz: a Finish whose question a waiting call completes" {
-    for (drivers) |driver| try fuzz(driver, 2114865358325099852, 1);
+    for (drivers) |driver| try fuzz(driver, 2114865358325099852, 1, false);
 }
 
 // The same through a free: completing a forwarded question the peer
 // finished drops its last reference, its `Finish` sends the calls waiting
 // for a question, and the tail call it took its results from fails there.
 test "fuzz: a waiting tail call that fails while its question is freed" {
-    for (drivers) |driver| try fuzz(driver, 13820561307658911383, 1);
+    for (drivers) |driver| try fuzz(driver, 13820561307658911383, 1, false);
 }
 
 // The peer resolves the capability `call_held` calls to that call's own
 // answer, then leaves: the method's task waits in a local cycle, and an
 // earlier call's task starts it while the server's tasks are canceled.
 test "fuzz: a call_held on its own answer after its peer left" {
-    for (drivers) |driver| try fuzz(driver, 9473328278554642647, 1);
+    for (drivers) |driver| try fuzz(driver, 9473328278554642647, 1, false);
 }
 
-fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
+/// With `hog`, a second peer holds the results of bootstraps it never
+/// finishes, in slots as few as `init` allows.
+fn fuzz(driver: Driver, seed_first: u64, runs: u64, hog: bool) !void {
     const io = testing.io;
     const steps_per_run = 64;
     for (seed_first..seed_first + runs) |seed| {
@@ -3875,6 +3880,8 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         // Up to 64, so one message can carry many more new imports than
         // the vat's table holds, each of which it releases.
         options.caps_per_message_max = 4 + random.uintLessThan(u16, 61);
+        // Drawn after the rest, so runs without it keep their seeds.
+        if (hog) options.slots_max = rpc.Vat.slots_min(options) + random.uintLessThan(u32, 4);
         var r: RawMoreStuff = undefined;
         try r.init(io, driver, options);
         defer r.deinit(io);
@@ -3883,13 +3890,34 @@ fn fuzz(driver: Driver, seed_first: u64, runs: u64) !void {
         // for the thread sanitizer: the sync does.
         _ = try r.raw.node.vat.sync(io);
         var f: Fuzzer = .{ .r = &r, .io = io, .random = random, .options = options };
+        var second: ?*Raw = null;
+        defer if (second) |b| r.second_end(io, b);
+        if (hog) {
+            const b = try r.second(io);
+            second = b;
+            f.others = 1;
+            // Fewer than its calls in flight, so the vat keeps the peer.
+            const held = 1 + random.uintLessThan(u32, options.calls_max - 1);
+            for (0..held) |q| try b.send_bootstrap(io, @intCast(q));
+            // `settle` counts the vat's frames: the second peer's are in.
+            const want = r.raw.frames_sent + held;
+            for (0..10_000) |_| {
+                if ((try r.raw.node.vat.sync(io)).frames_received >= want) break;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.HoldingPeerNotRead;
+            r.raw.frames_sent = want;
+        }
         for (0..steps_per_run) |_| {
             f.step() catch break;
             if (f.closed) break;
         }
         if (!f.closed) f.sync() catch {};
+        if (second) |b| {
+            r.second_end(io, b);
+            second = null;
+        }
         expect_freed_on_disconnect(io, &r) catch |err| {
-            std.debug.print("fuzz seed {d} on {t}\n", .{ seed, driver });
+            std.debug.print("fuzz seed {d} on {t}, hog {}\n", .{ seed, driver, hog });
             return err;
         };
     }
@@ -3900,6 +3928,8 @@ const Fuzzer = struct {
     io: Io,
     random: std.Random,
     options: rpc.Options,
+    /// Sessions of other peers, which outlive this one's.
+    others: u32 = 0,
     /// Questions this peer asked and has not finished.
     asked: Ids = .{},
     /// Questions the vat asked this peer that it has not answered.
@@ -4365,7 +4395,7 @@ const Fuzzer = struct {
         var still: u32 = 0;
         for (0..settle_rounds_max) |_| {
             const u = try vat.sync(f.io);
-            if (u.sessions == 0) return true;
+            if (u.sessions == f.others) return true;
             if (u.parked == 0 and u.frames_received == f.r.raw.frames_sent) {
                 f.settled_bytes = f.r.raw.bytes_sent;
                 return true;
