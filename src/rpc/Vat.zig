@@ -1714,20 +1714,27 @@ fn outbox_count(vat: *const Vat) u32 {
 /// Bytes of the segment table before a built message's one segment.
 const header_room = 8;
 
+/// The first rule of `Options` that `o` breaks, or null.
+fn options_broken(o: Options) ?[]const u8 {
+    if (o.message_bytes_max < 16 * 1024 or o.message_bytes_max % word_bytes != 0) {
+        return "message_bytes_max must be at least 16 KiB and a multiple of 8";
+    }
+    if (o.sessions_max == 0 or o.sessions_max >= orphan_owner) return "sessions_max out of range";
+    if (o.calls_max == 0) return "calls_max must be positive";
+    if (o.caps_max == 0) return "caps_max must be positive";
+    // A bootstrap's results carry one.
+    if (o.caps_per_message_max == 0) return "caps_per_message_max must be positive";
+    if (slots_count(o) < slots_min(o)) return "slots_max is below slots_min(options)";
+    return null;
+}
+
 /// Initializes the vat in place. Everything it will use is allocated here,
 /// from `gpa`, and freed by `deinit`; nothing is allocated later. Fails
 /// with `OutOfMemory` for options that need more than `u32` indexes name.
 pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error!void {
     // Checked in every build mode: a vat with `calls_max = 0` would accept
     // calls it can never answer.
-    const valid = options.message_bytes_max >= 16 * 1024 and
-        options.message_bytes_max % word_bytes == 0 and
-        options.sessions_max > 0 and options.sessions_max < orphan_owner and
-        options.calls_max > 0 and options.caps_max > 0 and
-        // A bootstrap's results carry one.
-        options.caps_per_message_max > 0 and
-        slots_count(options) >= slots_min(options);
-    if (!valid) @panic("rpc.Options out of range: see Vat.Options");
+    if (options_broken(options)) |rule| std.debug.panic("rpc.Options out of range: {s}", .{rule});
     if (!options_fit(options)) return error.OutOfMemory;
     vat.* = .{
         .allocator = gpa,
