@@ -6945,6 +6945,16 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     assert(s.embargoes == 0);
 }
 
+/// The inbox closed at shutdown, so the `.closed` of each std.Io connection
+/// still running finds it closed: the sessions they ended close now, for
+/// the session hook. Actor only.
+pub fn close_ended_sessions(vat: *Vat) void {
+    for (vat.sessions, 0..) |*s, i| {
+        assert(s.state != .open);
+        if (s.state == .closed) vat.session_event(.{ .session = @intCast(i), .event = .close });
+    }
+}
+
 fn free_session(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state == .open) vat.teardown(session, .init(.disconnected, "connection closed"));

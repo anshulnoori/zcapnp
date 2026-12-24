@@ -48,6 +48,7 @@ pub fn run(vat: *Vat) Io.Cancelable!void {
         const n = got catch |err| switch (err) {
             // After the close, nothing posts to `later`: one pass drains it.
             error.Closed => {
+                vat.close_ended_sessions();
                 vat.apply_later();
                 assert(vat.later_count == 0);
                 // The drain can complete promises: wake their waiters.

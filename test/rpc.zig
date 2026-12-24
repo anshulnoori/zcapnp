@@ -2744,6 +2744,34 @@ test "metrics and the session hook follow a session" {
     }
 }
 
+/// A vat shuts down with a peer still connected: the session hook is told
+/// the session closed, on every driver, as a hook that frees what it made
+/// at `open` needs.
+fn test_hook_close_at_shutdown(driver: Driver) !void {
+    const io = testing.io;
+    var events: SessionEvents = .{};
+    var options = Pair.options;
+    options.on_session = .{ .context = &events, .call = SessionEvents.record };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, null, options);
+    try raw.send_bootstrap(io, 0);
+    var reply = try raw.next_return(0);
+    reply.deinit();
+    if (builtin.os.tag == .linux and driver == .uring) {
+        raw.node.uring.shutdown(io);
+    } else rpc.IoDriver.shutdown(&raw.node.vat, io);
+    try raw.actors.await(io);
+    raw.deinit(io);
+    try testing.expectEqual(3, events.count);
+    try events.expect(0, .open, .local);
+    try events.expect(1, .abort, .local);
+    try events.expect(2, .close, .local);
+}
+
+test "the session hook is told a session closed at shutdown" {
+    for (drivers) |driver| try test_hook_close_at_shutdown(driver);
+}
+
 test "metrics count no answers of a session torn down while its call runs" {
     // A peer aborts while its call runs, and keeps its end of the connection
     // open, so the session is torn down but its driver has not freed it.
