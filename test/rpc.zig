@@ -13943,20 +13943,6 @@ test "a session's records go back once each across their counters' wrap" {
     for (drivers) |driver| try test_records_wrap(driver);
 }
 
-// Options whose tables would need more entries than `u32` indexes name
-// fail `init`, where they tripped an assertion, undefined in fast builds.
-test "options too large for the vat's indexes fail init" {
-    const io = testing.io;
-    const too_large = [_]rpc.Options{
-        .{ .sessions_max = 58831, .calls_max = 10429 },
-        .{ .sessions_max = 1, .calls_max = 65535, .caps_per_message_max = 65535 },
-    };
-    for (too_large) |options| {
-        var vat: rpc.Vat = undefined;
-        try testing.expectError(error.OutOfMemory, vat.init(testing.allocator, io, options));
-    }
-}
-
 /// Answers `foo` with a copy of results built in another message, or,
 /// for `i` 124, defers it.
 const CopyingFoo = struct {
@@ -14357,7 +14343,8 @@ test "local_server from a method on an unresolved promise fails Overloaded" {
 }
 
 // Kills R05: options too large for `u32` indexes fail `init` before it
-// allocates, not because an allocation of hundreds of GiB fails.
+// allocates, not because an allocation of hundreds of GiB fails. They
+// tripped an assertion once, undefined in fast builds.
 test "options too large fail init before any allocation" {
     const io = testing.io;
     const too_large = [_]rpc.Options{
