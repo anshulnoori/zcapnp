@@ -3143,12 +3143,9 @@ fn run_aborts(vat: *Vat) void {
         const s = &vat.sessions[session];
         const failure = s.abort orelse continue;
         s.abort = null;
+        // Its teardown closes the outbox, so the writer ends even when the
+        // driver reads no more.
         vat.abort_session(session, failure);
-        // The driver reads no more, so nothing else would end its writer.
-        if (s.input_ended) {
-            s.outbox.close(vat.io);
-            vat.touch(s);
-        }
     }
 }
 
