@@ -1425,8 +1425,6 @@ probes: []Probe,
 probe_free: Io.Queue(u32),
 /// Probes `local_server` holds: see `probes_count`.
 probes_local: std.atomic.Value(u32) = .init(0),
-segments_buffer: [][]const u8,
-caps_buffer: []Client,
 bytes_buffer: []align(std.heap.page_size_min) u8,
 clients: []ClientEntry,
 client_free: Io.Queue(u32),
@@ -1787,8 +1785,6 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
         .slots_free = undefined,
         .probes = &.{},
         .probe_free = undefined,
-        .segments_buffer = &.{},
-        .caps_buffer = &.{},
         .bytes_buffer = &.{},
         .clients = &.{},
         .client_free = undefined,
@@ -1892,16 +1888,16 @@ fn init_slots(vat: *Vat, a: Allocator) Allocator.Error!void {
     vat.bytes_buffer = try buffer_alloc(@as(usize, count) * slot_size(o));
     errdefer buffer_free(vat.bytes_buffer);
     vat.slots = try a.alloc(Slot, count);
-    vat.segments_buffer = try a.alloc([]const u8, @as(usize, count) * segments_per_frame_max);
-    vat.caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
+    const segments_buffer = try a.alloc([]const u8, @as(usize, count) * segments_per_frame_max);
+    const caps_buffer = try a.alloc(Client, @as(usize, count) * o.caps_per_message_max);
     for (vat.slots, 0..) |*slot, i| {
         const message = slot_size(o);
         const caps = o.caps_per_message_max;
         const segments = segments_per_frame_max;
         slot.* = .{
             .bytes = @alignCast(vat.bytes_buffer[i * message ..][0..message]),
-            .caps = .{ .clients = vat.caps_buffer[i * caps ..][0..caps], .vat = vat },
-            .segments = vat.segments_buffer[i * segments ..][0..segments],
+            .caps = .{ .clients = caps_buffer[i * caps ..][0..caps], .vat = vat },
+            .segments = segments_buffer[i * segments ..][0..segments],
         };
     }
     vat.slots_free = .{ .below = try a.alloc(u32, count) };
