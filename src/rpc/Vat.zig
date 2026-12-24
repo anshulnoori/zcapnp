@@ -3034,17 +3034,18 @@ fn run_tails_and_unparks(vat: *Vat) void {
     vat.servers_redeliver();
     vat.send_due();
     vat.run_tails();
-    // A slot may have freed, here or in a task that gave one back. All wait
-    // for one, so they go oldest first while one is free: the first that
-    // finds none parks again, last. Each retry costs a parse of its frame.
-    for (0..vat.slot_parked.count) |_| {
-        if (!vat.slot_any()) break;
-        vat.unpark(vat.slot_parked.pop().?);
-    }
     // Each turn after the first is due to an answer that ended, a question
     // that settled or a stream call that ended in the turn before: each
     // ends a promise or frees a slot.
     for (0..vat.promises.len + vat.slots.len + 1) |_| {
+        // A slot may have freed, in the turn before or in a task that gave
+        // one back. All wait for one, so they go oldest first while one is
+        // free: the first that finds none parks again, last. Each retry
+        // costs a parse of its frame.
+        for (0..vat.slot_parked.count) |_| {
+            if (!vat.slot_any()) break;
+            vat.unpark(vat.slot_parked.pop().?);
+        }
         if (vat.unparks.count == 0 and vat.due.count == 0 and vat.servers_due == none) return;
         while (vat.unparks.pop()) |session| vat.unpark(session);
         vat.servers_redeliver();

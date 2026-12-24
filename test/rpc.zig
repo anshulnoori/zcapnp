@@ -17663,3 +17663,92 @@ fn test_tail_call_in_teardown(driver: Driver) !void {
 test "a tail call a teardown starts runs before the command ends" {
     for (drivers) |driver| try test_tail_call_in_teardown(driver);
 }
+
+test "a slot an unparked Finish frees retries a session parked for one" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    defer impl.deinit();
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    options.bootstrap = rpc.Server.of(MoreStuff, &impl);
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, options);
+    defer vat.deinit();
+    impl.vat = &vat;
+    // Session C's replies are written, but their reports are held back.
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    defer b.close(io);
+    var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
+    d.reader = b.reader(io, &d.read_buffer);
+    vat.apply(.{ .open = d.session });
+    var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
+    peer.reader = a.reader(io, &peer.read_buffer);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    try peer.send_bootstrap(io, 0);
+    try d.read(io);
+    try d.write(io, false, 64);
+    const target = try peer.return_export(0);
+    try peer.send_finish(io, 0, false);
+    try d.read(io);
+    const s = &vat.sessions[d.session];
+    for (1..options.calls_max + 1) |question| {
+        try peer.send_call(io, &minter, .{
+            .question = @intCast(question),
+            .target = target,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        try d.read(io);
+    }
+    var q: u32 = 100;
+    while (s.slots_unwritten + s.answers_pending < vat.unwritten_limit) : (q += 1) {
+        try send_provide(&peer, io, q, target);
+        try d.read(io);
+    }
+    try d.write(io, true, options.calls_max);
+    // C's Finish of question 1, whose result holds a slot, parks.
+    try peer.send_finish(io, 1, false);
+    try d.read(io);
+    try testing.expect(s.parked.head != std.math.maxInt(u32));
+    // Other peers' answers hold every other slot.
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    defer for (taken.items) |i| vat.slots_free.put(io, i);
+    while (vat.slots_free.try_take()) |i| try taken.append(testing.allocator, i);
+    // Session A's unimplemented message parks for a slot.
+    const a2, const b2 = try loopback(io);
+    defer a2.close(io);
+    defer b2.close(io);
+    var d2: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b2, .reader = undefined };
+    d2.reader = b2.reader(io, &d2.read_buffer);
+    vat.apply(.{ .open = d2.session });
+    var peer2: Raw = .{ .node = undefined, .stream = a2, .reader = undefined, .session = d2.session };
+    peer2.reader = a2.reader(io, &peer2.read_buffer);
+    try send_provide(&peer2, io, 1, 0);
+    try d2.read(io);
+    const s2 = &vat.sessions[d2.session];
+    try testing.expect(s2.parked.head != std.math.maxInt(u32));
+    // Only the report of Return 1 arrives: C goes on, and its Finish frees
+    // the slot in the same command, which A then takes.
+    vat.apply(d.held[0]);
+    d.step(io);
+    try testing.expect(s2.parked.head == std.math.maxInt(u32));
+    for (d.held[1..d.held_count]) |c| vat.apply(c);
+    d.held_count = 0;
+    d.step(io);
+}
+
+/// Sends a `Provide`, which the vat answers as unimplemented.
+fn send_provide(peer: *Raw, io: Io, question: u32, target: u32) !void {
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const provide = try (try msg.init_root(rpc.wire.Message)).init_provide();
+    provide.set_question_id(question);
+    (try provide.init_target()).set_imported_cap(target);
+    try peer.send_message(io, &msg);
+}
