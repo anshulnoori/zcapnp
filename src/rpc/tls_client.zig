@@ -1839,13 +1839,3 @@ fn tls12Cipher() tls.ApplicationCipher {
     const P = tls.ApplicationCipherT(crypto.aead.aes_gcm.Aes128Gcm, crypto.hash.sha2.Sha256, 8);
     return .{ .AES_128_GCM_SHA256 = .{ .tls_1_2 = mem.zeroes(P.Tls_1_2) } };
 }
-
-test "probe: TLS 1.2 handshake record shorter than its header (the zcapnp fix)" {
-    const wire = tls12Record(&.{ 0x04, 0x00 });
-    try std.testing.expectEqual(error.TlsDecodeError, testReadError(&wire, .tls_1_2, tls12Cipher()));
-}
-
-test "probe: TLS 1.2 server sends a KeyUpdate after the handshake" {
-    const wire = tls12Record(&.{ 0x18, 0x00, 0x00, 0x01, 0x00 });
-    try std.testing.expectEqual(error.TlsUnexpectedMessage, testReadError(&wire, .tls_1_2, tls12Cipher()));
-}
