@@ -42,12 +42,15 @@ for f in test/compile_fail/*.zig; do
 done
 
 # A std.Io connection's reader and writer share std's TLS client, which a
-# peer's KeyUpdate rewrites: ThreadSanitizer sees any race between them.
+# peer's KeyUpdate rewrites: ThreadSanitizer sees any race between them. It
+# also runs the fuzz tests, whose messages drive the actor, the drivers and
+# method tasks at once.
 # Where zig cannot find the host's libc, as in Nix's sandbox, TSAN_FLAGS
 # names a glibc target and its dynamic linker.
 if [ "$(uname -s)" = Linux ]; then
   # shellcheck disable=SC2086
-  timeout 600 zig test -fsanitize-thread ${TSAN_FLAGS:-} --test-filter "KeyUpdate" --dep capnp --dep test_schema \
+  timeout 600 zig test -fsanitize-thread ${TSAN_FLAGS:-} --test-filter "KeyUpdate" --test-filter "fuzz: " \
+    --dep capnp --dep test_schema \
     -Mroot=test/rpc.zig --dep capnp -Mtest_schema=test/gen/test.capnp.zig -Mcapnp=src/capnp.zig
 fi
 
