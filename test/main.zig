@@ -1437,3 +1437,49 @@ test "inherited methods of one name are served apart, and the client names them 
         try testing.expectEqual(7, (try (try promise.wait(io)).results()).get_n());
     }
 }
+
+/// Serves both `release` methods `Tenancy` inherits with one generic method,
+/// which is a method, not the release hook.
+const TenancyImpl = struct {
+    loans: u8 = 0,
+
+    pub fn release(self: *TenancyImpl, call: anytype) rpc.Error!void {
+        const results = try call.results();
+        if (@TypeOf(call).Method == gaps.Lease.Methods.release) {
+            results.set_n(1);
+        } else {
+            self.loans += 1;
+        }
+    }
+};
+
+test "a generic release serves each inherited release method" {
+    const io = testing.io;
+    var vat: rpc.Vat = undefined;
+    try vat.init(gpa, io, .{});
+    defer vat.deinit();
+    var actor = try io.concurrent(rpc.IoDriver.run, .{&vat});
+    defer {
+        rpc.IoDriver.shutdown(&vat, io);
+        actor.await(io) catch {};
+    }
+
+    var impl: TenancyImpl = .{};
+    const tenancy = try vat.local_client(io, rpc.Server.of(gaps.Tenancy, &impl));
+    {
+        var request = try gaps.Lease.Client.release(.{ .raw = tenancy }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        try testing.expectEqual(1, (try (try promise.wait(io)).results()).get_n());
+    }
+    {
+        var request = try gaps.Loan.Client.release(.{ .raw = tenancy }, io);
+        defer request.deinit(io);
+        var promise = try request.send(io);
+        defer promise.deinit(io);
+        _ = try promise.wait(io);
+    }
+    tenancy.release(io);
+    try testing.expectEqual(1, impl.loans);
+}

@@ -189,17 +189,18 @@ pub const Server = struct {
         comptime check_impl(Interface, Impl);
         const vtable = comptime &VTable{
             .dispatch = S.dispatch,
-            .release = if (has_release_hook(Impl)) S.release else null,
+            .release = if (has_release_hook(Interface, Impl)) S.release else null,
         };
         return .{ .ptr = impl, .vtable = vtable };
     }
 };
 
 /// A `release` that takes only the impl is the hook, and one that takes a
-/// `Call` is a method. Any other is a compile error, as is a hook that does
+/// `Call`, or a generic one where `Interface` has a `release` method, is a
+/// method. Any other is a compile error, as is a hook that does
 /// not take the impl by pointer and return `void`: a hook on a copy, one
 /// that takes more, or one that returns an error, would go unnoticed.
-fn has_release_hook(comptime Impl: type) bool {
+fn has_release_hook(comptime Interface: type, comptime Impl: type) bool {
     if (!@hasDecl(Impl, "release")) return false;
     const info = @typeInfo(@TypeOf(Impl.release));
     if (info != .@"fn") return false;
@@ -210,6 +211,9 @@ fn has_release_hook(comptime Impl: type) bool {
             if (@typeInfo(P) == .@"struct" and @hasDecl(P, "Method") and P == Call(P.Method)) {
                 return false;
             }
+        } else if (has_method(Interface, "release")) {
+            // A generic method serving each `release` the interface has.
+            return false;
         }
     }
     if (params.len != 1) @compileError(message);
@@ -218,6 +222,14 @@ fn has_release_hook(comptime Impl: type) bool {
     if (Self != *Impl and Self != *const Impl and Self != Impl) return false;
     if (Self == Impl or info.@"fn".return_type != void) @compileError(message);
     return true;
+}
+
+/// Whether `Interface` has or inherits a method named `name`.
+fn has_method(comptime Interface: type, comptime name: []const u8) bool {
+    for (interfaces_of(Interface)) |I| for (I.methods) |M| {
+        if (std.mem.eql(u8, M.name, name)) return true;
+    };
+    return false;
 }
 
 /// Whether `M` is a `-> stream` method: capnpc-zig marks those.
