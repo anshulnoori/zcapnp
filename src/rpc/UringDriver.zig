@@ -405,7 +405,9 @@ pub fn run(driver: *UringDriver) !void {
         // poster then writes the eventfd. Commands that came meanwhile are
         // applied on the next turn instead of waiting.
         driver.sleeping.store(true, .seq_cst);
-        if (busy or driver.vat.inbox_pending()) {
+        // A closed inbox is pending until the next turn's look stops the
+        // driver.
+        if (busy or (!driver.stopping and driver.vat.inbox_pending())) {
             driver.sleeping.store(false, .monotonic);
             try driver.enter(ring, .submit);
         } else {
@@ -586,32 +588,31 @@ fn all_free(driver: *UringDriver) bool {
     return true;
 }
 
-/// Applies every command waiting in the inbox, without blocking.
+/// Applies one batch of the commands waiting in the inbox, without
+/// blocking, as the std.Io actor does: the loop steps the connections and
+/// wakes waiting tasks between batches, and does not sleep while commands
+/// wait.
 fn apply_commands(driver: *UringDriver) void {
     const vat = driver.vat;
     var batch: [64]Vat.Command = undefined;
-    while (true) {
-        const n = vat.inbox.getUncancelable(vat.io, &batch, 0) catch {
-            // After the close, nothing posts to `later`: one pass drains it.
-            vat.apply_later();
-            assert(vat.later_count == 0);
-            driver.stop();
-            return;
-        };
-        if (n == 0) {
-            vat.apply_later();
-            return vat.drain_dropped();
+    const n = vat.inbox.getUncancelable(vat.io, &batch, 0) catch {
+        // After the close, nothing posts to `later`: one pass drains it.
+        vat.apply_later();
+        assert(vat.later_count == 0);
+        driver.stop();
+        return;
+    };
+    for (batch[0..n]) |command| {
+        if (command == .open) {
+            const c = &driver.connections[command.open];
+            assert(c.state == .free);
+            c.state = .open;
+            driver.mark(command.open);
         }
-        for (batch[0..n]) |command| {
-            if (command == .open) {
-                const c = &driver.connections[command.open];
-                assert(c.state == .free);
-                c.state = .open;
-                driver.mark(command.open);
-            }
-            vat.apply(command);
-        }
+        vat.apply(command);
     }
+    vat.apply_later();
+    vat.drain_dropped();
 }
 
 /// The inbox closed: ends every connection.

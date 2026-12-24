@@ -2099,15 +2099,16 @@ fn writes_moved(vat: *Vat, s: *Session) void {
     }
 }
 
-/// Whether commands wait in the inbox or in `later`, for a driver about
-/// to sleep. Taking the inbox's lock orders this look against every post.
-/// Only the actor closes the inbox, so a close needs no wake.
+/// Whether commands wait in the inbox or in `later`, or the inbox closed,
+/// for a driver about to sleep. Taking the inbox's lock orders this look
+/// against every post. Only the actor closes the inbox, so a close needs
+/// no wake: the driver looks again instead.
 pub fn inbox_pending(vat: *Vat) bool {
     if (vat.later_count > 0) return true;
     const q = &vat.inbox.type_erased;
     q.mutex.lockUncancelable(vat.io);
     defer q.mutex.unlock(vat.io);
-    return q.len > 0 or q.putters.first != null;
+    return q.len > 0 or q.putters.first != null or q.closed;
 }
 
 /// Applies one command. Actor only.
