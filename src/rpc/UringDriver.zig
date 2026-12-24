@@ -971,10 +971,10 @@ fn polled(driver: *UringDriver, c: *Connection, session: u16, res: i32) void {
     if (res < 0 or c.state != .open) return;
     if (driver.vat.read_allowed(session)) {
         // Still without a slot, the connection may wait for one forever:
-        // see `Vat.hung_up_starved`.
+        // the session ends now, as `Vat.slot_wait_end` has it.
         if (!c.starved) return;
         c.hung_up = true;
-        return driver.vat.apply(.{ .hung_up_starved = session });
+        return driver.vat.apply(.{ .disconnected = session });
     }
     // The loop reads to the end once the vat lets it go on: see
     // `Vat.hung_up`.

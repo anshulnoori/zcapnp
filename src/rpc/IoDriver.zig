@@ -269,7 +269,7 @@ fn read_held(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!bool {
 
 /// Takes a slot to read the next frame into. While it waits for one, it
 /// watches the connection as `read_held` does: a peer that hangs up then
-/// ends the session, and null comes back (see `Vat.hung_up_starved`).
+/// ends the session, and null comes back (see `Vat.slot_wait_end`).
 fn read_slot(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!?u32 {
     if (vat.read_slot_free(io, session)) |slot| return slot;
     var watch = io.concurrent(watch_end, .{ vat, io, session, link, true }) catch {
@@ -285,7 +285,7 @@ fn read_slot(vat: *Vat, io: Io, session: u16, link: *Link) Io.Cancelable!?u32 {
 
 /// Reads ahead into the reader's buffer until it is full, the read is
 /// canceled, or the connection ends, which it reports to the vat: see
-/// `Vat.hung_up`, or `Vat.hung_up_starved` while it waits for a slot. The
+/// `Vat.hung_up`, or `Vat.slot_wait_end` while it waits for a slot. The
 /// reader reads what it buffered once the vat lets it go on. A WebSocket
 /// close it buffers is not looked for: the peer's end shows once it hangs
 /// up, as RFC 6455 has it do after the close, where C++, whose RPC stops
@@ -295,7 +295,7 @@ fn watch_end(vat: *Vat, io: Io, session: u16, link: *Link, starved: bool) void {
     while (!link.in_full()) {
         r.fillMore() catch |err| {
             if (link.canceled(err)) return;
-            if (starved) return vat.post_uncancelable(io, .{ .hung_up_starved = session });
+            if (starved) return vat.slot_wait_end(io, session);
             return vat.post_uncancelable(io, .{ .hung_up = session });
         };
     }

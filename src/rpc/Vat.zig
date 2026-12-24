@@ -1128,7 +1128,7 @@ const Session = struct {
     /// See `Vat.session_usage`. Actor only.
     usage: SessionUsage = .{},
     /// The peer hung up while its reader waited for a slot: the reader
-    /// waits no more. See `hung_up_starved`.
+    /// waits no more. See `slot_wait_end`.
     slot_wait_ended: std.atomic.Value(bool) = .init(false),
     /// Its reader while it waits for a slot: see `SlotStack.take_or`.
     slot_reader: SlotStack.Reader = .{},
@@ -1313,9 +1313,6 @@ pub const Command = union(enum) {
     /// A driver held back from reading saw the peer hang up, and may still
     /// have frames to read: see `hung_up`.
     hung_up: u16,
-    /// A driver waiting for a slot to read into saw the peer hang up: see
-    /// `hung_up_starved`.
-    hung_up_starved: u16,
     /// The driver reads no more from the peer: its stream ended or failed.
     /// See `input_ended`.
     read_ended: u16,
@@ -2143,7 +2140,6 @@ pub fn apply(vat: *Vat, command: Command) void {
         .open => |session| vat.open_session(session),
         .disconnected => |session| vat.end_session(session, .init(.disconnected, "disconnected")),
         .hung_up => |session| vat.hung_up(session),
-        .hung_up_starved => |session| vat.hung_up_starved(session),
         .read_ended => |session| vat.input_ended(session),
         // As in `rpc.c++`, which fails a message over its size limit.
         .refused => |session| vat.end_session(session, .init(
@@ -2191,17 +2187,17 @@ fn input_ended(vat: *Vat, session: u16) void {
     }
 }
 
-/// The peer hung up while its reader waited for a free slot. Messages of
-/// every peer may hold the slots, so the wait may never end: the session
-/// ends now, and its reader stops waiting, dropping what it did not read.
-/// A peer that only half-closed loses the replies to those frames too.
-fn hung_up_starved(vat: *Vat, session: u16) void {
+/// The peer hung up while the std.Io reader of `session` waited for a free
+/// slot. Messages of every peer may hold the slots, so the wait may never
+/// end: the session ends now, and its reader stops waiting, dropping what
+/// it did not read. A peer that only half-closed loses the replies to
+/// those frames too. Posted first, the end comes before the reader's
+/// `read_ended`. Any task.
+pub fn slot_wait_end(vat: *Vat, io: Io, session: u16) void {
+    vat.post_uncancelable(io, .{ .disconnected = session });
     const s = &vat.sessions[session];
     s.slot_wait_ended.store(true, .seq_cst);
-    vat.slots_free.wake(vat.io, &s.slot_reader);
-    if (s.state != .open) return;
-    s.peer_hung_up = true;
-    vat.abort_session(session, .init(.disconnected, "disconnected"));
+    vat.slots_free.wake(io, &s.slot_reader);
 }
 
 /// Whether the peer's parked frames may wait on the peer itself: its calls
@@ -2464,7 +2460,7 @@ pub fn read_slot_free(vat: *Vat, io: Io, session: u16) ?u32 {
 
 /// Waits for a slot to read a frame of `session` into: the session's own
 /// first, as in `read_slot_try`, else the vat's free slots. Null once the
-/// peer hung up meanwhile: see `hung_up_starved`. Any task.
+/// peer hung up meanwhile: see `slot_wait_end`. Any task.
 pub fn read_slot_take(vat: *Vat, io: Io, session: u16) Io.Cancelable!?u32 {
     const s = &vat.sessions[session];
     const free = &vat.slots_free;
