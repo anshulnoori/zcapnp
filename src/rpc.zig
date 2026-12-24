@@ -24,8 +24,8 @@ else
     void;
 
 pub const Options = Vat.Options;
-/// What `Options.on_session` takes and is told, and what `Vat.metrics` and
-/// `Vat.session_usage` report.
+// What `Options.on_session` takes and is told, and what `Vat.metrics` and
+// `Vat.session_usage` report: see their docs in `Vat`.
 pub const SessionHook = Vat.SessionHook;
 pub const SessionEvent = Vat.SessionEvent;
 pub const Side = Vat.Side;

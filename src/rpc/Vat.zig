@@ -67,9 +67,9 @@ pub const Options = struct {
     calls_max: u16 = 16,
     /// Answers past each connection's own `calls_max` that all
     /// connections share, as a client that holds many responses at once
-    /// needs. One connection takes at most `4 * calls_max` of them (see
-    /// `answers_per_session_max`), so to let one hold more, raise
-    /// `calls_max`. Null is `sessions_max * calls_max`. A vat with many
+    /// needs. One connection takes at most `4 * calls_max` of them, and
+    /// with `slots_max` set, fewer (see `answers_per_session_max`), so to
+    /// let one hold more, raise `calls_max`. Null is `sessions_max * calls_max`. A vat with many
     /// sessions that each hold few responses can set it far lower.
     answers_shared_max: ?u32 = null,
     /// Capabilities on one connection, in each direction: given by the
@@ -530,12 +530,14 @@ pub const SlotStack = struct {
     head: std.atomic.Value(u64) = .init(none),
     /// The slot below each free slot.
     below: []u32,
-    /// Takes waiting in `take`: a put locks to wake one only then.
+    /// Tasks waiting in `take` or `take_or`: a put locks to wake one only
+    /// then.
     waiters: std.atomic.Value(u32) = .init(0),
     /// Set by the vat's shutdown, under `mutex`: nothing frees a slot to a
     /// task after it.
     closed: bool = false,
     mutex: Io.Mutex = .init,
+    /// What a `take` waits on; each `take_or` waits on its `Reader.cond`.
     freed: Io.Condition = .init,
     /// Readers waiting in `take_or`, oldest first, under `mutex`: a freed
     /// slot wakes the first, and a session's own slot only its reader.
@@ -594,7 +596,7 @@ pub const SlotStack = struct {
     }
 
     /// Waits for `reserve` to be set, which this then clears and returns
-    /// `index` for, or for a free slot. Returns null once `ended` is set or
+    /// the slot `index` holds, or for a free slot. Returns null once `ended` is set or
     /// the vat shut down.
     pub fn take_or(
         stack: *SlotStack,
@@ -687,7 +689,8 @@ pub const SlotStack = struct {
         for (indexes) |_| stack.reader_wake_first(io);
     }
 
-    /// Wakes every waiting take, which fails `Closed`.
+    /// Wakes every waiting task: a `take` fails `Closed`, and a `take_or`
+    /// returns null.
     pub fn close(stack: *SlotStack, io: Io) void {
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
@@ -1513,8 +1516,9 @@ answers_shared: u32 = 0,
 unparks: SessionSet = undefined,
 /// Sessions with `waiting_due` set: see `send_due`.
 due: SessionSet = undefined,
-/// Sessions whose first parked frame waits for a free slot: each command
-/// applied meanwhile retries them. Some may wait no more.
+/// Sessions whose first parked frame waits for a free slot, oldest first:
+/// retried after each command's turns while a slot is free. Some may wait
+/// no more.
 slot_parked: SessionSet = undefined,
 /// Sessions a driver on the actor must look at again: see `touch`. Only
 /// the io_uring driver turns it on and takes from it.
@@ -1595,14 +1599,13 @@ pub fn answers_shared_max(o: Options) u32 {
 /// share of slots. Each answer holds a slot, for its results or its params,
 /// and a running call may hold both; with its `read_ahead_max` frames and
 /// two more, a session holds at most 7C + 2 slots, so no peer takes the
-/// slots other sessions read and answer with. Fewer slots than
-/// `slots_count` gives hold fewer answers: half the shared slots, as
-/// `unwritten_cap` holds a session's replies, and at least its `calls_max`.
+/// slots other sessions read and answer with. With `slots_max` set, a
+/// session keeps at most half the shared slots' worth, as `unwritten_cap`
+/// holds its replies: at least its `calls_max`, as `slots_min` leaves
+/// `2 * calls_max` shared slots.
 pub fn answers_per_session_max(o: Options) u32 {
     var share = 5 * @as(u64, o.calls_max);
-    if (o.slots_max) |count| {
-        share = @min(share, @max(o.calls_max, (count - o.sessions_max) / 2));
-    }
+    if (o.slots_max) |count| share = @min(share, (count - o.sessions_max) / 2);
     return index_count(@min(share, @as(u64, o.calls_max) + answers_shared_max(o)));
 }
 
@@ -2089,6 +2092,8 @@ fn writes_changed(vat: *Vat, s: *Session) void {
     vat.writes_moved(s);
 }
 
+/// What `writes_changed` describes, for a session that may be held, let go
+/// or parked.
 fn writes_moved(vat: *Vat, s: *Session) void {
     if (s.state != .open) return;
     const used = s.slots_unwritten + s.answers_pending;
@@ -3110,6 +3115,10 @@ fn send_due(vat: *Vat) void {
     }
 }
 
+/// Delivers `session`'s parked frames in order once its replies are not
+/// held: a call that finds no answer, or a frame that finds no slot, parks
+/// again with those after it. Once none is left, the reader resumes, or the
+/// session ends if its input ended.
 fn unpark(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     if (s.state != .open or s.parked.is_empty()) return;

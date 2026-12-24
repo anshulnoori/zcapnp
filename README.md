@@ -281,7 +281,9 @@ kind, calls answered `overloaded`, and the slots, sessions, questions,
 answers, and queued bytes in use, in all and for the busiest session. `vat.session_usage(io, session)` gives one
 session's bytes and messages in and out, and what waits to be written.
 `Options.on_session` is told on the actor when a session opens, aborts, and
-closes. It may call what a server method may, and must not wait for the vat.
+closes. A session opens before its transport's handshake, so a failed one
+opens, aborts and closes too. It may call what a server method may, and must
+not wait for the vat.
 Per call, this costs two byte counts.
 
 `attach_over`, on either driver, runs a connection over the transports the
@@ -348,9 +350,10 @@ on them. Each connection keeps `calls_max` answers, in flight or returned,
 of its own, and takes more from a pool of `sessions_max * calls_max` (64
 with the defaults) that all connections share, as a client that holds many
 responses at once needs. A call past both is answered `overloaded`. One
-peer takes at most `4 * calls_max` answers from the pool, so its answers
-and their messages hold no more than its share of the message slots, and
-never another connection's own answers.
+peer takes at most `4 * calls_max` answers from the pool, and with
+`slots_max` set, no more than half the shared message slots hold (at least
+`calls_max` in all), so its answers and their messages hold no more than
+its share of the message slots, and never another connection's own answers.
 
 A peer's replies waiting to be written, with its calls in flight, may fill
 its read slot and half the shared message slots. Past that the vat holds its
