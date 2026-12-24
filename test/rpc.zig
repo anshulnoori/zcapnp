@@ -15223,11 +15223,15 @@ const WsPeer = struct {
 
     /// Sends one masked frame, with `fin` as given.
     fn send(peer: *WsPeer, io: Io, fin: bool, opcode: ws.Opcode, payload: []const u8) !void {
-        assert(payload.len < 126);
         const mask: [4]u8 = .{ 1, 2, 3, 4 };
         var w = peer.stream.writer(io, &peer.write_buffer);
         const first: u8 = @as(u8, if (fin) 0x80 else 0) | @backingInt(opcode);
-        try w.interface.writeAll(&.{ first, 0x80 | @as(u8, @intCast(payload.len)) });
+        if (payload.len < 126) {
+            try w.interface.writeAll(&.{ first, 0x80 | @as(u8, @intCast(payload.len)) });
+        } else {
+            const len: u16 = @intCast(payload.len);
+            try w.interface.writeAll(&.{ first, 0x80 | 126, @intCast(len >> 8), @truncate(len) });
+        }
         try w.interface.writeAll(&mask);
         for (payload, 0..) |b, i| try w.interface.writeByte(b ^ mask[i % 4]);
         try w.interface.flush();
@@ -16266,6 +16270,60 @@ test "a vat over WebSocket reads a message once a slot is free" {
 
 test "a vat over WebSocket reads a fragmented message and answers a ping" {
     for (ws_drivers) |driver| try test_ws_fragments_and_ping(driver);
+}
+
+/// A message larger than io_uring's 16 KiB read ahead, which that driver
+/// reads straight into its slot, sent in one frame or as fragments, with a
+/// ping between them or not: each part lands at its offset in the slot.
+fn test_ws_large_fragments(driver: Driver, split: usize, ping: bool) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var peer: WsPeer = undefined;
+    try peer.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer peer.deinit(io);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    (try (try msg.init_root(rpc.wire.Message)).init_bootstrap()).set_question_id(0);
+    var bytes: Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try capnp.write_message(&bytes.writer, &msg);
+    // One segment, padded with zero words to 40 KiB: still a Bootstrap.
+    const small = bytes.written();
+    const big = try testing.allocator.alloc(u8, 40 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 0);
+    @memcpy(big[0..small.len], small);
+    std.mem.writeInt(u32, big[4..8], @intCast((big.len - 8) / 8), .little);
+    if (split >= big.len) {
+        try peer.send(io, true, .binary, big);
+    } else {
+        try peer.send(io, false, .binary, big[0..split]);
+        if (ping) try peer.send(io, true, .ping, "hi");
+        try peer.send(io, true, .continuation, big[split..]);
+        if (ping) {
+            const pong, _ = try peer.next();
+            try testing.expectEqual(ws.Opcode.pong, pong);
+        }
+    }
+    const binary, const payload = try peer.next();
+    try testing.expectEqual(ws.Opcode.binary, binary);
+    var in: Io.Reader = .fixed(payload);
+    var reply = try capnp.read_message(testing.allocator, &in, .{});
+    defer reply.deinit();
+    const root = try reply.get_root(rpc.wire.Message);
+    try testing.expectEqual(rpc.wire.Message.Which.@"return", root.which());
+    try testing.expectEqual(0, (try root.get_return()).get_answer_id());
+}
+
+test "a vat over WebSocket reads a large message in fragments" {
+    for (ws_drivers) |driver| {
+        try test_ws_large_fragments(driver, std.math.maxInt(usize), false);
+        try test_ws_large_fragments(driver, 30000, false);
+        try test_ws_large_fragments(driver, 30000, true);
+        try test_ws_large_fragments(driver, 100, false);
+        try test_ws_large_fragments(driver, 20000, true);
+    }
 }
 
 test "a vat over WebSocket refuses a text message" {
