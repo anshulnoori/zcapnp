@@ -521,6 +521,43 @@ pub const SlotStack = struct {
     closed: bool = false,
     mutex: Io.Mutex = .init,
     freed: Io.Condition = .init,
+    /// Readers waiting in `take_or`, oldest first, under `mutex`: a freed
+    /// slot wakes the first, and a session's own slot only its reader.
+    readers_head: ?*Reader = null,
+    readers_tail: ?*Reader = null,
+
+    /// A reader waiting in `take_or`, on a condition of its own.
+    pub const Reader = struct {
+        cond: Io.Condition = .init,
+        prev: ?*Reader = null,
+        next: ?*Reader = null,
+        queued: bool = false,
+    };
+
+    fn reader_enqueue(stack: *SlotStack, r: *Reader) void {
+        assert(!r.queued);
+        r.queued = true;
+        r.prev = stack.readers_tail;
+        r.next = null;
+        if (stack.readers_tail) |t| t.next = r else stack.readers_head = r;
+        stack.readers_tail = r;
+    }
+
+    fn reader_remove(stack: *SlotStack, r: *Reader) void {
+        if (!r.queued) return;
+        r.queued = false;
+        if (r.prev) |p| p.next = r.next else stack.readers_head = r.next;
+        if (r.next) |n| n.prev = r.prev else stack.readers_tail = r.prev;
+        r.prev = null;
+        r.next = null;
+    }
+
+    /// Wakes the first waiting reader, which queues again if it finds none.
+    fn reader_wake_first(stack: *SlotStack, io: Io) void {
+        const r = stack.readers_head orelse return;
+        stack.reader_remove(r);
+        r.cond.signal(io);
+    }
 
     /// Waits for a free slot. Fails `Closed` once the vat shut down.
     pub fn take(stack: *SlotStack, io: Io) (Io.Cancelable || error{Closed})!u32 {
@@ -547,6 +584,7 @@ pub const SlotStack = struct {
         reserve: *std.atomic.Value(bool),
         index: *const std.atomic.Value(u32),
         ended: *const std.atomic.Value(bool),
+        r: *Reader,
     ) Io.Cancelable!?u32 {
         if (reserve.swap(false, .acquire)) return index.load(.monotonic);
         if (stack.pop()) |i| return i;
@@ -556,22 +594,32 @@ pub const SlotStack = struct {
         // the store of `reserve`, and signals once it sees the count.
         _ = stack.waiters.fetchAdd(1, .seq_cst);
         defer _ = stack.waiters.fetchSub(1, .monotonic);
+        defer stack.reader_remove(r);
+        // A reader woken for a slot may leave with its own instead, or end:
+        // the next one gets the wake.
+        defer if (stack.any()) {
+            stack.freed.signal(io);
+            stack.reader_wake_first(io);
+        };
         while (true) {
             if (reserve.swap(false, .seq_cst)) return index.load(.monotonic);
             if (stack.pop()) |i| return i;
             if (ended.load(.seq_cst)) return null;
             if (stack.closed) return null;
-            try stack.freed.wait(io, &stack.mutex);
+            if (!r.queued) stack.reader_enqueue(r);
+            try r.cond.wait(io, &stack.mutex);
         }
     }
 
-    /// Wakes every take waiting, for one that waits on a reserve or for
-    /// its session to end.
-    pub fn wake(stack: *SlotStack, io: Io) void {
+    /// Wakes reader `r`, which waits on its reserve or for its session to
+    /// end.
+    pub fn wake(stack: *SlotStack, io: Io, r: *Reader) void {
         if (stack.waiters.load(.seq_cst) == 0) return;
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
-        stack.freed.broadcast(io);
+        // Off the queue, so a freed slot never wakes it instead of another.
+        stack.reader_remove(r);
+        r.cond.signal(io);
     }
 
     /// A free slot if one is free now.
@@ -593,6 +641,7 @@ pub const SlotStack = struct {
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
         stack.freed.signal(io);
+        stack.reader_wake_first(io);
     }
 
     /// Frees `indexes` at once, the last on top, with one swap.
@@ -614,6 +663,7 @@ pub const SlotStack = struct {
         stack.mutex.lockUncancelable(io);
         defer stack.mutex.unlock(io);
         stack.freed.broadcast(io);
+        for (indexes) |_| stack.reader_wake_first(io);
     }
 
     /// Wakes every waiting take, which fails `Closed`.
@@ -622,6 +672,7 @@ pub const SlotStack = struct {
         defer stack.mutex.unlock(io);
         stack.closed = true;
         stack.freed.broadcast(io);
+        while (stack.readers_head != null) stack.reader_wake_first(io);
     }
 
     /// Whether a slot is free now: a hint, as a task may take or put one.
@@ -1079,6 +1130,8 @@ const Session = struct {
     /// The peer hung up while its reader waited for a slot: the reader
     /// waits no more. See `hung_up_starved`.
     slot_wait_ended: std.atomic.Value(bool) = .init(false),
+    /// Its reader while it waits for a slot: see `SlotStack.take_or`.
+    slot_reader: SlotStack.Reader = .{},
     /// The peer hung up, as a held-back driver saw: see `Vat.hung_up`.
     peer_hung_up: bool = false,
     /// The driver reads no more: see `Vat.input_ended`.
@@ -2135,7 +2188,7 @@ fn input_ended(vat: *Vat, session: u16) void {
 fn hung_up_starved(vat: *Vat, session: u16) void {
     const s = &vat.sessions[session];
     s.slot_wait_ended.store(true, .seq_cst);
-    vat.slots_free.wake(vat.io);
+    vat.slots_free.wake(vat.io, &s.slot_reader);
     if (s.state != .open) return;
     s.peer_hung_up = true;
     vat.abort_session(session, .init(.disconnected, "disconnected"));
@@ -2404,7 +2457,8 @@ pub fn read_slot_free(vat: *Vat, io: Io, session: u16) ?u32 {
 /// peer hung up meanwhile: see `hung_up_starved`. Any task.
 pub fn read_slot_take(vat: *Vat, io: Io, session: u16) Io.Cancelable!?u32 {
     const s = &vat.sessions[session];
-    return vat.slots_free.take_or(io, &s.reserve_free, &s.reserve, &s.slot_wait_ended);
+    const free = &vat.slots_free;
+    return free.take_or(io, &s.reserve_free, &s.reserve, &s.slot_wait_ended, &s.slot_reader);
 }
 
 /// A driver gives back a free slot it took to read into and did not use.
@@ -2426,11 +2480,11 @@ pub fn reserve_take(vat: *Vat, session: u16) ?u32 {
 
 /// A session's read slot is free again: a reader waiting on it goes on.
 fn reserve_put(vat: *Vat, io: Io, index: u32) void {
-    const session = vat.slots[index].reserve_of;
-    assert(vat.sessions[session].reserve.load(.monotonic) == index);
-    const before = vat.sessions[session].reserve_free.swap(true, .seq_cst);
+    const s = &vat.sessions[vat.slots[index].reserve_of];
+    assert(s.reserve.load(.monotonic) == index);
+    const before = s.reserve_free.swap(true, .seq_cst);
     assert(!before);
-    vat.slots_free.wake(io);
+    vat.slots_free.wake(io, &s.slot_reader);
 }
 
 /// A call read into `session`'s own read slot, `index`, holds it until it
