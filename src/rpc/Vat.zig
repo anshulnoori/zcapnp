@@ -90,7 +90,8 @@ pub const Options = struct {
     /// the same slots, so local code that holds more than that can make a
     /// peer's calls fail `overloaded`. About `sessions_max * (calls_max + 2)`
     /// slots serve that many peers with `calls_max` calls each in flight: a
-    /// std.Io reader then reads fewer frames ahead (see `read_window_max`).
+    /// std.Io reader reads fewer frames ahead the more sessions are open,
+    /// down to 2 (see `live_window`).
     /// The buffer reserves `slots_max * (message_bytes_max + 16)` bytes of
     /// address space.
     slots_max: ?u32 = null,
@@ -1125,8 +1126,8 @@ const Session = struct {
     parked: List = .{},
     /// Holds the std.Io reader back: see `ReadGate`.
     gate: ReadGate = .{},
-    /// Frames the std.Io reader may read ahead, under `read_ahead_max`: see
-    /// `writes_changed`.
+    /// Frames the std.Io reader may read ahead, under the vat's
+    /// `window_max`: see `writes_changed`.
     window: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
     /// The index of the session's own read slot while it is free, else
     /// none: see `read_slot_try` and `reserve_move`. It stays the session's
@@ -1164,7 +1165,7 @@ const Session = struct {
 };
 
 /// Holds a std.Io reader back while its session has a call parked, and
-/// while it has read `read_ahead_max` frames the actor has not taken yet,
+/// while it has read `window_max` frames the actor has not taken yet,
 /// so a parked session holds at most that many slots. A reader that waited
 /// for the actor goes on once the actor took half of those, so it waits
 /// once per half, not once per frame. Each side writes its own cache line,
@@ -1187,16 +1188,16 @@ const ReadGate = struct {
     /// Reader: waits until it may read another frame, and returns true. A
     /// reader that is not `watched` returns false instead once paused, to
     /// watch its connection while it waits. It may read ahead `cap` frames,
-    /// or fewer while `window` is smaller, which it looks at again on each
-    /// wake: the actor wakes it when the window changes.
+    /// or fewer while `window` is smaller, both of which it looks at again
+    /// on each wake: the actor wakes it when the window changes.
     fn wait(
         gate: *ReadGate,
         io: Io,
-        cap: u32,
+        cap: *const std.atomic.Value(u32),
         window: *const std.atomic.Value(u32),
         watched: bool,
     ) Io.Cancelable!bool {
-        const max = @min(cap, window.load(.monotonic));
+        const max = @min(cap.load(.monotonic), window.load(.monotonic));
         if (!gate.paused.load(.acquire)) {
             const posted = gate.posted.load(.monotonic);
             if (posted -% gate.taken_seen < max) return true;
@@ -1209,7 +1210,7 @@ const ReadGate = struct {
         // that look sees it and signals.
         gate.waiting.store(true, .seq_cst);
         defer gate.waiting.store(false, .monotonic);
-        while (gate.blocked(@min(cap, window.load(.seq_cst)) / 2)) {
+        while (gate.blocked(@min(cap.load(.seq_cst), window.load(.seq_cst)) / 2)) {
             if (!watched and gate.paused.load(.seq_cst)) return false;
             try gate.moved.wait(io, &gate.mutex);
         }
@@ -1226,6 +1227,9 @@ const ReadGate = struct {
     /// reader waiting for room.
     fn take(gate: *ReadGate, io: Io, max: u32) void {
         const taken = gate.taken.load(.monotonic) +% 1;
+        // `max` shrinks as sessions open: a half counted against a larger
+        // one could outlast the frames a waiting reader read.
+        gate.half_left = @min(gate.half_left, @max(1, max / 2));
         if (gate.half_left > 1) {
             gate.half_left -= 1;
             return gate.taken.store(taken, .release);
@@ -1512,8 +1516,14 @@ touch_enabled: bool = false,
 slots_used: std.atomic.Value(u32) = .init(0),
 /// `unwritten_cap`, fixed once the slots are made.
 unwritten_limit: u32 = 0,
-/// `read_window_max`, fixed at `init`.
-window_max: u32 = 0,
+/// The frames a std.Io reader reads ahead: `live_window`, which the actor
+/// stores as sessions open and close.
+window_max: std.atomic.Value(u32) = .init(0),
+/// Slots left past the sessions' read slots, with `slots_max` set, for
+/// results and frames read ahead: see `live_window`.
+read_slots: ?u32 = null,
+/// Sessions open, from `open_session` to `free_session`. Actor only.
+live: u32 = 0,
 /// Slots freed on the actor, let go by the frame a driver holds one for,
 /// or given back by the io_uring driver, over the vat's life: a driver
 /// retries the connections that found none once it changes. Wraps.
@@ -1567,14 +1577,22 @@ pub fn read_ahead_max(o: Options) u32 {
 }
 
 /// Frames a std.Io reader reads ahead, each in a slot of its own: with
-/// `slots_max` set, what is left for each session once each holds its read
-/// slot and `calls_max` results, so frames read ahead do not take the slots
-/// results need, as io_uring's frames, read in place, do not. At least 2.
-fn read_window_max(o: Options) u32 {
-    const count = o.slots_max orelse return read_ahead_max(o);
-    const held = @as(u64, o.sessions_max) * (@as(u64, o.calls_max) + 1);
-    const left: u32 = @intCast((count -| held) / o.sessions_max);
-    return @min(read_ahead_max(o), @max(2, left));
+/// `slots_max` set, what is left for each session open once every session
+/// holds its read slot and each open one `calls_max` results, so frames
+/// read ahead do not take the slots results need, as io_uring's frames,
+/// read in place, do not. At least 2, and `read_ahead_max` at most.
+fn live_window(vat: *const Vat) u32 {
+    const o = vat.options;
+    const slots = vat.read_slots orelse return read_ahead_max(o);
+    const open: u64 = @max(1, vat.live);
+    const left = (slots -| open * o.calls_max) / open;
+    return @intCast(@min(read_ahead_max(o), @max(2, left)));
+}
+
+/// Sessions opened or closed: the window each reads ahead moves. A reader
+/// whose window grew wakes once the actor took half of what it read.
+fn live_moved(vat: *Vat) void {
+    vat.window_max.store(vat.live_window(), .seq_cst);
 }
 
 /// Answers the vat keeps over all sessions, in flight or returned and
@@ -1787,7 +1805,8 @@ pub fn init(vat: *Vat, gpa: Allocator, io: Io, options: Options) Allocator.Error
     const a = counter.allocator();
     try vat.init_slots(a);
     vat.unwritten_limit = vat.unwritten_cap();
-    vat.window_max = read_window_max(options);
+    if (options.slots_max) |count| vat.read_slots = count - options.sessions_max;
+    vat.window_max.store(vat.live_window(), .monotonic);
     errdefer buffer_free(vat.bytes_buffer);
     const clients_max = clients_count(options);
     const promises_max = promises_count(options);
@@ -2042,7 +2061,7 @@ pub fn apply_later(vat: *Vat) void {
 pub fn read_wait(vat: *Vat, io: Io, session: u16, watched: bool) Io.Cancelable!bool {
     const s = &vat.sessions[session];
     const gate = &s.gate;
-    if (!try gate.wait(io, vat.window_max, &s.window, watched)) return false;
+    if (!try gate.wait(io, &vat.window_max, &s.window, watched)) return false;
     gate.post(1);
     return true;
 }
@@ -2050,7 +2069,7 @@ pub fn read_wait(vat: *Vat, io: Io, session: u16, watched: bool) Io.Cancelable!b
 /// Frames the std.Io reader of `s` may have read ahead: see
 /// `writes_changed`.
 fn read_window(vat: *const Vat, s: *const Session) u32 {
-    return @min(vat.window_max, s.window.load(.monotonic));
+    return @min(vat.window_max.load(.monotonic), s.window.load(.monotonic));
 }
 
 /// The frame `read_wait` let the reader read was not posted.
@@ -2122,7 +2141,7 @@ fn writes_moved(vat: *Vat, s: *Session) void {
         if (!s.gate.paused.load(.monotonic)) vat.touch(s);
         return s.gate.pause(vat.io);
     }
-    const window = @min(vat.window_max, cap - used);
+    const window = @min(vat.window_max.load(.monotonic), cap - used);
     const moved = s.window.load(.monotonic) != window;
     // Stored before the gate looks for a waiting reader, which sets
     // `waiting` before it looks at the window.
@@ -2134,7 +2153,7 @@ fn writes_moved(vat: *Vat, s: *Session) void {
     } else if (s.unparking) {
         // `unpark` resumes the reader once no frame waits.
     } else if (s.gate.paused.load(.monotonic)) {
-        s.gate.@"resume"(vat.io, vat.window_max);
+        s.gate.@"resume"(vat.io, vat.window_max.load(.monotonic));
         vat.touch(s);
     } else if (moved) {
         // A window that grew may let a waiting reader go before the end
@@ -3189,7 +3208,7 @@ fn unpark(vat: *Vat, session: u16) void {
     // Nothing is left to read: the abort waits behind the replies. Their
     // writes would only resume a reader that has ended.
     if (s.input_ended) return vat.end_session(session, .init(.disconnected, "disconnected"));
-    if (!vat.writes_held(s)) s.gate.@"resume"(vat.io, vat.window_max);
+    if (!vat.writes_held(s)) s.gate.@"resume"(vat.io, vat.window_max.load(.monotonic));
 }
 
 /// The session ended: its parked frames go, and its reader reads on to the
@@ -3205,7 +3224,7 @@ fn parked_drop(vat: *Vat, session: u16) void {
         vat.slot_unref(at);
         at = next;
     }
-    s.gate.@"resume"(vat.io, vat.window_max);
+    s.gate.@"resume"(vat.io, vat.window_max.load(.monotonic));
     vat.touch(s);
 }
 
@@ -7073,6 +7092,8 @@ fn open_session(vat: *Vat, session: u16, context: ?*anyopaque) void {
     assert(s.state == .free);
     s.state = .open;
     s.context = context;
+    vat.live += 1;
+    vat.live_moved();
     vat.counted.sessions_accepted += 1;
     vat.session_event(.{ .session = session, .event = .open });
     // Attached as the vat shut down: its bootstrap and calls fail now, as
@@ -7197,6 +7218,8 @@ fn free_session(vat: *Vat, session: u16) void {
     if (s.state == .open) vat.teardown(session, .init(.disconnected, "connection closed"));
     assert(s.state == .closed);
     vat.session_event(.{ .session = session, .event = .close });
+    vat.live -= 1;
+    vat.live_moved();
     reset_session(s);
     // Closed at shutdown.
     vat.session_free.putOneUncancelable(vat.io, session) catch {};
