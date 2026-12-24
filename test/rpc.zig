@@ -6206,8 +6206,10 @@ fn test_starved_peer_reads_and_is_refused(driver: Driver) !void {
         try b.send_finish(io, id, true);
     }
     try testing.expectEqual(2, (try vat.sync(io)).sessions);
-    // A `Finish` frees a slot of the first peer's results.
+    // Two `Finish`es free two slots of the first peer's results: the
+    // `Bootstrap` takes one and leaves one.
     try r.raw.send_finish(io, 1, true);
+    try r.raw.send_finish(io, 2, true);
     try b.send_bootstrap(io, 3);
     try testing.expect(try next_return_has_results(b, 3));
     try testing.expectEqual(2, (try vat.sync(io)).sessions);
@@ -12434,6 +12436,56 @@ fn test_deferred_calls_leave_a_slot(driver: Driver) !void {
 
 test "deferred calls leave a slot for their results" {
     for (drivers) |driver| try test_deferred_calls_leave_a_slot(driver);
+}
+
+/// With as few slots as `init` allows, a peer's call is deferred, then both
+/// peers keep Bootstrap answers up to their caps: the Bootstraps must leave
+/// a slot for the deferred call's results, as calls do, or its task waits
+/// for as long as the peers keep their answers.
+fn test_bootstraps_leave_a_slot(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    var impl: DeferFoo = .{ .hold = true };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    var b: Raw = .{ .node = undefined, .stream = undefined, .reader = undefined, .session = undefined };
+    const b_stream, const vat_stream = try loopback(io);
+    rpc.no_delay(b_stream);
+    b.stream = b_stream;
+    b.reader = b_stream.reader(io, &b.read_buffer);
+    b.session = try raw.node.attach(io, &raw.connections, vat_stream);
+    defer b.stream.close(io);
+    const target = try raw.bootstrap_export(io);
+    try send_foo(&raw, io, &minter, 1, target);
+    while ((try vat.sync(io)).deferred < 1) try io.sleep(.fromMilliseconds(1), .awake);
+    for (2..options.calls_max) |q| _ = try bootstrap_kept(&raw, io, @intCast(q));
+    for (0..options.calls_max) |q| _ = try bootstrap_kept(&b, io, @intCast(q));
+    var done: std.atomic.Value(bool) = .init(false);
+    var finisher = try io.concurrent(finish_all_task, .{ &impl, io, &done });
+    for (0..2000) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const written = done.load(.acquire);
+    // Finishing the second peer's answers frees slots, so the task ends.
+    for (0..options.calls_max) |q| try b.send_finish(io, @intCast(q), true);
+    finisher.await(io);
+    try testing.expect(written);
+}
+
+fn bootstrap_kept(raw: *Raw, io: Io, question: u32) !bool {
+    try raw.send_bootstrap(io, question);
+    return next_return_has_results(raw, question);
+}
+
+test "Bootstraps leave a slot for a deferred call's results" {
+    for (drivers) |driver| try test_bootstraps_leave_a_slot(driver);
 }
 
 /// With as few slots as `init` allows, a peer whose every call waits on the

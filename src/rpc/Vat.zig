@@ -6047,6 +6047,12 @@ fn handle_bootstrap(
     }
     const index = vat.slot_try_take() orelse
         return vat.complete(p, none, .init(.overloaded, "no slot for bootstrap"));
+    // As in `handle_call`: a kept answer must leave a slot free for the
+    // results of deferred calls.
+    if (!vat.slot_any()) {
+        vat.slot_give(vat.io, index);
+        return vat.complete(p, none, .init(.overloaded, "no slot for the results"));
+    }
     vat.slot_build(index);
     vat.write_bootstrap(index) catch |err| {
         vat.slot_unref(index);
