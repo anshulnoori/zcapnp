@@ -10423,8 +10423,9 @@ const FullInboxFoo = struct {
     }
 };
 
-fn fill_inbox(io: Io, vat: *rpc.Vat, impl: *const FullInboxFoo) Io.Cancelable!void {
-    while (!impl.full.load(.acquire)) vat.post(io, .dropped) catch |err| switch (err) {
+/// Posts until `full` is set, to fill the inbox while a method runs.
+fn fill_inbox(io: Io, vat: *rpc.Vat, full: *const std.atomic.Value(bool)) Io.Cancelable!void {
+    while (!full.load(.acquire)) vat.post(io, .dropped) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return,
     };
@@ -10450,7 +10451,7 @@ test "a server method posts while the inbox is full" {
     defer client.raw.release(io);
     var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
-    var filler = try io.concurrent(fill_inbox, .{ io, &node.vat, &impl });
+    var filler = try io.concurrent(fill_inbox, .{ io, &node.vat, &impl.full });
     defer filler.cancel(io) catch {};
     try wait_bounded(io, &promise);
     try testing.expectEqual(null, impl.failure);
@@ -11159,13 +11160,6 @@ const OrderedFullInboxFoo = struct {
     }
 };
 
-fn fill_inbox_ordered(io: Io, vat: *rpc.Vat, impl: *const OrderedFullInboxFoo) Io.Cancelable!void {
-    while (!impl.full.load(.acquire)) vat.post(io, .dropped) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return,
-    };
-}
-
 // Review O1: calls a method sends reach their target in the order it sent
 // them, though the inbox filled between them. The first went to the inbox
 // and the second to `later`, which the actor applied first.
@@ -11191,7 +11185,7 @@ fn test_method_calls_keep_their_order(driver: Driver) !void {
     defer client.raw.release(io);
     var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
-    var filler = try io.concurrent(fill_inbox_ordered, .{ io, &node.vat, &impl });
+    var filler = try io.concurrent(fill_inbox, .{ io, &node.vat, &impl.full });
     defer filler.cancel(io) catch {};
     try wait_bounded(io, &promise);
     try testing.expectEqual(0, try sequence_of(io, &impl.first.?));
@@ -11684,13 +11678,6 @@ const GoodbyeFoo = struct {
     }
 };
 
-fn fill_inbox_for_hook(io: Io, vat: *rpc.Vat, impl: *const GoodbyeFoo) Io.Cancelable!void {
-    while (!impl.full.load(.acquire)) vat.post(io, .dropped) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return,
-    };
-}
-
 // A release hook runs on the actor, as a server method does: a call it
 // sends while the inbox is full waits on the actor instead of for room.
 test "a release hook sends while the inbox is full" {
@@ -11708,7 +11695,7 @@ test "a release hook sends while the inbox is full" {
     defer target.raw.release(io);
     var impl: GoodbyeFoo = .{ .io = io, .vat = &node.vat, .target = target };
     const client = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl));
-    var filler = try io.concurrent(fill_inbox_for_hook, .{ io, &node.vat, &impl });
+    var filler = try io.concurrent(fill_inbox, .{ io, &node.vat, &impl.full });
     defer filler.cancel(io) catch {};
     client.release(io);
     for (0..5000) |_| {
