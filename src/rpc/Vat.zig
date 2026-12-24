@@ -5697,14 +5697,25 @@ fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reade
 fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
     const s = &vat.sessions[session];
     const key = answer_key(session, id);
-    if (vat.answers.containsContext(key, vat.answer_ids())) {
-        return vat.violate("question id already in use");
-    }
-    if (s.answers_count >= answers_per_session_max(vat.options)) return null;
     // Past its own, a session takes one of the shared pool.
     const shared = s.answers_count >= vat.options.calls_max;
-    if (shared and vat.answers_shared >= answers_shared_max(vat.options)) return null;
-    const p = vat.promise_new() orelse return null;
+    if (s.answers_count >= answers_per_session_max(vat.options) or
+        (shared and vat.answers_shared >= answers_shared_max(vat.options)))
+    {
+        if (vat.answers.containsContext(key, vat.answer_ids())) {
+            return vat.violate("question id already in use");
+        }
+        return null;
+    }
+    // Within its bounds, the table has room for the session's answer.
+    const entry = vat.answers.getOrPutAssumeCapacityContext(key, vat.answer_ids());
+    if (entry.found_existing) return vat.violate("question id already in use");
+    const p = vat.promise_new() orelse {
+        const removed = vat.answers.swapRemoveContext(key, vat.answer_ids());
+        assert(removed);
+        return null;
+    };
+    entry.value_ptr.* = p;
     if (shared) vat.answers_shared += 1;
     vat.promises[p].answer = .{
         .session = session,
@@ -5715,7 +5726,6 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
     if (s.answers_head != none) vat.promises[s.answers_head].answer.?.prev = p;
     s.answers_head = p;
     s.answers_count += 1;
-    vat.answers.putAssumeCapacityContext(key, p, vat.answer_ids());
     s.answers_pending += 1;
     assert(s.answers_pending <= vat.options.calls_max);
     vat.writes_changed(s);
