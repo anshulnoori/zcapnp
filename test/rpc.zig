@@ -2744,6 +2744,61 @@ test "metrics and the session hook follow a session" {
     }
 }
 
+test "metrics count no answers of a session torn down while its call runs" {
+    // A peer aborts while its call runs, and keeps its end of the connection
+    // open, so the session is torn down but its driver has not freed it.
+    const io = testing.io;
+    var foo: HoldFoo = .{};
+    var options = Pair.options;
+    options.bootstrap = rpc.Server.of(TestInterface, &foo);
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, options);
+    defer vat.deinit();
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    defer b.close(io);
+    var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
+    d.reader = b.reader(io, &d.read_buffer);
+    vat.apply(.{ .open = d.session });
+    var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
+    peer.reader = a.reader(io, &peer.read_buffer);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    try peer.send_bootstrap(io, 0);
+    try d.read(io);
+    try d.write(io, false, 64);
+    const target = try peer.return_export(0);
+    try peer.send_finish(io, 0, false);
+    try d.read(io);
+    try send_foo(&peer, io, &minter, 1, target);
+    try d.read(io);
+    var msg: capnp.MessageBuilder = try .init(testing.allocator);
+    defer msg.deinit();
+    const abort = try (try msg.init_root(rpc.wire.Message)).init_abort();
+    abort.set_type(.failed);
+    try abort.set_reason("bye");
+    try peer.send_message(io, &msg);
+    try d.read(io);
+    var done: std.atomic.Value(bool) = .init(false);
+    var task = try io.concurrent(metrics_into, .{ &vat, io, &done });
+    while (!done.load(.acquire)) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+        d.step(io);
+    }
+    const m = try task.await(io);
+    try testing.expectEqual(0, m.sessions_open);
+    try testing.expectEqual(0, m.answers_in_flight);
+    try testing.expectEqual(0, m.answers_held);
+    foo.end(io, 1);
+    d.step(io);
+}
+
+fn metrics_into(vat: *rpc.Vat, io: Io, done: *std.atomic.Value(bool)) rpc.Error!rpc.Vat.Metrics {
+    defer done.store(true, .release);
+    return vat.metrics(io);
+}
+
 /// Sends a stream call from `Options.on_session` once a session closes.
 const StreamingHook = struct {
     io: Io,

@@ -6800,6 +6800,8 @@ fn teardown(vat: *Vat, session: u16, failure: Failure) void {
         if (p.state == .pending) @atomicStore(bool, &p.canceled, true, .monotonic);
         vat.promise_unref(index);
     }
+    // Their answers are gone, so no completion counts them down.
+    s.answers_pending = 0;
     vat.teardown_tables(session, failure);
 }
 
