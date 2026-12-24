@@ -124,15 +124,17 @@ pub const Metrics = struct {
     sessions_open: u32 = 0,
     /// This vat's calls to peers that have not returned.
     questions_in_flight: u32 = 0,
-    /// Peers' calls that have not returned, and those returned that wait
-    /// for their `Finish`.
+    /// Peers' calls that have not returned.
     answers_in_flight: u32 = 0,
+    /// Peers' calls returned that wait for their `Finish`.
     answers_held: u32 = 0,
-    /// Frames queued for peers and not yet written, over all sessions, and
-    /// for the session with the most bytes queued.
+    /// Bytes queued for peers and not yet written, over all sessions.
     queued_bytes: u64 = 0,
+    /// Messages queued for peers and not yet written, over all sessions.
     queued_messages: u64 = 0,
+    /// Bytes queued for the session with the most bytes queued.
     busiest_queued_bytes: u64 = 0,
+    /// Messages queued for the session with the most bytes queued.
     busiest_queued_messages: u64 = 0,
 
     /// Sessions aborted by `side` with an exception of `kind`: one the
@@ -1107,9 +1109,11 @@ const Session = struct {
     /// a record found no room, or the peer broke the protocol where the
     /// actor could not stop.
     abort: ?Failure = null,
-    /// A call that came while the peer had `calls_max` calls in flight,
-    /// then the frames read after it, oldest first, linked through
-    /// `Slot.next`. They wait until an answer ends, and the driver reads
+    /// Frames held back, oldest first, linked through `Slot.next`: a call
+    /// that came while the peer had `calls_max` calls in flight, a frame
+    /// read while its replies held its reader (`writes_held`), or a
+    /// message to echo as unimplemented with no slot free
+    /// (`parked_for_slot`), and the frames read after it. The driver reads
     /// nothing more meanwhile, as C++'s `RpcSystem::setFlowLimit` stops
     /// reading. Actor only.
     parked: List = .{},
@@ -1358,8 +1362,8 @@ pub const Usage = struct {
     /// Deferred handles not yet ended, each holding its call's params,
     /// even once the call ended: see `rpc.Call.defer_return`.
     handles: u32 = 0,
-    /// Frames held behind calls that wait for an answer to end, counted in
-    /// `frames_received`: see `Session.parked`.
+    /// Frames held back, counted in `frames_received`: see
+    /// `Session.parked`.
     parked: u32 = 0,
 };
 
@@ -1474,7 +1478,8 @@ sessions_refused: std.atomic.Value(u64) = .init(0),
 deferred: u32 = 0,
 /// Answers sessions keep beyond `calls_max` each: see `answers_shared_max`.
 answers_shared: u32 = 0,
-/// Sessions with parked frames on which an answer ended: see `unpark`.
+/// Sessions with parked frames that may go on: an answer ended, a reply
+/// was written, or a slot freed. See `unpark`.
 unparks: SessionSet = undefined,
 /// Sessions with `waiting_due` set: see `send_due`.
 due: SessionSet = undefined,
@@ -1968,8 +1973,8 @@ pub fn apply_later(vat: *Vat) void {
 
 /// Waits until the std.Io reader of `session` may read another frame, see
 /// `ReadGate`, and returns true; the reader then posts it, or calls
-/// `read_unpost`. A reader not `watched` gets false once a call of its peer
-/// waits for an answer to end, and should watch its connection for the end
+/// `read_unpost`. A reader not `watched` gets false once the session is
+/// held (see `read_allowed`), and should watch its connection for the end
 /// while it waits again: nothing else would see the peer hang up.
 pub fn read_wait(vat: *Vat, io: Io, session: u16, watched: bool) Io.Cancelable!bool {
     const s = &vat.sessions[session];
@@ -1991,8 +1996,8 @@ pub fn read_unpost(vat: *Vat, session: u16) void {
 }
 
 /// Whether a driver that reads on the actor may read `session` now: no
-/// call of its peer waits for an answer to end, and its replies do not wait
-/// to be written past its share (`writes_held`). Actor only.
+/// frame of its peer is parked, and its replies do not wait to be written
+/// past its share (`writes_held`). Actor only.
 pub fn read_allowed(vat: *Vat, session: u16) bool {
     const s = &vat.sessions[session];
     return s.parked.is_empty() and !vat.writes_held(s);
@@ -2743,7 +2748,7 @@ fn outbox_put(vat: *Vat, s: *Session, entry: Entry) bool {
     const out: u32 = switch (entry) {
         .slot => |index| index,
         .record => |record| blk: {
-            // The oldest record in use is `records_next` less this many.
+            // Records put and not yet done with fit the pool.
             assert(s.records_put -% s.records_done.load(.acquire) < s.records.len);
             const at = vat.record_take(s, record);
             s.records_order[s.records_put % s.records_order.len] = at;
@@ -2969,9 +2974,8 @@ fn answers_full(vat: *Vat, session: u16) bool {
     return s.answers_pending + s.returns_unwritten >= vat.options.calls_max;
 }
 
-/// Holds frame `index` of `session`, a call that found no free answer or a
-/// frame read after one, until an answer ends, and stops the driver
-/// reading the session.
+/// Holds frame `index` of `session` until `unpark` lets it go (see
+/// `Session.parked`), and stops the driver reading the session.
 fn park(vat: *Vat, session: u16, index: u32) void {
     const s = &vat.sessions[session];
     assert(s.state == .open);
