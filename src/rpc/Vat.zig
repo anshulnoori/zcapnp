@@ -5817,7 +5817,8 @@ fn send_unimplemented(vat: *Vat, session: u16, index: u32, m: wire.Message.Reade
     if (!ok) vat.abort_session(session, .init(.failed, "cannot echo an unimplemented message"));
 }
 
-/// Starts an answer: a promise a peer waits on under question `id`.
+/// Starts an answer: a promise a peer waits on under question `id`. Null
+/// when it has no room: the call is refused.
 fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Violation)!?u32 {
     const s = &vat.sessions[session];
     const key = answer_key(session, id);
@@ -5826,9 +5827,7 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
     if (s.answers_count >= answers_per_session_max(vat.options) or
         (shared and vat.answers_shared >= answers_shared_max(vat.options)))
     {
-        if (vat.answers.containsContext(key, vat.answer_ids())) {
-            return vat.violate("question id already in use");
-        }
+        try vat.refuse_for_room(session, id, elsewhere, .too_many_answers);
         return null;
     }
     // Within its bounds, the table has room for the session's answer.
@@ -5837,6 +5836,7 @@ fn answer_start(vat: *Vat, session: u16, id: u32, elsewhere: bool) (Error || Vio
     const p = vat.promise_new() orelse {
         const removed = vat.answers.swapRemoveContext(key, vat.answer_ids());
         assert(removed);
+        vat.reject_overloaded(session, id, elsewhere, .too_many_answers);
         return null;
     };
     entry.value_ptr.* = p;
@@ -5988,8 +5988,7 @@ fn handle_call(
     if (!vat.slot_any()) {
         return vat.refuse_for_room(session, id, elsewhere, .no_slot_for_results);
     }
-    const p = (try vat.answer_start(session, id, elsewhere)) orelse
-        return vat.reject_overloaded(session, id, elsewhere, .too_many_answers);
+    const p = (try vat.answer_start(session, id, elsewhere)) orelse return;
     const slot = &vat.slots[index];
     // The answer holds one reference and the call another, until routed.
     vat.promise_ref(p);
@@ -6227,8 +6226,7 @@ fn handle_bootstrap(
 ) (Error || Violation)!void {
     if (vat.answers_full(session)) return vat.park(session, frame);
     const id = b.get_question_id();
-    const p = (try vat.answer_start(session, id, false)) orelse
-        return vat.reject_overloaded(session, id, false, .too_many_answers);
+    const p = (try vat.answer_start(session, id, false)) orelse return;
     vat.promises[p].route = .local;
     // One client for the vat's life, as in C++, so every peer's bootstrap
     // shares one export.

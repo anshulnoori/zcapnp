@@ -12790,6 +12790,37 @@ test "a reused question id is a violation though no slot is free" {
     for (drivers) |driver| try test_reused_id_without_a_slot(driver);
 }
 
+/// With every answer kept, returned and unfinished, a Bootstrap that reuses
+/// a kept id breaks the protocol, and one with a new id is refused.
+fn test_reused_id_answers_full(driver: Driver, reuse: bool) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.answers_shared_max = 0;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), options);
+    defer raw.deinit(io);
+    for (0..options.calls_max) |q| {
+        try raw.send_bootstrap(io, @intCast(q));
+        var m = try raw.next_return(@intCast(q));
+        m.deinit();
+    }
+    if (reuse) return raw.expect_violation(io, 0);
+    try raw.send_bootstrap(io, 1000);
+    var m = try raw.next_return(1000);
+    defer m.deinit();
+    const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(.exception, ret.which());
+}
+
+test "a reused question id is a violation though no answer is free" {
+    for (drivers) |driver| {
+        try test_reused_id_answers_full(driver, true);
+        try test_reused_id_answers_full(driver, false);
+    }
+}
+
 /// With as few slots as `init` allows, a peer whose every call waits on the
 /// vat's call back to it is not held before its returns are read: they are
 /// what its calls wait on.
