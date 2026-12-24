@@ -11997,6 +11997,80 @@ test "a peer that never reads takes only its share of the slots" {
     for (drivers) |driver| try test_non_reading_peer_keeps_its_share(driver);
 }
 
+/// Holds every `foo`, each after a pause on the actor while `slow`.
+const SlowHoldFoo = struct {
+    inner: DeferFoo = .{},
+    slow: std.atomic.Value(bool) = .init(true),
+
+    pub const partial = true;
+
+    pub fn foo(self: *SlowHoldFoo, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
+        if (self.slow.load(.acquire)) testing.io.sleep(.fromMilliseconds(30), .awake) catch {};
+        return self.inner.foo(call);
+    }
+};
+
+// A call that unparks and takes an answer must not let the reader go on
+// while frames behind it still wait: each would take a slot. The slow
+// method gives a reader let go too early time to read ahead.
+fn test_unpark_keeps_reader_held(driver: Driver) !void {
+    const io = testing.io;
+    var impl: SlowHoldFoo = .{};
+    var raw: Raw = undefined;
+    try raw.init(io, driver, rpc.Server.of(TestInterface, &impl));
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const cap = try raw.bootstrap_export(io);
+    try raw.send_finish(io, 0, false);
+    const calls_max = Pair.options.calls_max;
+    const bound = rpc.Vat.read_ahead_max(Pair.options) + 1;
+    // The first `calls_max` take every answer; the rest park.
+    for (1..calls_max + 5 * bound + 1) |q| try raw.send_call(io, &minter, .{
+        .question = @intCast(q),
+        .target = cap,
+        .interface_id = TestInterface.type_id,
+        .method_id = TestInterface.Methods.foo.id,
+    });
+    var released: u32 = 0;
+    for (0..5) |round| {
+        // Each released answer unparks one call, which holds it again.
+        for (0..5000) |_| {
+            impl.inner.mutex.lockUncancelable(io);
+            const held = impl.inner.count;
+            impl.inner.mutex.unlock(io);
+            if (held == calls_max + released) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.NotSettled;
+        try io.sleep(.fromMilliseconds(20), .awake);
+        const u = try vat.sync(io);
+        try testing.expect(u.parked > 0 and u.parked <= bound);
+        if (round == 4) break;
+        impl.inner.mutex.lockUncancelable(io);
+        const d = &impl.inner.held[released];
+        try (try d.results(io)).set_x("late");
+        d.finish(io);
+        impl.inner.mutex.unlock(io);
+        released += 1;
+    }
+    impl.slow.store(false, .release);
+    impl.inner.mutex.lockUncancelable(io);
+    impl.inner.hold = false;
+    for (impl.inner.held[released..impl.inner.count]) |*d| {
+        try (try d.results(io)).set_x("late");
+        d.finish(io);
+    }
+    impl.inner.count = 0;
+    impl.inner.mutex.unlock(io);
+    while ((try vat.sync(io)).parked > 0) try io.sleep(.fromMilliseconds(1), .awake);
+}
+
+test "a call that unparks does not let the reader past the frames behind it" {
+    for (drivers) |driver| try test_unpark_keeps_reader_held(driver);
+}
+
 /// A peer that sends without reading is held once its replies and calls in
 /// flight reach its share, half the shared slots, and an honest peer beside
 /// it keeps getting results, not `overloaded`, with as few slots as `init`

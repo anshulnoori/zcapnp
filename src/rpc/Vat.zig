@@ -1076,6 +1076,9 @@ const Session = struct {
     /// The first parked frame waits for a free slot, not an answer: see
     /// `send_unimplemented`.
     parked_for_slot: bool = false,
+    /// `unpark` delivers the parked frames, which `parked` no longer
+    /// holds: the reader stays held until it is done. Actor only.
+    unparking: bool = false,
     /// The stream, which `shutdown` hangs up: a reader, a writer, or a
     /// handshake blocked on the peer would not end otherwise. The std.Io
     /// driver keeps it while the session is taken; io_uring, during the
@@ -1977,6 +1980,8 @@ fn writes_changed(vat: *Vat, s: *Session) void {
     s.gate.half_left = @min(s.gate.half_left, @max(1, window / 2));
     if (!s.parked.is_empty()) {
         vat.unparks.add(vat.session_of(s));
+    } else if (s.unparking) {
+        // `unpark` resumes the reader once no frame waits.
     } else if (s.gate.paused.load(.monotonic)) {
         s.gate.@"resume"(vat.io, read_ahead_max(vat.options));
         vat.touch(s);
@@ -2962,6 +2967,8 @@ fn unpark(vat: *Vat, session: u16) void {
     vat.slot_park_end(session);
     var list = s.parked;
     s.parked = .{};
+    s.unparking = true;
+    defer s.unparking = false;
     while (list.head != none) {
         // A call parked again, or the peer's replies reached their cap: the
         // frames left wait again, with the references they hold. After an
