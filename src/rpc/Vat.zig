@@ -1502,9 +1502,9 @@ touched: SessionSet = undefined,
 touch_enabled: bool = false,
 /// `unwritten_cap`, fixed once the slots are made.
 unwritten_limit: u32 = 0,
-/// Slots freed on the actor, or let go by the frame a driver holds one
-/// for, over the vat's life: a driver retries the connections that found
-/// none once it changes. Wraps.
+/// Slots freed on the actor, let go by the frame a driver holds one for,
+/// or given back by the io_uring driver, over the vat's life: a driver
+/// retries the connections that found none once it changes. Wraps.
 slots_freed: u32 = 0,
 /// The vat got `shutdown`: calls to local servers and promises fail.
 /// Atomic where `stream_keep` reads it, from an attaching task.

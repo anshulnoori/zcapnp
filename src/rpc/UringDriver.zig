@@ -83,7 +83,6 @@ current: []u16,
 starved: []u16,
 starved_count: u32 = 0,
 slots_freed_seen: u32 = 0,
-slot_given: bool = false,
 
 const Connection = struct {
     state: enum { free, open, closing } = .free,
@@ -548,9 +547,8 @@ fn mark_touched_and_starved(driver: *UringDriver) void {
     const vat = driver.vat;
     while (vat.touched_pop()) |session| driver.mark(session);
     if (driver.starved_count == 0) return;
-    if (vat.slots_freed == driver.slots_freed_seen and !driver.slot_given) return;
+    if (vat.slots_freed == driver.slots_freed_seen) return;
     driver.slots_freed_seen = vat.slots_freed;
-    driver.slot_given = false;
     for (driver.starved[0..driver.starved_count]) |session| {
         driver.connections[session].listed_starved = false;
         driver.mark(session);
@@ -1086,7 +1084,8 @@ fn release_read_slot(driver: *UringDriver, c: *Connection) void {
     // The kernel may still write into it.
     if (c.layer) |layer| assert(!layer.ws_direct);
     driver.vat.slot_give(driver.vat.io, c.read_slot);
-    driver.slot_given = true;
+    // Counted as freed, so the starved connections step again.
+    driver.vat.slots_freed +%= 1;
     c.read_slot = none;
     c.read_bytes = 0;
 }
