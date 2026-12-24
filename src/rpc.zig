@@ -24,6 +24,13 @@ else
     void;
 
 pub const Options = Vat.Options;
+/// What `Options.on_session` takes and is told, and what `Vat.metrics` and
+/// `Vat.session_usage` report.
+pub const SessionHook = Vat.SessionHook;
+pub const SessionEvent = Vat.SessionEvent;
+pub const Side = Vat.Side;
+pub const Metrics = Vat.Metrics;
+pub const SessionUsage = Vat.SessionUsage;
 /// `std.Io`, for generated code, which imports only `capnp`.
 pub const Io = std.Io;
 pub const Failure = Vat.Failure;

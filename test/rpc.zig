@@ -2652,11 +2652,11 @@ fn expect_abort(raw: *Raw) !void {
 
 /// What `Options.on_session` was told, read after a barrier.
 const SessionEvents = struct {
-    events: [8]rpc.Vat.SessionEvent = undefined,
+    events: [8]rpc.SessionEvent = undefined,
     kinds: [8]?rpc.wire.Exception.Type = undefined,
     count: u32 = 0,
 
-    fn record(context: *anyopaque, event: rpc.Vat.SessionEvent) void {
+    fn record(context: *anyopaque, event: rpc.SessionEvent) void {
         const self: *SessionEvents = @ptrCast(@alignCast(context));
         self.events[self.count] = event;
         // The reason lives only during the call.
@@ -2665,7 +2665,7 @@ const SessionEvents = struct {
         self.count += 1;
     }
 
-    fn expect(self: *const SessionEvents, i: u32, event: anytype, side: rpc.Vat.Side) !void {
+    fn expect(self: *const SessionEvents, i: u32, event: anytype, side: rpc.Side) !void {
         try testing.expectEqual(event, self.events[i].event);
         try testing.expectEqual(side, self.events[i].side);
     }
@@ -2722,7 +2722,7 @@ fn test_metrics(driver: Driver, remote: bool) !void {
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     const after = try vat.metrics(io);
-    const side: rpc.Vat.Side = if (remote) .remote else .local;
+    const side: rpc.Side = if (remote) .remote else .local;
     const kind: rpc.wire.Exception.Type = if (remote) .overloaded else .failed;
     try testing.expectEqual(1, after.aborted(side, kind));
     var aborts: u64 = 0;
@@ -2822,7 +2822,7 @@ test "metrics count no answers of a session torn down while its call runs" {
     d.step(io);
 }
 
-fn metrics_into(vat: *rpc.Vat, io: Io, done: *std.atomic.Value(bool)) rpc.Error!rpc.Vat.Metrics {
+fn metrics_into(vat: *rpc.Vat, io: Io, done: *std.atomic.Value(bool)) rpc.Error!rpc.Metrics {
     defer done.store(true, .release);
     return vat.metrics(io);
 }
@@ -2833,7 +2833,7 @@ const StreamingHook = struct {
     target: ?rpc.Client = null,
     sent: std.atomic.Value(bool) = .init(false),
 
-    fn call(context: *anyopaque, event: rpc.Vat.SessionEvent) void {
+    fn call(context: *anyopaque, event: rpc.SessionEvent) void {
         const self: *StreamingHook = @ptrCast(@alignCast(context));
         if (event.event != .close) return;
         const target: Streaming.Client = .{ .raw = self.target.? };
@@ -13122,7 +13122,7 @@ const HoldActor = struct {
     entered: std.atomic.Value(bool) = .init(false),
     go: std.atomic.Value(bool) = .init(false),
 
-    fn call(context: *anyopaque, event: rpc.Vat.SessionEvent) void {
+    fn call(context: *anyopaque, event: rpc.SessionEvent) void {
         const self: *HoldActor = @ptrCast(@alignCast(context));
         if (event.event != .open or !self.armed.swap(false, .acq_rel)) return;
         self.entered.store(true, .release);
