@@ -6468,7 +6468,8 @@ pub var test_slot_parks: if (builtin.is_test) std.atomic.Value(u64) else void =
     if (builtin.is_test) .init(0) else {};
 
 /// Tests only: the steps `call_waits_in` walked, on the actor.
-pub var test_walk_steps: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+pub var test_walk_steps: if (builtin.is_test) std.atomic.Value(u64) else void =
+    if (builtin.is_test) .init(0) else {};
 
 /// Whether the unsent call of promise `start` waits in `list`: in it, or
 /// behind calls and embargoes that do, or at a node that forwards to node
@@ -6477,7 +6478,7 @@ pub var test_walk_steps: if (builtin.is_test) u64 else void = if (builtin.is_tes
 fn call_waits_in(vat: *Vat, start: u32, list: *const List, node: u32, own: u32) bool {
     var p = start;
     for (0..vat.promises.len + vat.clients.len) |_| {
-        if (builtin.is_test) test_walk_steps += 1;
+        if (builtin.is_test) _ = test_walk_steps.fetchAdd(1, .monotonic);
         if (p == own) return true;
         const queue = vat.promises[p].queue orelse return false;
         if (queue == list) return true;

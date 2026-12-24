@@ -14807,7 +14807,7 @@ fn test_pipelined_chain_walks_little(driver: Driver) !void {
     var promises: [n]rpc.Promise(MoreStuff.Methods.echo) = undefined;
     var c = promise.client.raw.dup();
     _ = try vat.sync(io);
-    rpc.Vat.test_walk_steps = 0;
+    rpc.Vat.test_walk_steps.store(0, .monotonic);
     // Each call waits on the one before, down to the unresolved promise.
     for (&promises) |*p| {
         p.* = try send_now(try c.request(io, MoreStuff.Methods.echo), io);
@@ -14816,7 +14816,7 @@ fn test_pipelined_chain_walks_little(driver: Driver) !void {
         c = next.raw;
     }
     _ = try vat.sync(io);
-    const steps = rpc.Vat.test_walk_steps;
+    const steps = rpc.Vat.test_walk_steps.load(.monotonic);
     c.release(io);
     promise.resolver.reject(io, .init(.failed, "done"));
     for (&promises) |*p| {
@@ -14877,7 +14877,7 @@ fn test_self_answer_chain_walks_little(driver: Driver) !void {
         break :blk (try (try ret.get_results()).get_cap_table()).get(0).get_sender_promise();
     };
     _ = try raw.sync(io, 0);
-    rpc.Vat.test_walk_steps = 0;
+    rpc.Vat.test_walk_steps.store(0, .monotonic);
     // Each call waits on the one before, down to the unresolved promise.
     for (2..n + 2) |q| {
         try raw.send_call(io, &minter, .{
@@ -14890,7 +14890,7 @@ fn test_self_answer_chain_walks_little(driver: Driver) !void {
         });
     }
     _ = try raw.sync(io, 0);
-    const steps = rpc.Vat.test_walk_steps;
+    const steps = rpc.Vat.test_walk_steps.load(.monotonic);
     promise.resolver.reject(io, .init(.failed, "done"));
     _ = try raw.sync(io, 0);
     // A walk per call to the chain's root would take n(n-1)/2 = 2016.
