@@ -903,7 +903,7 @@ fn test_promise_resolve(driver: Driver) !void {
     var chained: Counter = .init(0);
     var target: TestInterfaceImpl = .{ .call_count = &chained };
     const local = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &target));
-    promise.resolver.resolve(io, local);
+    promise.resolver.resolve(io, .{ .raw = local });
     local.release(io);
 
     const response = try call.wait(io);
@@ -1020,7 +1020,7 @@ fn test_capability_server_set(driver: Driver) !void {
     const promise = try rpc.new_promise(TestInterface.Client, vat);
     defer promise.client.raw.release(io);
     var unwrap = try io.concurrent(client_local_server, .{ io, promise.client.raw });
-    promise.resolver.resolve(io, local);
+    promise.resolver.resolve(io, .{ .raw = local });
     try testing.expectEqual(@as(*anyopaque, &target), (try unwrap.await(io)).?.ptr);
 
     // So does a capability sent to the peer and back, once it returns.
@@ -1089,7 +1089,7 @@ fn test_unwraps_take_no_slot(driver: Driver) !void {
     // imports.
     var target: TestInterfaceImpl = .{ .call_count = &count };
     const local = try pair.client.vat.local_client(io, rpc.Server.of(TestInterface, &target));
-    promise.resolver.resolve(io, local);
+    promise.resolver.resolve(io, .{ .raw = local });
     local.release(io);
     for (unwraps[half..]) |*u| try testing.expectEqual(null, try u.await(io));
     _ = try probes_waiting(io, vat, 0);
@@ -1127,7 +1127,7 @@ fn test_promise_resolved_to_its_own_call(driver: Driver) !void {
             pipeline.raw.release(io);
             pipeline = next;
         }
-        promise.resolver.resolve(io, pipeline.raw);
+        promise.resolver.resolve(io, .{ .raw = pipeline.raw });
         try testing.expectError(error.Failed, first.wait(io));
         if (second) |*p| try testing.expectError(error.Failed, p.wait(io));
         try testing.expectError(error.Failed, expect_foo(io, .{ .raw = promise.client.raw }));
@@ -1154,9 +1154,7 @@ fn test_tail_call_on_a_promise_resolved_to_its_own_pipeline(driver: Driver) !voi
     var count: Counter = .init(0);
     var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count, .echo_mode = .tail };
     defer impl.deinit();
-    const server: t.TestMoreStuff.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(t.TestMoreStuff, &impl)),
-    };
+    const server = try rpc.local(t.TestMoreStuff, vat, io, &impl);
     defer server.raw.release(io);
     const before = try vat.sync(io);
 
@@ -1171,12 +1169,12 @@ fn test_tail_call_on_a_promise_resolved_to_its_own_pipeline(driver: Driver) !voi
         try testing.expectEqual(@as(u32, 1) + @intFromBool(forward), count.load(.monotonic));
         const pipeline = try echo.pipeline().get_cap(io);
         if (forward) {
-            first.resolver.resolve(io, second.client.raw);
+            first.resolver.resolve(io, second.client);
             _ = try vat.sync(io);
-            second.resolver.resolve(io, pipeline.raw);
+            second.resolver.resolve(io, .{ .raw = pipeline.raw });
         } else {
-            first.resolver.resolve(io, pipeline.raw);
-            second.resolver.resolve(io, server.raw);
+            first.resolver.resolve(io, .{ .raw = pipeline.raw });
+            second.resolver.resolve(io, server);
         }
         try testing.expectError(error.Failed, echo.wait(io));
         try testing.expectError(error.Failed, expect_foo(io, .{ .raw = first.client.raw }));
@@ -1204,9 +1202,9 @@ fn test_resolver_used_twice(driver: Driver) !void {
 
     const promise = try rpc.new_promise(TestInterface.Client, vat);
     defer promise.client.raw.release(io);
-    promise.resolver.resolve(io, local);
+    promise.resolver.resolve(io, .{ .raw = local });
     promise.resolver.reject(io, .init(.failed, "too late"));
-    promise.resolver.resolve(io, .{});
+    promise.resolver.resolve(io, .{ .raw = .{} });
     try expect_foo(io, promise.client);
     try testing.expectEqual(1, count.load(.monotonic));
 }
@@ -1592,9 +1590,7 @@ fn test_local_basic(driver: Driver) !void {
     const vat = try chain.add(io, driver, null);
     var count: Counter = .init(0);
     var impl: TestInterfaceImpl = .{ .call_count = &count };
-    const client: TestInterface.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-    };
+    const client = try rpc.local(TestInterface, vat, io, &impl);
     defer client.raw.release(io);
 
     var foo = try client.foo(io);
@@ -1654,9 +1650,7 @@ fn test_local_pipelining(driver: Driver, wait_first: bool) !void {
         .vat = vat,
     };
     defer impl.tasks.cancel(io);
-    const client: t.TestPipeline.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(t.TestPipeline, &impl)),
-    };
+    const client = try rpc.local(t.TestPipeline, vat, io, &impl);
     defer client.raw.release(io);
 
     var in_impl: TestInterfaceImpl = .{ .call_count = &chained };
@@ -1760,9 +1754,7 @@ fn test_pipeline_never_set(driver: Driver) !void {
         .pipeline_unset = true,
     };
     defer impl.tasks.cancel(io);
-    const client: t.TestPipeline.Client = .{
-        .raw = try impl.vat.local_client(io, rpc.Server.of(t.TestPipeline, &impl)),
-    };
+    const client = try rpc.local(t.TestPipeline, impl.vat, io, &impl);
     defer client.raw.release(io);
     const before = try impl.vat.sync(io);
 
@@ -2050,9 +2042,7 @@ fn test_tail_call_cancel_local(driver: Driver) !void {
     defer chain.deinit(io);
     const vat = try chain.add(io, driver, null);
     var caller_impl: TestTailCallerImpl = .{ .io = io };
-    const caller: TailCaller.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(TailCaller, &caller_impl)),
-    };
+    const caller = try rpc.local(TailCaller, vat, io, &caller_impl);
     defer caller.raw.release(io);
     var callee_impl: HangingTailCallee = .{};
     const callee = try vat.local_client(io, rpc.Server.of(TailCallee, &callee_impl));
@@ -2078,9 +2068,7 @@ fn test_call_cancel_local(driver: Driver, pipelined: bool) !void {
     defer chain.deinit(io);
     const vat = try chain.add(io, driver, null);
     var callee_impl: HangingTailCallee = .{};
-    const callee: TailCallee.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(TailCallee, &callee_impl)),
-    };
+    const callee = try rpc.local(TailCallee, vat, io, &callee_impl);
     defer callee.raw.release(io);
     var request = try callee.foo(io);
     defer request.deinit(io);
@@ -5521,9 +5509,7 @@ fn test_streaming_blocks_later_calls(driver: Driver) !void {
     defer chain.deinit(io);
     const vat = try chain.add(io, driver, null);
     var impl: TestStreamingImpl = .{};
-    const cap: Streaming.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(Streaming, &impl)),
-    };
+    const cap = try rpc.local(Streaming, vat, io, &impl);
     defer cap.raw.release(io);
 
     var p1 = try stream_i(io, cap, 123);
@@ -5566,9 +5552,7 @@ fn test_streaming_can_be_canceled(driver: Driver) !void {
     defer chain.deinit(io);
     const vat = try chain.add(io, driver, null);
     var impl: TestStreamingImpl = .{};
-    const cap: Streaming.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(Streaming, &impl)),
-    };
+    const cap = try rpc.local(Streaming, vat, io, &impl);
     defer cap.raw.release(io);
     const before = try vat.sync(io);
 
@@ -5609,9 +5593,7 @@ fn test_streaming_failure_cascades(driver: Driver) !void {
     defer chain.deinit(io);
     const vat = try chain.add(io, driver, null);
     var impl: TestStreamingImpl = .{ .j_should_throw = true };
-    const cap: Streaming.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(Streaming, &impl)),
-    };
+    const cap = try rpc.local(Streaming, vat, io, &impl);
     defer cap.raw.release(io);
 
     var p1 = try stream_i(io, cap, 123);
@@ -5693,7 +5675,7 @@ fn test_streaming_over_a_chain(driver: Driver) !void {
     try testing.expectEqual(0, sender.sent.load(.acquire));
     const client_session, _ = try chain.connect(io, 0, 1);
     const cap = try client.bootstrap(io, client_session);
-    promise.resolver.resolve(io, cap);
+    promise.resolver.resolve(io, .{ .raw = cap });
     cap.release(io);
     // The last call goes out from here, after the sender's, so it surely
     // comes before `finish_stream`.
@@ -8807,9 +8789,7 @@ test "a vat with a deferred handle never ended leaks at deinit" {
         try vat.init(counted.allocator(), io, Pair.options);
         var actor = try io.concurrent(rpc.IoDriver.run, .{&vat});
         var impl: KeepFoo = .{};
-        const client: TestInterface.Client = .{
-            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-        };
+        const client = try rpc.local(TestInterface, &vat, io, &impl);
         var promise = try send_now(try client.foo(io), io);
         try testing.expectEqual(1, (try vat.sync(io)).handles);
         if (end) impl.held.?.fail(io, .init(.failed, "ended"));
@@ -10053,7 +10033,7 @@ test "a client of another vat is refused" {
     try testing.expectError(error.InvalidCapability, (try request.params()).set_cap(foreign));
     const p = try rpc.new_promise(TestInterface.Client, &pair.client.vat);
     defer p.client.raw.release(io);
-    p.resolver.resolve(io, foreign.raw);
+    p.resolver.resolve(io, foreign);
     try testing.expectError(error.Failed, expect_foo(io, p.client));
 }
 
@@ -10768,7 +10748,7 @@ const FullInboxFoo = struct {
             };
             promise.deinit(self.io);
         }
-        pending.resolver.resolve(self.io, self.target.raw);
+        pending.resolver.resolve(self.io, self.target);
         try (try call.results()).set_x("done");
     }
 };
@@ -11604,7 +11584,7 @@ const ResolveAgain = struct {
     pub fn foo(self: *ResolveAgain, call: rpc.Call(TestInterface.Methods.foo)) rpc.Error!void {
         const p = try rpc.new_promise(TestInterface.Client, self.vat);
         defer p.client.raw.release(self.io);
-        for (0..self.vat.later.len + 1) |_| p.resolver.resolve(self.io, self.target.raw);
+        for (0..self.vat.later.len + 1) |_| p.resolver.resolve(self.io, self.target);
         try (try call.results()).set_x("done");
     }
 };
@@ -11628,14 +11608,10 @@ fn test_resolve_again(driver: Driver) !void {
         node.deinit();
     }
     var target_impl: SelfCaller = .{ .io = io, .again = .init(false) };
-    const target: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &target_impl)),
-    };
+    const target = try rpc.local(TestInterface, &node.vat, io, &target_impl);
     defer target.raw.release(io);
     var impl: ResolveAgain = .{ .io = io, .vat = &node.vat, .target = target };
-    const client: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-    };
+    const client = try rpc.local(TestInterface, &node.vat, io, &impl);
     defer client.raw.release(io);
     var promise = try send_now(try client.foo(io), io);
     defer promise.deinit(io);
@@ -11685,14 +11661,10 @@ fn test_deferred_end_full_inbox(driver: Driver) !void {
         node.deinit();
     }
     var held: DeferFoo = .{};
-    const target: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &held)),
-    };
+    const target = try rpc.local(TestInterface, &node.vat, io, &held);
     defer target.raw.release(io);
     var ender: FinishInMethod = .{ .held = &held };
-    const ender_cap: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &ender)),
-    };
+    const ender_cap = try rpc.local(TestInterface, &node.vat, io, &ender);
     defer ender_cap.raw.release(io);
     var first = try send_now(try target.foo(io), io);
     defer first.deinit(io);
@@ -11755,9 +11727,7 @@ fn test_stale_deferred(driver: Driver) !void {
         node.deinit();
     }
     var impl: DeferKeepThenFail = .{};
-    const client: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-    };
+    const client = try rpc.local(TestInterface, &node.vat, io, &impl);
     defer client.raw.release(io);
     var failed = try send_now(try client.foo(io), io);
     const stale_index = failed.raw.handle.index;
@@ -11853,9 +11823,7 @@ fn test_released_pipeline_resolves(driver: Driver) !void {
     // echo's `Return`: the client is released while the second runs, so
     // the `Return` comes in the same batch, before the drop is drained.
     var sleeper: Sleeper = .{ .io = io };
-    const slow: TestInterface.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &sleeper)),
-    };
+    const slow = try rpc.local(TestInterface, vat, io, &sleeper);
     defer slow.raw.release(io);
     var a0 = try send_now(try slow.foo(io), io);
     defer a0.deinit(io);
@@ -14541,9 +14509,7 @@ test "a deferred call a task ended before its method failed returns once" {
         defer chain.deinit(io);
         const vat = try chain.add(io, driver, null);
         var impl: TaskEndsThenFail = .{ .io = io };
-        const client: TestInterface.Client = .{
-            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-        };
+        const client = try rpc.local(TestInterface, vat, io, &impl);
         defer client.raw.release(io);
         var promise = try send_now(try client.foo(io), io);
         defer promise.deinit(io);
@@ -14943,15 +14909,11 @@ test "a handle whose method failed frees its results once and keeps its params" 
         defer chain.deinit(io);
         const vat = try chain.add(io, driver, null);
         var impl: WriteDeferFail = .{};
-        const client: TestInterface.Client = .{
-            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-        };
+        const client = try rpc.local(TestInterface, vat, io, &impl);
         defer client.raw.release(io);
         var count: Counter = .init(0);
         var other_impl: TestInterfaceImpl = .{ .call_count = &count };
-        const other: TestInterface.Client = .{
-            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &other_impl)),
-        };
+        const other = try rpc.local(TestInterface, vat, io, &other_impl);
         defer other.raw.release(io);
         const before = try vat.sync(io);
         var request = try client.foo(io);
@@ -14991,14 +14953,10 @@ fn test_deferred_tail_slots(comptime Impl: type, driver: Driver) !void {
         node.deinit();
     }
     var far: DeferFoo = .{ .hold = false };
-    const target: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &far)),
-    };
+    const target = try rpc.local(TestInterface, &node.vat, io, &far);
     defer target.raw.release(io);
     var impl: Impl = .{};
-    const client: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-    };
+    const client = try rpc.local(TestInterface, &node.vat, io, &impl);
     defer client.raw.release(io);
     const before = try node.vat.sync(io);
     var promise = try send_now(try client.foo(io), io);
@@ -15062,9 +15020,7 @@ fn test_deferred_end_keeps_next_tag(driver: Driver) !void {
         node.deinit();
     }
     var impl: ReusedDeferFoo = .{};
-    const client: TestInterface.Client = .{
-        .raw = try node.vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-    };
+    const client = try rpc.local(TestInterface, &node.vat, io, &impl);
     defer client.raw.release(io);
     var first = try send_now(try client.foo(io), io);
     _ = try node.vat.sync(io);
@@ -15109,9 +15065,7 @@ test "a pipeline set through the handle of a deferred call whose method failed i
         defer chain.deinit(io);
         const vat = try chain.add(io, driver, null);
         var impl: WriteDeferFail = .{};
-        const client: TestInterface.Client = .{
-            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-        };
+        const client = try rpc.local(TestInterface, vat, io, &impl);
         defer client.raw.release(io);
         const before = try vat.sync(io);
         var failed = try send_now(try client.foo(io), io);
@@ -15150,9 +15104,7 @@ test "a pipeline set through a handle after its finish is dropped" {
         defer chain.deinit(io);
         const vat = try chain.add(io, driver, null);
         var impl: DeferHoldFoo = .{};
-        const client: TestInterface.Client = .{
-            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-        };
+        const client = try rpc.local(TestInterface, vat, io, &impl);
         defer client.raw.release(io);
         const before = try vat.sync(io);
         var promise = try send_now(try client.foo(io), io);
@@ -15295,9 +15247,7 @@ test "one long wait does not keep the waiter spin off" {
         defer chain.deinit(io);
         const vat = try chain.add(io, driver, null);
         var impl: DeferHoldFoo = .{};
-        const client: TestInterface.Client = .{
-            .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-        };
+        const client = try rpc.local(TestInterface, vat, io, &impl);
         defer client.raw.release(io);
         var promise = try send_now(try client.foo(io), io);
         defer promise.deinit(io);
@@ -15356,9 +15306,7 @@ test "a Call kept past its method is not running in a later method" {
     try actors.concurrent(io, rpc.IoDriver.run, .{&vat});
     defer rpc.IoDriver.shutdown(&vat, io);
     var impl: KeepsCall = .{};
-    const client: TestInterface.Client = .{
-        .raw = try vat.local_client(io, rpc.Server.of(TestInterface, &impl)),
-    };
+    const client = try rpc.local(TestInterface, &vat, io, &impl);
     defer client.raw.release(io);
     inline for (.{ "foo", "bar" }) |name| {
         var request = try @field(TestInterface.Client, name)(client, io);

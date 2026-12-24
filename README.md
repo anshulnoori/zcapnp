@@ -215,7 +215,8 @@ fail too, and a local server fails every later call. `send_stream` takes
 its request even when it fails. From a server method, it returns once the
 call is queued, without waiting for the window, which would wait for the
 method itself; a proxy that forwards a stream should use a tail call.
-`rpc.new_promise(C, vat)` makes a promise capability and its resolver.
+`rpc.new_promise(C, vat)` makes a promise capability and its resolver,
+which takes only a `C`.
 Calls to the promise, local or from a peer it was passed to, wait until
 `resolve` or `reject` runs, then go to the resolution in order.
 `Client.local_server(io)` unwraps a client to the server in this program

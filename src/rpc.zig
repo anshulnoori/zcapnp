@@ -108,37 +108,45 @@ pub const Client = struct {
     }
 };
 
-/// Resolves a promise capability made by `new_promise`. Call `resolve` or
-/// `reject` once: the promise keeps the first resolution, and later calls
-/// do nothing.
-pub const Resolver = struct {
-    node: Client,
+/// Resolves a promise capability of type `C` made by `new_promise`. Call
+/// `resolve` or `reject` once: the promise keeps the first resolution, and
+/// later calls do nothing.
+pub fn Resolver(comptime C: type) type {
+    return struct {
+        node: Client,
 
-    /// Calls to the promise go to `to` from now on. The caller keeps its
-    /// own reference to `to`.
-    pub fn resolve(self: Resolver, io: Io, to: Client) void {
-        // A client of another vat is none of this vat's capabilities.
-        if (to.vat != null and to.vat != self.node.vat) {
-            return self.reject(io, .init(.failed, "capability of another vat"));
+        /// Calls to the promise go to `to` from now on. The caller keeps
+        /// its own reference to `to`.
+        pub fn resolve(self: @This(), io: Io, to: C) void {
+            // A client of another vat is none of this vat's capabilities.
+            if (to.raw.vat != null and to.raw.vat != self.node.vat) {
+                return self.reject(io, .init(.failed, "capability of another vat"));
+            }
+            self.node.vat.?.promise_resolve(io, self.node, to.raw.dup());
         }
-        self.node.vat.?.promise_resolve(io, self.node, to.dup());
-    }
 
-    /// Calls to the promise fail with `failure` from now on.
-    /// When no capability is free to carry `failure`, the promise breaks
-    /// with a generic one instead.
-    pub fn reject(self: Resolver, io: Io, failure: Failure) void {
-        const vat = self.node.vat.?;
-        vat.promise_resolve(io, self.node, vat.broken_client(failure) catch .{});
-    }
-};
+        /// Calls to the promise fail with `failure` from now on.
+        /// When no capability is free to carry `failure`, the promise breaks
+        /// with a generic one instead.
+        pub fn reject(self: @This(), io: Io, failure: Failure) void {
+            const vat = self.node.vat.?;
+            vat.promise_resolve(io, self.node, vat.broken_client(failure) catch .{});
+        }
+    };
+}
 
 /// A promise capability of type `C`, a generated client type, that this
 /// program resolves later, and its resolver. Calls made to it before it
 /// resolves wait, and then go to its resolution in order.
-pub fn new_promise(comptime C: type, vat: *Vat) Error!struct { client: C, resolver: Resolver } {
+pub fn new_promise(comptime C: type, vat: *Vat) Error!struct { client: C, resolver: Resolver(C) } {
     const node = try vat.promise_client();
     return .{ .client = .{ .raw = node }, .resolver = .{ .node = node } };
+}
+
+/// A client of `Interface`, a generated interface type, served by `impl` in
+/// this vat, as `Server.of(Interface, impl)` serves it.
+pub fn local(comptime Interface: type, vat: *Vat, io: Io, impl: anytype) Error!Interface.Client {
+    return .{ .raw = try vat.local_client(io, Server.of(Interface, impl)) };
 }
 
 /// What generated server code implements: one function that dispatches a

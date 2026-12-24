@@ -704,7 +704,7 @@ fn promise_resolve(vat: *rpc.Vat, io: Io, client: MoreStuff.Client) !void {
     var chained: Counter = .init(0);
     var impl: TestInterfaceImpl = .{ .count = &chained };
     const local = try vat.local_client(io, rpc.Server.of(TestInterface, &impl));
-    promise.resolver.resolve(io, local);
+    promise.resolver.resolve(io, .{ .raw = local });
     local.release(io);
     try expect_bar(io, &call);
     try expect_bar(io, &call2);
