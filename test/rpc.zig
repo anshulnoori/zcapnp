@@ -16623,6 +16623,17 @@ fn test_tls_short_record(driver: Driver, body: []const u8, padding: usize, ends:
 // reading a KeyUpdate rewrites the keys and sequence number writing uses.
 // test/run.sh runs this under ThreadSanitizer, which sees any race.
 test "a TLS peer's KeyUpdate races no write of the std.Io driver" {
+    try test_tls_key_update(.tls);
+}
+
+test "a TLS peer's KeyUpdate is answered on io_uring" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try test_tls_key_update(.uring_tls);
+}
+
+/// The peer sends KeyUpdate(update_requested) between Bootstraps: the vat
+/// answers each under its old keys before it writes under new ones.
+fn test_tls_key_update(driver: Driver) !void {
     const io = testing.io;
     var count: Counter = .init(0);
     var impl: TestInterfaceImpl = .{ .call_count = &count };
@@ -16631,7 +16642,7 @@ test "a TLS peer's KeyUpdate races no write of the std.Io driver" {
     var actors: Io.Group = .init;
     var connections: Io.Group = .init;
     var node: Node = undefined;
-    try node.start(io, .tls, options, &actors);
+    try node.start(io, driver, options, &actors);
     defer {
         node.stop(io);
         connections.cancel(io);
