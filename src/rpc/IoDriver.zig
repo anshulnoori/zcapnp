@@ -4,7 +4,8 @@
 //! method is known by a thread-local flag, so the `std.Io` must run each
 //! task on its own thread while a method runs, as `std.Io.Threaded` does.
 //! A connection may run over TLS, as its client, and over WebSocket: see
-//! `Transport`.
+//! `Transport`. Each connection's task keeps its `Link`, about 130 KiB, on
+//! its stack.
 
 const std = @import("std");
 const assert = std.debug.assert;

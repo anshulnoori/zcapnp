@@ -33,7 +33,10 @@ pub const Options = struct {
     reader: layout.ReaderOptions = .{},
     /// The largest message, framing included, sent or received: at least
     /// 16 KiB, a multiple of 8. A peer that sends a larger one is aborted;
-    /// a larger outgoing message fails with `error.MessageTooLarge`.
+    /// a larger outgoing message fails with `error.MessageTooLarge`. A
+    /// message this vat does not handle is echoed as `unimplemented`, 16
+    /// bytes larger: one less than 16 bytes short of the limit aborts the
+    /// session instead, where C++ echoes it.
     message_bytes_max: u32 = 256 * 1024,
     /// Connections open at once. A driver's `attach` waits for one past
     /// it, so idle peers can hold every session: a server that accepts
@@ -64,8 +67,10 @@ pub const Options = struct {
     calls_max: u16 = 16,
     /// Answers past each connection's own `calls_max` that all
     /// connections share, as a client that holds many responses at once
-    /// needs. Null is `sessions_max * calls_max`. A vat with many sessions
-    /// that each hold few responses can set it far lower.
+    /// needs. One connection takes at most `4 * calls_max` of them (see
+    /// `answers_per_session_max`), so to let one hold more, raise
+    /// `calls_max`. Null is `sessions_max * calls_max`. A vat with many
+    /// sessions that each hold few responses can set it far lower.
     answers_shared_max: ?u32 = null,
     /// Capabilities on one connection, in each direction: given by the
     /// peer, and given to it.
@@ -77,13 +82,19 @@ pub const Options = struct {
     /// keeps one slot of them to read with, so its reader never waits on
     /// another peer while its own frames hold none. Past the rest, a call
     /// whose results find no slot is answered `overloaded`, and readers
-    /// and tasks wait. Null is the most the sessions can hold at once,
-    /// which never runs short: see `slots_count`. The buffer reserves
+    /// and tasks wait. Null is the most the sessions can hold at once, and
+    /// `calls_max` more for local calls, which peers never run short of:
+    /// see `slots_count`. Local requests, results and pipelines take from
+    /// the same slots, so local code that holds more than that can make a
+    /// peer's calls fail `overloaded`. The buffer reserves
     /// `slots_max * message_bytes_max` bytes of address space.
     slots_max: ?u32 = null,
     /// The capability a peer's `Bootstrap` gets.
     bootstrap: ?Server = null,
-    /// Told on the actor when a session opens, aborts, and closes. It runs
+    /// Told on the actor when a session opens, aborts, and closes. A
+    /// session opens before its transport's handshake: one whose handshake
+    /// fails, as a port scanner's does, opens, aborts `disconnected`, and
+    /// closes, counted in `sessions_accepted`. It runs
     /// as a server method does, and may call what a method may: make and
     /// drop capabilities, and send calls, which go once it returns. Waiting
     /// for the vat, in `sync`, `metrics`, `session_usage`, or on a promise,
@@ -100,7 +111,8 @@ pub const SessionEvent = struct {
     session: u16,
     event: enum { open, abort, close },
     side: Side = .local,
-    /// The `Abort`'s exception.
+    /// The `Abort`'s exception, valid only while the hook runs: copy it to
+    /// keep it.
     reason: ?*const Failure = null,
 };
 
@@ -2308,6 +2320,7 @@ pub fn sync(vat: *Vat, io: Io) Error!Usage {
 }
 
 /// The vat's counters and gauges, read through a barrier like `sync`'s.
+/// The actor counts the slots in use, in time linear in `slots_max`.
 pub fn metrics(vat: *Vat, io: Io) Error!Metrics {
     var s: Snapshot(Metrics) = .{};
     return vat.snapshot(io, Metrics, &s, .{ .metrics = &s });
@@ -5743,6 +5756,9 @@ fn answer_ids(vat: *const Vat) AnswerContext {
     return .{ .seed = vat.ids.seed };
 }
 
+/// Answers call `id` `overloaded` and keeps no answer for it. A call the
+/// peer pipelined on it then fails `failed`, where C++, which refuses no
+/// call for want of room, would fail it as the call failed.
 fn reject_overloaded(vat: *Vat, session: u16, id: u32, reason: []const u8) void {
     const failure: Failure = .init(.overloaded, reason);
     vat.queue_record(session, .{ .@"return" = .{
