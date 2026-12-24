@@ -7642,12 +7642,16 @@ test "a response moved after results still reads" {
     try testing.expectEqualStrings("foo", try results.get_x());
 }
 
+/// A stack too small for one frame per link or call, as a check that the
+/// actor loops; ThreadSanitizer's frames take four times as much.
+const small_stack_bytes: usize = if (builtin.sanitize_thread) 1024 * 1024 else 256 * 1024;
+
 /// A peer chains tail links with `takeFromOtherQuestion` on calls the vat
 /// forwards back to it, then frees the chain from its head.
 fn test_take_chain_frees(driver: Driver) !void {
     // The vat's actor runs with a small stack, which one frame per link
     // would overflow.
-    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .stack_size = small_stack_bytes });
     defer threaded.deinit();
     const io = threaded.io();
     const n = 2000;
@@ -8871,7 +8875,7 @@ test "completing a linked answer does not complete a promise reusing its questio
 fn test_waiting_calls_free_in_a_loop(driver: Driver) !void {
     // The vat's actor runs with a small stack, which one frame per waiting
     // call would overflow.
-    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .stack_size = small_stack_bytes });
     defer threaded.deinit();
     const io = threaded.io();
     const n = 500;
