@@ -17752,3 +17752,306 @@ fn send_provide(peer: *Raw, io: Io, question: u32, target: u32) !void {
     (try provide.init_target()).set_imported_cap(target);
     try peer.send_message(io, &msg);
 }
+
+/// With as few slots as `init` allows and one shared slot free, two peers'
+/// calls are each read into the session's own read slot and deferred. The
+/// first call's results take the free slot; the second's wait for the
+/// second peer's `Finish`es, which its reader must have a slot to read:
+/// a call must not keep the session's own (`reserve_move`), or the
+/// server's task waits for good. Each call is answered or refused.
+fn test_finishes_with_one_slot_free(driver: Driver) !void {
+    const io = testing.io;
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    var impl: DeferEchoes = .{};
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(MoreStuff, &impl), options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    const a, const b = try loopback(io);
+    rpc.no_delay(a);
+    var other: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = undefined };
+    other.reader = a.reader(io, &other.read_buffer);
+    other.session = try raw.node.attach(io, &raw.connections, b);
+    defer other.stream.close(io);
+    const ids = [2]u32{ try raw.bootstrap_export(io), try other.bootstrap_export(io) };
+    try raw.send_finish(io, 0, false);
+    try other.send_finish(io, 0, false);
+    var frames: u64 = 4;
+    // The second peer keeps three responses.
+    for (1..4) |q| {
+        try other.send_bootstrap(io, @intCast(q));
+        frames += 1;
+        var reply = try other.next_return(@intCast(q));
+        reply.deinit();
+    }
+    while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+    while (@atomicLoad(u32, &vat.slots_cached, .monotonic) > 0) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Every other shared slot held, as other peers' answers would.
+    var taken: std.ArrayList(u32) = .empty;
+    defer taken.deinit(testing.allocator);
+    defer for (taken.items) |s| vat.slots_free.put(io, s);
+    while (vat.slots_free.try_take()) |s| try taken.append(testing.allocator, s);
+    try testing.expect(taken.items.len > 1);
+    vat.slots_free.put(io, taken.pop().?);
+    for ([2]*Raw{ &raw, &other }, ids) |p, id| {
+        try p.send_call(io, &minter, .{
+            .question = 100,
+            .target = id,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.echo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        frames += 1;
+        while ((try vat.sync(io)).frames_received < frames) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var done: std.atomic.Value(bool) = .init(false);
+    var finisher = try io.concurrent(DeferEchoes.finish_all_task, .{ &impl, io, &done });
+    defer finisher.await(io);
+    for (1..4) |q| try other.send_finish(io, @intCast(q), true);
+    for (0..2000) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else {
+        for (taken.items) |s| vat.slots_free.put(io, s);
+        taken.clearRetainingCapacity();
+        return error.FinishesUnread;
+    }
+    for ([2]*Raw{ &raw, &other }) |p| {
+        var reply = try p.next_return(100);
+        defer reply.deinit();
+        const ret = try (try reply.get_root(rpc.wire.Message)).get_return();
+        if (ret.which() == .results) continue;
+        try testing.expectEqual(.overloaded, (try ret.get_exception()).get_type());
+    }
+}
+
+test "a call read into a session's own slot leaves its reader one" {
+    for (drivers) |driver| try test_finishes_with_one_slot_free(driver);
+}
+
+/// Defers each `echo`, and returns its capability once told to: results
+/// holding a capability keep their slot until the peer's `Finish`.
+const DeferEchoes = struct {
+    held: [8]rpc.Deferred(MoreStuff.Methods.echo) = undefined,
+    count: u32 = 0,
+    mutex: Io.Mutex = .init,
+
+    pub const partial = true;
+
+    pub fn echo(self: *DeferEchoes, call: rpc.Call(MoreStuff.Methods.echo)) rpc.Error!void {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.held[self.count] = call.defer_return();
+        self.count += 1;
+    }
+
+    fn finish_all_task(self: *DeferEchoes, io: Io, done: *std.atomic.Value(bool)) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.held[0..self.count]) |*d| {
+            const cap = (d.params() catch unreachable).get_cap() catch unreachable;
+            (d.results(io) catch unreachable).set_cap(cap) catch unreachable;
+            d.finish(io);
+        }
+        self.count = 0;
+        done.store(true, .release);
+    }
+};
+
+/// A reader of `SlotStack.take_or` in a task of its own, with its own
+/// reserve, as a std.Io session's reader waits for a slot.
+const SlotReader = struct {
+    reserve: std.atomic.Value(bool) = .init(false),
+    index: std.atomic.Value(u32) = .init(100),
+    ended: std.atomic.Value(bool) = .init(false),
+    r: rpc.Vat.SlotStack.Reader = .{},
+    /// The slot it took, `null_got` for none, or `waiting`.
+    got: std.atomic.Value(u32) = .init(waiting),
+
+    const waiting = std.math.maxInt(u32) - 1;
+    const null_got = std.math.maxInt(u32) - 2;
+
+    fn run(p: *SlotReader, st: *rpc.Vat.SlotStack, io: Io) void {
+        const got = st.take_or(io, &p.reserve, &p.index, &p.ended, &p.r) catch return;
+        p.got.store(got orelse null_got, .release);
+    }
+
+    fn wait_queued(p: *SlotReader, st: *rpc.Vat.SlotStack, io: Io) !void {
+        for (0..2000) |_| {
+            st.mutex.lockUncancelable(io);
+            const queued = p.r.queued;
+            st.mutex.unlock(io);
+            if (queued) return;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.NotQueued;
+    }
+
+    fn wait_got(p: *SlotReader, io: Io) !u32 {
+        for (0..2000) |_| {
+            const got = p.got.load(.acquire);
+            if (got != waiting) return got;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.ReaderNotWoken;
+    }
+};
+
+test "a slot a task puts back wakes a reader waiting for one" {
+    const io = testing.io;
+    var below: [8]u32 = undefined;
+    var st: rpc.Vat.SlotStack = .{ .below = &below };
+    var p: SlotReader = .{};
+    var task = try io.concurrent(SlotReader.run, .{ &p, &st, io });
+    defer task.cancel(io);
+    try p.wait_queued(&st, io);
+    st.put(io, 3);
+    try testing.expectEqual(3, try p.wait_got(io));
+}
+
+test "a reader woken for a slot that leaves with its own passes the wake on" {
+    const io = testing.io;
+    var below: [8]u32 = undefined;
+    var st: rpc.Vat.SlotStack = .{ .below = &below };
+    var first: SlotReader = .{};
+    var second: SlotReader = .{};
+    var a = try io.concurrent(SlotReader.run, .{ &first, &st, io });
+    defer a.cancel(io);
+    try first.wait_queued(&st, io);
+    var b = try io.concurrent(SlotReader.run, .{ &second, &st, io });
+    defer b.cancel(io);
+    try second.wait_queued(&st, io);
+    // The first reader's own slot frees with no wake of its own yet: the
+    // put wakes it, and it takes its own, leaving slot 5 to the second.
+    first.reserve.store(true, .seq_cst);
+    st.put(io, 5);
+    try testing.expectEqual(100, try first.wait_got(io));
+    try testing.expectEqual(5, try second.wait_got(io));
+}
+
+test "closing the slots wakes every waiting reader" {
+    const io = testing.io;
+    var below: [8]u32 = undefined;
+    var st: rpc.Vat.SlotStack = .{ .below = &below };
+    var readers: [2]SlotReader = .{ .{}, .{} };
+    var a = try io.concurrent(SlotReader.run, .{ &readers[0], &st, io });
+    defer a.cancel(io);
+    var b = try io.concurrent(SlotReader.run, .{ &readers[1], &st, io });
+    defer b.cancel(io);
+    for (&readers) |*p| try p.wait_queued(&st, io);
+    st.close(io);
+    for (&readers) |*p| try testing.expectEqual(SlotReader.null_got, try p.wait_got(io));
+}
+
+test "a session's own slot wakes its reader, not the first waiting" {
+    const io = testing.io;
+    var below: [8]u32 = undefined;
+    var st: rpc.Vat.SlotStack = .{ .below = &below };
+    var first: SlotReader = .{};
+    var second: SlotReader = .{};
+    var a = try io.concurrent(SlotReader.run, .{ &first, &st, io });
+    defer a.cancel(io);
+    try first.wait_queued(&st, io);
+    var b = try io.concurrent(SlotReader.run, .{ &second, &st, io });
+    defer b.cancel(io);
+    try second.wait_queued(&st, io);
+    // As `reserve_put` frees the second reader's own slot.
+    second.reserve.store(true, .seq_cst);
+    st.wake(io, &second.r);
+    try testing.expectEqual(100, try second.wait_got(io));
+    try testing.expectEqual(SlotReader.waiting, first.got.load(.acquire));
+}
+
+// As "returns parked while replies are held go on with answers full", with
+// a call and then a `Release` of its target parked behind the returns. Once
+// the replies are written, the returns go on while answers are still full,
+// so the call parks again: the `Release` behind it must stay parked too,
+// or it is handled before the call it follows (E-order).
+test "frames behind a call that parks again stay parked behind it" {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestMoreStuffImpl = .{ .io = io, .call_count = &count };
+    defer impl.deinit();
+    var options = Pair.options;
+    options.slots_max = rpc.Vat.slots_min(options);
+    options.bootstrap = rpc.Server.of(MoreStuff, &impl);
+    var vat: rpc.Vat = undefined;
+    try vat.init(testing.allocator, io, options);
+    defer vat.deinit();
+    impl.vat = &vat;
+    const a, const b = try loopback(io);
+    defer a.close(io);
+    defer b.close(io);
+    var d: HandDriver = .{ .vat = &vat, .session = try vat.session_take(io), .stream = b, .reader = undefined };
+    d.reader = b.reader(io, &d.read_buffer);
+    vat.apply(.{ .open = d.session });
+    var peer: Raw = .{ .node = undefined, .stream = a, .reader = undefined, .session = d.session };
+    peer.reader = a.reader(io, &peer.read_buffer);
+    var minter: Minter = undefined;
+    try minter.init(io);
+    defer minter.deinit();
+    try peer.send_bootstrap(io, 0);
+    try d.read(io);
+    try d.write(io, false, 64);
+    const target = try peer.return_export(0);
+    try peer.send_finish(io, 0, false);
+    try d.read(io);
+    const calls = options.calls_max;
+    for (1..calls + 1) |question| {
+        try peer.send_call(io, &minter, .{
+            .question = @intCast(question),
+            .target = target,
+            .interface_id = MoreStuff.type_id,
+            .method_id = MoreStuff.Methods.call_foo.id,
+            .caps = &.{.{ .sender_hosted = 7 }},
+        });
+        try d.read(io);
+        try d.write(io, question == calls, 64);
+    }
+    const s = &vat.sessions[d.session];
+    var callbacks: [Pair.options.calls_max]u32 = undefined;
+    for (callbacks[0..calls]) |*q| q.* = try peer.next_call();
+    try peer.send_return_caps(io, &minter, callbacks[0], &.{});
+    try peer.send_call(io, &minter, .{
+        .question = 50,
+        .target = target,
+        .interface_id = MoreStuff.type_id,
+        .method_id = MoreStuff.Methods.get_null.id,
+    });
+    {
+        var msg: capnp.MessageBuilder = try .init(testing.allocator);
+        defer msg.deinit();
+        const release = try (try msg.init_root(rpc.wire.Message)).init_release();
+        release.set_id(target);
+        release.set_reference_count(1);
+        try peer.send_message(io, &msg);
+    }
+    // The return, the call and the release park behind the held replies.
+    for (0..3) |_| try d.read(io);
+    var parked: u32 = 0;
+    var at = s.parked.head;
+    while (at != std.math.maxInt(u32)) : (at = vat.slots[at].next) parked += 1;
+    try testing.expectEqual(3, parked);
+    d.release(io);
+    parked = 0;
+    at = s.parked.head;
+    while (at != std.math.maxInt(u32)) : (at = vat.slots[at].next) parked += 1;
+    // The call parked again, and the release behind it.
+    try testing.expectEqual(2, parked);
+    for (callbacks[1..calls]) |q| try peer.send_return_caps(io, &minter, q, &.{});
+    // Read as slots free: the tasks ending the calls take some meanwhile.
+    var unread: u32 = calls - 1;
+    for (0..2000) |_| {
+        d.step(io);
+        try d.write(io, false, 64);
+        if (unread > 0) {
+            if (d.read(io)) unread -= 1 else |err| if (err != error.NoSlot) return err;
+        }
+        if (unread == 0 and s.answers_pending == 0 and s.parked.head == std.math.maxInt(u32)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.CallsStalled;
+}
