@@ -3816,7 +3816,6 @@ fn promise_new(vat: *Vat) ?u32 {
 /// The caller let go of promise `index`. A call still waiting unsent in
 /// this vat, which nothing else wants the result of, never runs, as in
 /// C++: the caller held one reference, and the waiting call the other. A
-/// deferred local call nothing else wants is canceled. A
 /// stream call runs still: its sender lets go of it without waiting from
 /// a server method, where C++'s flow control would keep it.
 fn promise_drop(vat: *Vat, index: u32) void {
@@ -3826,12 +3825,6 @@ fn promise_drop(vat: *Vat, index: u32) void {
         assert(vat.slots[at].promise.index == index);
         vat.list_remove(at);
         vat.fail_call(at, .init(.failed, "canceled"));
-    } else if (p.state == .pending and p.route == .local and
-        p.deferred_held.load(.acquire) != 0 and p.refs.load(.monotonic) == 2)
-    {
-        // Only the deferred handle holds the call now: its server sees it
-        // canceled, as a peer's `Finish` and a dropped caller's tail call do.
-        @atomicStore(bool, &p.canceled, true, .monotonic);
     }
     vat.promise_unref(index);
 }
@@ -3844,8 +3837,17 @@ fn promise_ref(vat: *Vat, index: u32) void {
 }
 
 fn promise_unref(vat: *Vat, index: u32) void {
-    const before = vat.promises[index].refs.fetchSub(1, .acq_rel);
+    const p = &vat.promises[index];
+    const before = p.refs.fetchSub(1, .acq_rel);
     assert(before > 0);
+    // Only a deferred local call's handle holds it now, whichever of the
+    // promise and its pipelines went last: its server sees it canceled, as
+    // a peer's `Finish` and a dropped caller's tail call do.
+    if (before == 2 and p.state == .pending and p.route == .local and p.answer == null and
+        p.deferred_held.load(.acquire) != 0)
+    {
+        @atomicStore(bool, &p.canceled, true, .monotonic);
+    }
     // Nobody wants the result any more: a remote call is canceled, and its
     // entry is freed with its `Return`.
     if (before == 1 and vat.promise_free_ready(index)) vat.promise_free_now(index);

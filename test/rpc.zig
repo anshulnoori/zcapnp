@@ -2070,8 +2070,9 @@ fn test_tail_call_cancel_local(driver: Driver) !void {
 
 /// Dropping a call to a local server cancels it, as a peer's `Finish` does
 /// and as `rpc.c++` cancels a dropped promise: the server's deferred call
-/// sees it.
-fn test_call_cancel_local(driver: Driver) !void {
+/// sees it once the promise and a capability pipelined on it are both gone,
+/// whichever goes last (`pipelined`).
+fn test_call_cancel_local(driver: Driver, pipelined: bool) !void {
     const io = testing.io;
     var chain: Chain = .{};
     defer chain.deinit(io);
@@ -2084,11 +2085,17 @@ fn test_call_cancel_local(driver: Driver) !void {
     var request = try callee.foo(io);
     defer request.deinit(io);
     var promise = try request.send(io);
+    const c = if (pipelined) try promise.pipeline().get_c(io) else null;
     _ = try vat.sync(io);
     try testing.expectEqual(1, callee_impl.count);
     try testing.expect(!callee_impl.deferred.?.is_canceled());
     promise.deinit(io);
     _ = try vat.sync(io);
+    if (c) |cap| {
+        try testing.expect(!callee_impl.deferred.?.is_canceled());
+        cap.raw.release(io);
+        _ = try vat.sync(io);
+    }
     try testing.expect(callee_impl.deferred.?.is_canceled());
     callee_impl.deferred.?.fail(io, .init(.failed, "canceled"));
     _ = try vat.sync(io);
@@ -6159,7 +6166,7 @@ test "local: TailCallCancel" {
 }
 
 test "dropping a call to a local server cancels it" {
-    for (drivers) |driver| try test_call_cancel_local(driver);
+    for (drivers) |driver| for ([_]bool{ false, true }) |pipelined| try test_call_cancel_local(driver, pipelined);
 }
 
 test "TailCallCancelRace" {
