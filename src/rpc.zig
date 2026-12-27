@@ -546,6 +546,12 @@ pub fn Call(comptime M: type) type {
             assert(self.running());
             return self.ctx.is_canceled();
         }
+
+        /// The session whose peer made the call, for `Vat.abort`, or null
+        /// for a call from this vat. Read it in the method.
+        pub fn session(self: Self) ?Vat.SessionRef {
+            return self.ctx.session();
+        }
     };
 }
 

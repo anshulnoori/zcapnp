@@ -195,7 +195,8 @@ pub fn ListBuilder(comptime E: type) type {
         }
 
         const SetArg = if (kind_of(E)) |k| switch (k) {
-            .@"struct", .any_pointer => @compileError("use get(i) to build struct elements"),
+            .@"struct" => E.Reader,
+            .any_pointer => @compileError("use get(i) to build pointer elements"),
             .text, .data => []const u8,
             .list => E.Reader,
             .interface => E.Client,
@@ -203,9 +204,11 @@ pub fn ListBuilder(comptime E: type) type {
 
         const SetResult = if (kind_of(E) != null) Error!void else void;
 
-        /// Sets element `i`. Text, data, and lists are copied into the message.
+        /// Sets element `i`. Structs, text, data, and lists are copied into
+        /// the message; a struct is copied in place, at the list's size.
         pub fn set(self: Self, i: u32, value: SetArg) SetResult {
             if (comptime kind_of(E)) |k| switch (k) {
+                .@"struct" => return self.raw.get_struct(i).copy_from(value._r),
                 .text => return self.raw.get_pointer(i).set_text(value),
                 .data => return self.raw.get_pointer(i).set_data(value),
                 .list => return self.raw.get_pointer(i).set_list(value.raw),

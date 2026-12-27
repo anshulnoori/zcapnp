@@ -628,3 +628,80 @@ test "a builder's buffer that is not whole words uses its whole words" {
     root.write_data(u64, 0, 42, 0);
     try testing.expectEqual(42, root.read_data(u64, 0, 0));
 }
+
+// Not in C++, whose struct list builders have `setWithCaveats` instead.
+test "a struct list element is set to a deep copy of a struct, in place" {
+    var src = try capnp.MessageBuilder.init(gpa);
+    defer src.deinit();
+    const elems = try (try src.init_root(t.TestAllTypes)).init_struct_list(3);
+    for (0..3) |i| {
+        var buf: [16]u8 = undefined;
+        const e = elems.get(@intCast(i));
+        e.set_int32_field(@intCast(i + 1));
+        try e.set_text_field(try std.fmt.bufPrint(&buf, "e{d}", .{i}));
+        try (try e.init_struct_field()).set_text_field(try std.fmt.bufPrint(&buf, "nested{d}", .{i}));
+    }
+    var src_snap: Snapshot = .{};
+    try src_snap.init(&src);
+    const from = try (try src_snap.reader.get_root(t.TestAllTypes)).get_struct_list();
+
+    // Copied in reverse into another message: each element and what it
+    // points to arrive whole.
+    var dst = try capnp.MessageBuilder.init(gpa);
+    defer dst.deinit();
+    const to = try (try dst.init_root(t.TestAllTypes)).init_struct_list(3);
+    for (0..3) |i| try to.set(@intCast(i), from.get(@intCast(2 - i)));
+    {
+        var snap: Snapshot = .{};
+        try snap.init(&dst);
+        const got = try (try snap.reader.get_root(t.TestAllTypes)).get_struct_list();
+        try testing.expectEqual(3, got.get(0).get_int32_field());
+        try testing.expectEqualStrings("e2", try got.get(0).get_text_field());
+        try testing.expectEqualStrings("nested2", try (try got.get(0).get_struct_field()).get_text_field());
+        try testing.expectEqualStrings("nested0", try (try got.get(2).get_struct_field()).get_text_field());
+    }
+
+    // Overwriting an element with one that has no pointers clears its
+    // pointers, and zeroes what they held so it never reaches the output.
+    var bare = try capnp.MessageBuilder.init(gpa);
+    defer bare.deinit();
+    (try bare.init_root(t.TestAllTypes)).set_int64_field(-7);
+    var bare_snap: Snapshot = .{};
+    try bare_snap.init(&bare);
+    try to.set(0, try bare_snap.reader.get_root(t.TestAllTypes));
+    {
+        var snap: Snapshot = .{};
+        try snap.init(&dst);
+        const got = (try (try snap.reader.get_root(t.TestAllTypes)).get_struct_list()).get(0);
+        try testing.expectEqual(0, got.get_int32_field());
+        try testing.expectEqual(-7, got.get_int64_field());
+        try testing.expect(!got.has_text_field() and !got.has_struct_field());
+        for (0..dst.segment_count()) |s|
+            try testing.expect(std.mem.find(u8, dst.segment(s), "nested2") == null);
+    }
+
+    // Sizes differ: fields the destination lacks are dropped, and fields
+    // the source lacks read as their defaults.
+    var old = try capnp.MessageBuilder.init(gpa);
+    defer old.deinit();
+    const o = try old.init_root(Old);
+    o.set_old1(5);
+    try o.set_old2("kept");
+    var old_snap: Snapshot = .{};
+    try old_snap.init(&old);
+    var mixed = try capnp.MessageBuilder.init(gpa);
+    defer mixed.deinit();
+    const any = (try mixed.init_root(t.TestAnyPointer)).get_any_pointer_field();
+    const news = try capnp.init_list(New, any, 1);
+    news.get(0).set_new1(1);
+    try news.get(0).set_new2("stale");
+    // The old message read as the new type: its sections are the old size.
+    try news.set(0, try old_snap.reader.get_root(New));
+    var mixed_snap: Snapshot = .{};
+    try mixed_snap.init(&mixed);
+    const n = (try capnp.read_as(List(New), try mixed_snap.any())).get(0);
+    try testing.expectEqual(5, n.get_old1());
+    try testing.expectEqualStrings("kept", try n.get_old2());
+    try testing.expectEqual(987, n.get_new1());
+    try testing.expectEqualStrings("baz", try n.get_new2());
+}
