@@ -3406,6 +3406,13 @@ fn test_refused_calls_fail_what_depends_on_them(driver: Driver, name_caller: boo
     var reply = try r.raw.next_return(50);
     reply.deinit();
     try testing.expectEqual(1, (try vat.sync(io)).sessions);
+    // A tail call's results go to one question: taking them again breaks
+    // the protocol, as in `rpc.c++`.
+    const again = try vat.bootstrap(io, r.raw.session);
+    defer again.release(io);
+    ret.set_answer_id(try r.raw.next_bootstrap());
+    try r.raw.send_message(io, &msg);
+    try r.raw.expect_violation(io, 51);
 }
 
 /// A peer passes `echo` a capability in that call's own answer, to which
