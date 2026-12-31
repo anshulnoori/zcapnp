@@ -171,7 +171,9 @@ pub fn ListBuilder(comptime E: type) type {
 
         const Item = if (kind_of(E)) |k| switch (k) {
             .@"struct", .any_pointer => E.Builder,
-            .text, .data => Error![]const u8,
+            // A builder's data is the message's, which the caller may change.
+            .text => Error![]const u8,
+            .data => Error![]u8,
             .list => Error!E.Builder,
             .interface => Error!E.Client,
         } else E;
@@ -268,7 +270,8 @@ fn ReaderOf(comptime T: type) type {
 
 fn BuilderOf(comptime T: type) type {
     return switch (kind_of(T).?) {
-        .text, .data => []const u8,
+        .text => []const u8,
+        .data => []u8,
         .interface => T.Client,
         else => T.Builder,
     };

@@ -285,6 +285,11 @@ test "a builder writes text and data in place, as C++ builders do" {
     @memcpy(text, "abc");
     @memcpy(try b.init_data_field(2), &[_]u8{ 1, 2 });
     (try b.get_data_field())[1] = 7;
+    const list = try b.init_data_list(1);
+    try list.set(0, "ab");
+    (try list.get(0))[0] = 'x';
+    try (b.get_any_field()).set_data("cd");
+    (try capnp.get_as(capnp.Data, b.get_any_field()))[1] = 'y';
     const bytes = try frame(&mb);
     defer gpa.free(bytes);
     var msg = try read_chunked(bytes, 4096, .{});
@@ -292,6 +297,8 @@ test "a builder writes text and data in place, as C++ builders do" {
     const r = try msg.get_root(all.AllTypes);
     try testing.expectEqualStrings("abc", try r.get_text_field());
     try testing.expectEqualSlices(u8, &.{ 1, 7 }, try r.get_data_field());
+    try testing.expectEqualStrings("xb", try (try r.get_data_list()).get(0));
+    try testing.expectEqualStrings("cy", try capnp.read_as(capnp.Data, r.get_any_field()));
 
     // A default copied into the message is the message's to change.
     var mbd = try capnp.MessageBuilder.init(gpa);
