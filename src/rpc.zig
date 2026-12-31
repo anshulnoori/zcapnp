@@ -18,6 +18,8 @@ pub const IoDriver = @import("rpc/IoDriver.zig");
 pub const websocket = @import("rpc/websocket.zig");
 /// What a connection runs over, for either driver's `attach_over`.
 pub const Transport = @import("rpc/transport.zig").Transport;
+/// Runs a vat inside the caller's event loop, with no I/O of its own.
+pub const LoopDriver = @import("rpc/LoopDriver.zig");
 pub const UringDriver = if (@import("builtin").os.tag == .linux)
     @import("rpc/UringDriver.zig")
 else
