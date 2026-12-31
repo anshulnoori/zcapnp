@@ -88,10 +88,12 @@ pub const Options = struct {
     /// hold at once, and `calls_max` more for local calls, which peers never
     /// run short of: see `slots_count`. Local requests, results and pipelines take from
     /// the same slots, so local code that holds more than that can make a
-    /// peer's calls fail `overloaded`. About `sessions_max * (calls_max + 2)`
-    /// slots serve that many peers with `calls_max` calls each in flight: a
-    /// std.Io reader reads fewer frames ahead the more sessions are open:
-    /// `(slots_max - sessions_max) / open - calls_max`, at least 2.
+    /// peer's calls fail `overloaded`. About `sessions_max * (2 * calls_max + 2)`
+    /// slots serve that many peers with `calls_max` calls each in flight,
+    /// deferred ones included, as a deferred call holds its params' slot and
+    /// its results': a std.Io reader reads fewer frames ahead the more
+    /// sessions are open, `(slots_max - sessions_max) / open - calls_max`,
+    /// at least 2, which slows each busy peer by about a third at 2.
     /// The buffer reserves `slots_max * (message_bytes_max + 16)` bytes of
     /// address space.
     slots_max: ?u32 = null,

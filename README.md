@@ -256,10 +256,12 @@ Left null, it is the most the sessions can hold at once,
 but grows with `sessions_max`; the least allowed is
 `sessions_max + 2 * calls_max` (`Vat.slots_min`); `Vat.options_error(options)`
 names the first rule options break, as `init` would, before it runs. About
-`sessions_max * (calls_max + 2)` slots serve that many peers with `calls_max`
-calls each in flight; with `slots_max` set, the `std.Io` driver reads fewer
-frames ahead the more sessions are open, down to 2, so its frames do not take
-the slots results need. Each session keeps one slot to read with, so only its
+`sessions_max * (2 * calls_max + 2)` slots serve that many peers with
+`calls_max` calls each in flight, deferred ones included, since a deferred
+call holds its params' slot and its results'. With `slots_max` set, the
+`std.Io` driver reads fewer frames ahead the more sessions are open, down to
+2, so its frames do not take the slots results need; at 2 each busy peer runs
+about a third slower. Each session keeps one slot to read with, so only its
 own frames hold its peer back. Past the rest, a call that would take the last
 free slot, or whose results find none, is answered `overloaded`, and readers
 wait: a call holds the slot it was read into until it returns, so deferred
