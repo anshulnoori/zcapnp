@@ -263,8 +263,8 @@ fn emit_struct(g: *Generator, n: Node.Reader, name: []const u8) Error!void {
     try g.close("}};", .{});
 }
 
-/// Emits `Pipeline`: the struct's capabilities and structs, reached before
-/// the call that returns it has.
+/// Emits `Pipeline`: the struct's capabilities and structs outside its
+/// unions, reached before the call that returns it has.
 fn emit_pipeline(g: *Generator, fields: capnp.List(Field).Reader) Error!void {
     try g.line("", .{});
     try g.open("pub const Pipeline = struct {{", .{});

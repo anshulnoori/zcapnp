@@ -5973,8 +5973,8 @@ inline fn refusal_forget(vat: *Vat, session: u16, id: u32) void {
     assert(s.refused_count <= refused_max);
 }
 
-/// Refuses call `id` for want of a slot, unless its id is in use, which
-/// breaks the protocol, as `answer_start` checks, as in `rpc.c++`.
+/// Refuses call `id` for want of room (`why`), unless its id is in use,
+/// which breaks the protocol, as in `rpc.c++`.
 fn refuse_for_room(vat: *Vat, session: u16, id: u32, elsewhere: bool, why: Refusal) Violation!void {
     if (vat.answers.containsContext(answer_key(session, id), vat.answer_ids())) {
         return vat.violate("question id already in use");
@@ -6344,7 +6344,10 @@ fn read_cap_table(
                 const id = switch (d.which()) {
                     .sender_hosted => d.get_sender_hosted(),
                     .sender_promise => d.get_sender_promise(),
-                    .third_party_hosted => (d.get_third_party_hosted() catch continue).get_vine_id(),
+                    .third_party_hosted => tp: {
+                        const t = d.get_third_party_hosted() catch continue;
+                        break :tp t.get_vine_id();
+                    },
                     else => continue,
                 };
                 vat.queue_record(session, .{ .release = .{ .id = id, .count = 1 } });
