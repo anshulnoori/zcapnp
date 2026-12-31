@@ -13061,7 +13061,8 @@ test "returns parked while replies are held go on with answers full" {
     for (0..2000) |_| {
         d.step(io);
         try d.write(io, false, 64);
-        if (s.answers_pending == 0) break;
+        // A task ends its handle just after posting its return.
+        if (s.answers_pending == 0 and vat.handles.load(.acquire) == 0) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.CallsStalled;
 }
@@ -18535,7 +18536,8 @@ test "frames behind a call that parks again stay parked behind it" {
         if (unread > 0) {
             if (d.read(io)) unread -= 1 else |err| if (err != error.NoSlot) return err;
         }
-        if (unread == 0 and s.answers_pending == 0 and s.parked.head == std.math.maxInt(u32)) break;
+        if (unread == 0 and s.answers_pending == 0 and s.parked.head == std.math.maxInt(u32) and
+            vat.handles.load(.acquire) == 0) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.CallsStalled;
 }
