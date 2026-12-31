@@ -852,7 +852,6 @@ const ClientEntry = struct {
     kind: Kind = .free,
     /// Sessions whose `exports` hold the node, and the first of them, linked
     /// through their `Export`s.
-    exported: u16 = 0,
     exporters: u16 = no_owner,
     /// The session whose message made it, which it counts against: see
     /// `nodes_per_session`. `orphan_owner` once that session closed. Its
@@ -3530,7 +3529,7 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
     assert(e.queued.is_empty());
     assert(e.embargo == null);
     // Every export holds a reference.
-    assert(e.exported == 0);
+    assert(e.exporters == no_owner);
     if (e.owner != no_owner) vat.peer_nodes -= 1;
     if (e.owner < orphan_owner) {
         const s = &vat.sessions[e.owner];
@@ -3563,7 +3562,7 @@ fn client_unref_zero(vat: *Vat, index: u32) ?u32 {
         .promise => unreachable,
     }
     const next: ?u32 = if (e.kind == .forward) e.kind.forward else null;
-    assert(e.exported == 0 and e.exporters == no_owner);
+    assert(e.exporters == no_owner);
     e.kind = .free;
     e.owner = no_owner;
     e.generation +%= 1;
@@ -6222,7 +6221,6 @@ fn export_unref(vat: *Vat, session: u16, id: u32, count: u32) void {
     vat.exporters_unlink(session, id);
     const removed = exports.swapRemove(id);
     assert(removed);
-    vat.clients[id].exported -= 1;
     vat.client_unref_index(id);
 }
 
@@ -6709,7 +6707,6 @@ fn export_cap(vat: *Vat, session: u16, index: u32, promise: bool) Error!u32 {
         s.exports.putAssumeCapacityNoClobber(index, .{ .promise = promise, .next = e.exporters });
         if (e.exporters != no_owner) vat.export_of(e.exporters, index).prev = session;
         e.exporters = session;
-        e.exported += 1;
         break :blk s.exports.getPtr(index).?;
     };
     // Only a peer that never releases what it is sent gets here, after
@@ -7219,7 +7216,6 @@ fn teardown_tables(vat: *Vat, session: u16, failure: Failure) void {
     for (s.exports.values()) |*x| x.refs = 0;
     for (s.exports.keys()) |index| {
         vat.exporters_unlink(session, index);
-        vat.clients[index].exported -= 1;
     }
     for (s.exports.keys()) |index| vat.client_unref_index(index);
     s.exports.clearRetainingCapacity();
