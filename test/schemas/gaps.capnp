@@ -49,3 +49,11 @@ interface Shared { shared @0 () -> (); }
 interface Left extends(Shared) { left @0 () -> (); }
 interface Right extends(Shared) { right @0 () -> (); }
 interface Both extends(Left, Right) {}
+# Constants named as the generator's own encoded values once were.
+struct ClashInner { v @0 :UInt32; }
+struct Clash {
+  inner @0 :ClashInner = (v = 3);
+  const defaultInner :UInt32 = 5;
+  const box :ClashInner = (v = 4);
+  const constBox :UInt32 = 6;
+}

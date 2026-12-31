@@ -554,7 +554,8 @@ fn elem_type(g: *Generator, t: Type.Reader) Error![]const u8 {
 }
 
 fn default_name(g: *Generator, f: Field.Reader) Error![]const u8 {
-    return std.fmt.allocPrint(g.arena, "default_{s}", .{try g.snake_case(try f.get_name())});
+    // No schema name starts with `_`, so a constant's cannot take it.
+    return std.fmt.allocPrint(g.arena, "_default_{s}", .{try g.snake_case(try f.get_name())});
 }
 
 /// Encodes the pointer in `p` as a single-segment message whose root is it.
@@ -948,17 +949,17 @@ fn emit_const(g: *Generator, n: Node.Reader, schema_name: []const u8) Error!void
         .@"struct" => {
             const path = try g.type_path(t.get_struct().get_type_id());
             const bytes = try g.bytes_literal(try g.encode_pointer(v.get_struct()));
-            try g.line("const const_{s} = {s};", .{ name, bytes });
+            try g.line("const _const_{s} = {s};", .{ name, bytes });
             try g.open("pub fn {f}() {s}.Reader {{", .{ zid(name), path });
-            try g.line("return capnp.read_const_struct({s}, &const_{s});", .{ path, name });
+            try g.line("return capnp.read_const_struct({s}, &_const_{s});", .{ path, name });
             try g.close("}}", .{});
         },
         .list => {
             const elem = try g.elem_type(try t.get_list().get_element_type());
             const bytes = try g.bytes_literal(try g.encode_pointer(v.get_list()));
-            try g.line("const const_{s} = {s};", .{ name, bytes });
+            try g.line("const _const_{s} = {s};", .{ name, bytes });
             try g.open("pub fn {f}() capnp.List({s}).Reader {{", .{ zid(name), elem });
-            try g.line("return capnp.read_const_list({s}, &const_{s});", .{ elem, name });
+            try g.line("return capnp.read_const_list({s}, &_const_{s});", .{ elem, name });
             try g.close("}}", .{});
         },
         else => try g.line(

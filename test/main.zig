@@ -1192,6 +1192,11 @@ test "generator: set_ of an interface union member sets the discriminant" {
 // Bool constants keep their value.
 test "generator: a Bool constant keeps its value" {
     try testing.expect(gaps.bool_const);
+    const clash: gaps.Clash.Reader = .{ ._r = .{} };
+    try testing.expectEqual(3, (try clash.get_inner()).get_v());
+    try testing.expectEqual(5, gaps.Clash.default_inner);
+    try testing.expectEqual(4, gaps.Clash.box().get_v());
+    try testing.expectEqual(6, gaps.Clash.const_box);
 }
 
 // init_<group> resets nested groups, enums, and bools.
