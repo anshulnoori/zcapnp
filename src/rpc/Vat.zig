@@ -1049,9 +1049,6 @@ const Session = struct {
     waiting_next: []u32,
     /// Records in `waiting`. None carries a reason.
     waiting_records_count: u32 = 0,
-    /// A question settled: the calls waiting for one go out once the
-    /// command is handled, see `send_due`.
-    waiting_due: bool = false,
     /// The peer's questions this vat answers, in `Vat.answers` until their
     /// `Finish`: `calls_max` of its own, and more from the vat's shared
     /// ones (see `answers_shared_max`). Their promises, linked through
@@ -1504,7 +1501,7 @@ answers_shared: u32 = 0,
 /// Sessions with parked frames that may go on: an answer ended, a reply
 /// was written, or a slot freed. See `unpark`.
 unparks: SessionSet = undefined,
-/// Sessions with `waiting_due` set: see `send_due`.
+/// Sessions a settled question may let send waiting calls: see `send_due`.
 due: SessionSet = undefined,
 /// Sessions whose first parked frame waits for a free slot, oldest first:
 /// retried after each command's turns while a slot is free. Some may wait
@@ -1973,7 +1970,6 @@ fn reset_session(s: *Session) void {
     s.nodes = 0;
     assert(s.waiting.is_empty());
     assert(s.waiting_records_count == 0);
-    s.waiting_due = false;
     for (s.records_free, 0..) |*at, i| at.* = @intCast(i);
     s.records_free_count = @intCast(s.records_free.len);
     for (s.reasons_free, 0..) |*at, i| at.* = @intCast(i);
@@ -3161,13 +3157,11 @@ fn servers_redeliver(vat: *Vat) void {
 /// Sends the calls waiting for questions that settled, in the order they
 /// waited. Only once a command, an abort or a drain of `dropped` is
 /// handled: nothing is half freed or half completed then. Sends can settle
-/// more questions, each turn after the first by freeing a promise.
+/// more questions, each turn after the first by freeing a promise. A
+/// session closed since it was listed sends nothing, as
+/// `send_calls_waiting` stops at a session not open.
 fn send_due(vat: *Vat) void {
     while (vat.due.pop()) |session| {
-        const s = &vat.sessions[session];
-        // A session closed since it was listed.
-        if (!s.waiting_due) continue;
-        s.waiting_due = false;
         vat.send_calls_waiting(session);
     }
 }
@@ -5665,7 +5659,6 @@ fn question_settled(vat: *Vat, index: u32) void {
     // can fail calls, which completes other promises. With none waiting, a
     // call that comes finds the question free.
     if (s.waiting.is_empty()) return;
-    s.waiting_due = true;
     vat.due.add(q.session);
 }
 
