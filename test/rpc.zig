@@ -13819,9 +13819,10 @@ fn test_read_ahead_fits_the_slots(driver: Driver) !void {
     } else return error.ReaderNotWoken;
 }
 
-/// A std.Io reader's window is sized by the sessions open: at the
-/// `slots_max` that serves `sessions_max` busy peers, one peer alone reads
-/// ahead `calls_max` frames, not the 2 that `sessions_max` of them share.
+/// A std.Io reader's window is sized by the sessions open: at
+/// `sessions_max * (calls_max + 2)` slots, one peer alone reads ahead
+/// `calls_max` frames, not the 2 that `sessions_max` of them share, once
+/// the others closed.
 fn test_read_ahead_one_session(driver: Driver) !void {
     const io = testing.io;
     var foo: HoldFoo = .{};
@@ -13830,6 +13831,14 @@ fn test_read_ahead_one_session(driver: Driver) !void {
     var raw: Raw = undefined;
     try raw.init_options(io, driver, rpc.Server.of(TestInterface, &foo), options);
     defer raw.deinit(io);
+    // The window shrinks while the others are open, and grows back once
+    // they close.
+    const other, const vat_end = try loopback(io);
+    _ = try raw.node.attach(io, &raw.connections, vat_end);
+    while ((try raw.node.vat.sync(io)).sessions < 2) try io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expectEqual(2, raw.node.vat.window_max.load(.acquire));
+    other.close(io);
+    while ((try raw.node.vat.sync(io)).sessions > 1) try io.sleep(.fromMilliseconds(1), .awake);
     const s = &raw.node.vat.sessions[raw.session];
     var minter: Minter = undefined;
     try minter.init(io);
