@@ -11880,12 +11880,15 @@ fn test_shutdown_after_abort(driver: Driver) !void {
     defer raw.deinit(io);
     // Small buffers on both ends, so the vat's writes block soon: a new
     // connection, as the vat's end must have its own set before `attach`.
+    // The peer's still holds a loopback segment: below one, Linux drops the
+    // vat's segments, window updates too, and the peer's sends stall in
+    // TCP's backoff for longer than the test waits.
     const small: c_int = 4096;
+    const segment: c_int = 64 * 1024;
     const a, const b = try loopback(io);
     const level = std.posix.SOL.SOCKET;
-    const bytes = std.mem.asBytes(&small);
-    try std.posix.setsockopt(a.socket.handle, level, std.posix.SO.RCVBUF, bytes);
-    try std.posix.setsockopt(b.socket.handle, level, std.posix.SO.SNDBUF, bytes);
+    try std.posix.setsockopt(a.socket.handle, level, std.posix.SO.RCVBUF, std.mem.asBytes(&segment));
+    try std.posix.setsockopt(b.socket.handle, level, std.posix.SO.SNDBUF, std.mem.asBytes(&small));
     raw.stream.close(io);
     raw.stream = a;
     raw.reader = a.reader(io, &raw.read_buffer);
