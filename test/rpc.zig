@@ -9845,6 +9845,33 @@ fn test_overloaded_call_releases_params(driver: Driver) !void {
     try testing.expect(ret.get_release_param_caps());
 }
 
+/// A peer's call that finds no free promise, as local calls may have taken
+/// them all, is refused `overloaded`, not left without a `Return`.
+fn test_no_promise_refuses_the_call(driver: Driver) !void {
+    const io = testing.io;
+    var count: Counter = .init(0);
+    var impl: TestInterfaceImpl = .{ .call_count = &count };
+    var raw: Raw = undefined;
+    try raw.init_options(io, driver, rpc.Server.of(TestInterface, &impl), Pair.options);
+    defer raw.deinit(io);
+    const vat = &raw.node.vat;
+    _ = try vat.sync(io);
+    const taken = try testing.allocator.alloc(u32, vat.promises.len);
+    defer testing.allocator.free(taken);
+    const n = try vat.promise_free.getUncancelable(io, taken, 0);
+    defer _ = vat.promise_free.putUncancelable(io, taken[0..n], n) catch {};
+    try testing.expectEqual(vat.promises.len, n);
+    try raw.send_bootstrap(io, 5);
+    var m = try raw.next_return(5);
+    defer m.deinit();
+    const ret = try (try m.get_root(rpc.wire.Message)).get_return();
+    try testing.expectEqual(.overloaded, (try ret.get_exception()).get_type());
+}
+
+test "a peer's call that finds no free promise is refused" {
+    for (drivers) |driver| try test_no_promise_refuses_the_call(driver);
+}
+
 test "a call refused as overloaded releases its params' capabilities" {
     for (drivers) |driver| try test_overloaded_call_releases_params(driver);
 }
